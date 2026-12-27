@@ -113,6 +113,7 @@ static EnterNightStatus EnterNight(JSContext* cx, JSScript* script,
   stack.setTop(frameTop);
 
   uint64_t retval = 0;
+  js::nightrt::AutoEntryFrame entry(cx, sp, argc);
   NightFn fn = reinterpret_cast<NightFn>(static_cast<uintptr_t>(index));
   // The body receives its own JSScript (compiled-body ABI) so closure ops can
   // resolve function-template gcthings and build their environment, and its
@@ -179,6 +180,7 @@ static EnterNightStatus EnterNightGlobal(JSContext* cx, JSScript* script,
   stack.setTop(frameTop);
 
   uint64_t retval = 0;
+  js::nightrt::AutoEntryFrame entry(cx, sp, 0);
   NightFn fn = reinterpret_cast<NightFn>(static_cast<uintptr_t>(index));
   // Global code has no new.target.
   int32_t err =
@@ -338,6 +340,7 @@ EnterNightStatus NightApplyOrCall(JSContext* cx, const Value& targetv,
 
   stack.setTop(frameTop);
   uint64_t retval = 0;
+  js::nightrt::AutoEntryFrame entry(cx, sp, nactuals);
   NightFn fn = reinterpret_cast<NightFn>(static_cast<uintptr_t>(index));
   // apply/call forwarding is always an ordinary call: new.target = undefined.
   int32_t err =
@@ -405,6 +408,7 @@ EnterNightStatus EnterNightResume(JSContext* cx,
   frameTop[2] = arg;
 
   uint64_t retval = 0;
+  js::nightrt::AutoEntryFrame entry(cx, sp, 0);
   NightFn fn = reinterpret_cast<NightFn>(static_cast<uintptr_t>(index));
   int32_t err =
       fn(cx, reinterpret_cast<void*>(sp), 0, &retval,

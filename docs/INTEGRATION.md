@@ -48,6 +48,7 @@ engine sites that call them:
 | `traceRoots(cx, trc)` | `JSContext::trace`, on every GC including minor ones |
 | `sourceAssigned(cx)` | `ScriptSource::assignSource`, the one path every compile from source text takes (skipped for an off-thread compile with no context) |
 | `minConstructorThisSlots` | `JSFunction::getAllocKindForThis`, a floor on the fixed-slot estimate |
+| `forEachFrame(cx, frame, closure)` | `SavedStacks::insertFrames` (`Error.stack`), `CreateErrorObject`, `PopulateReportBlame`, `JS::DescribeScriptedCaller`, `js::DescribeScriptedCallerForCompilation` |
 | `regexpMatch(...)` | `RegExpShared::execute`, before the engine's own matcher |
 
 ## 2. Reserved words

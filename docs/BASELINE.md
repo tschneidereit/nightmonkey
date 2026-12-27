@@ -83,7 +83,8 @@ the tiers agree on it by construction.
 | `sp+0` | callee (global script: `PrivateGCThingValue(script)`) | always |
 | `sp+8` | this | always |
 | `sp+16+8i` | actuals, `i < max(argc, nargs)`: the caller builds these; the body pads formals with `undefined` | always |
-| `vp+L+8j` | locals `j < nlocals`, `L = 16 + 8·nargs` | always |
+| `vp+16+8·nargs` | site word: what the frame is executing (`SiteWord`), a double Value | always |
+| `vp+L+8j` | locals `j < nlocals`, `L = 24 + 8·nargs` | always |
 | `vp+E` | env chain, `E = L + 8·nlocals` | `has_env`: the script has env ops, or ops whose helpers read the chain (`needs_env`) |
 | next | arguments object | `has_args_obj`: an `Arguments` op or a mapped arguments object |
 | next | new.target | `has_new_target` |
@@ -487,8 +488,9 @@ Other limitations:
 - Baseline does not run `validate()` on its bodies, because waffle's
   backend does so on every function. An invalid body therefore fails the
   whole batch instead of declining alone.
-- Compiled frames are not visible to frame introspection
-  (`Debugger.Frame`, `fun.arguments`) or to the decompiler's error
-  messages. The tests that need those are listed in
+- Stack captures such as `Error.stack` include compiled frames: the
+  runtime finds them through their site words (`ForEachFrame`). Compiled
+  frames are not visible to other frame introspection (`Debugger.Frame`,
+  `fun.arguments`) or to the decompiler's error messages. The tests that need those are listed in
   `tests/jit-test-excludes-baseline.txt`; `tests/jit-test-excludes-mir.txt`
   adds those that need a dead local to keep its object alive.

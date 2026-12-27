@@ -708,6 +708,10 @@ policy bounds the cost.
   path (a union at merges). A loop that may GC has them set on its entry
   edges. An exit sets only its ancestors' frames, since the hub writes
   its own. Covered by `tests/jit-test/night/mir-inline-lazy-frame.js`.
+- **Site words** (`SiteWord`). Each GC point (`root`) stores the site word
+  of the current frame and, in an inlined callee, of each frame it is
+  inlined into. `inline.enter` doesn't store them, so a callee without a
+  GC point has no cost.
 
 ## 6. Effects and memory
 

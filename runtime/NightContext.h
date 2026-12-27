@@ -44,6 +44,8 @@ struct NightLeafMatch {
   int32_t pairs[2 * kMaxPairs] = {};
 };
 
+class AutoEntryFrame;
+
 struct NightContextState {
   // The property-IC region's base (NightEnvDesc::propicPtr), at offset 0:
   // compiled code loads it from the state it reaches through its context
@@ -52,6 +54,8 @@ struct NightContextState {
   uint32_t propIcBase = 0;
   NightStack stack;
   NightLeafMatch leafMatch;
+  // The innermost entry from the engine into compiled code.
+  AutoEntryFrame* entryFrame = nullptr;
   js::night::NightRuntimeState* runtime = nullptr;
 };
 
@@ -68,6 +72,33 @@ inline NightStack& TheNightStackInline(JSContext* cx) {
   MOZ_ASSERT(state);
   return state->stack;
 }
+
+// Records an entry from the engine into a compiled body, for `ForEachFrame` in
+// NightHooks.cpp. `frame` is the base of the body's frame on the value stack
+// and `argc` the count of its actuals.
+class MOZ_RAII AutoEntryFrame {
+  NightContextState* state_;
+  AutoEntryFrame* prev_;
+  JS::Value* frame_;
+  js::Activation* activation_;
+  uint32_t argc_;
+
+ public:
+  AutoEntryFrame(JSContext* cx, JS::Value* frame, uint32_t argc)
+      : state_(NightStateOf(cx)),
+        prev_(state_->entryFrame),
+        frame_(frame),
+        activation_(cx->activation()),
+        argc_(argc) {
+    state_->entryFrame = this;
+  }
+  ~AutoEntryFrame() { state_->entryFrame = prev_; }
+
+  AutoEntryFrame* prev() const { return prev_; }
+  JS::Value* frame() const { return frame_; }
+  js::Activation* activation() const { return activation_; }
+  uint32_t argc() const { return argc_; }
+};
 
 }  // namespace nightrt
 }  // namespace js

@@ -63,7 +63,7 @@ use crate::opsem::{
     PRIM_UNDEFINED,
 };
 use crate::wasm::baseline::layout::{
-    FrameLayout, ResumeMode, ResumeWord, ARGC_FLAGS, ARGC_ONRAMP_BIT, ARGC_RESUME_BIT, ERR_DEOPT,
+    FrameLayout, ResumeMode, ResumeWord, SiteWord, ARGC_FLAGS, ARGC_ONRAMP_BIT, ARGC_RESUME_BIT, ERR_DEOPT,
     ONRAMP_BACKOFF,
 };
 use crate::wasm::mir::abi::{
@@ -491,6 +491,8 @@ struct Lower<'a> {
     frame_voff: Vec<u32>,
     frame_end: Vec<u32>,
     frame_top: Vec<u32>,
+    /// Per frame: the pc of an inline frame's call in its parent's script.
+    call_pc: Vec<Pc>,
     /// Per frame: how much of an inline frame's fixed slots its
     /// `inline.enter` writes (and its GC scan covers); the exit hub writes
     /// the rest (§5.5).
@@ -764,6 +766,7 @@ pub fn lower<'a>(
         frame_voff: vec![0],
         frame_end: vec![root_base],
         frame_top: vec![root_base],
+        call_pc: vec![Pc::new(0)],
         fixed: vec![Fixed::All],
         lazy: vec![false],
         unmat: BTreeSet::new(),
@@ -2213,6 +2216,8 @@ impl<'a> Lower<'a> {
         // leave dead slots as they find them.
         let l = self.layout;
         let vp = self.vp;
+        let none = self.i64c(SiteWord::NONE);
+        self.store_i64(vp, l.site(), none);
         for j in 0..l.nlocals {
             self.store_i64(vp, l.local(j), undef);
         }
@@ -2318,7 +2323,7 @@ impl<'a> Lower<'a> {
     fn gen_resume_dispatch(&mut self) -> R<()> {
         let l = self.layout;
         let vp = self.vp;
-        let desc = self.add_off(vp, l.local_base());
+        let desc = self.add_off(vp, l.site());
         let ridx = self.load_i32(desc, 0);
         let roots: Vec<(u32, Pc, mir::Block)> = self
             .f
@@ -2340,10 +2345,12 @@ impl<'a> Lower<'a> {
             let b = self.body.add_block();
             targets[k as usize] = Self::to(b);
             self.cur = b;
-            let desc = self.add_off(vp, l.local_base());
+            let desc = self.add_off(vp, l.site());
             let rkind = self.load_i32(desc, 4);
             let rgen = self.load_i64(desc, 8);
             let rarg = self.load_i64(desc, 16);
+            let none = self.i64c(SiteWord::NONE);
+            self.store_i64(vp, l.site(), none);
             let undef = self.i64c(UNDEF);
             let mut fixed = l.optional_slots();
             fixed.push(l.rval());
@@ -2704,9 +2711,13 @@ impl<'a> Lower<'a> {
             let mut fixed = Fixed::None;
             // Whether an op reads the frame's actuals from memory.
             let mut reads = false;
+            let mut call_pc = Pc::new(0);
             for (i, d) in self.f.insts.iter() {
                 if self.f.inst_frame[i] != fid {
                     continue;
+                }
+                if d.op == Opcode::InlineEnter {
+                    call_pc = self.pc_of(i);
                 }
                 match d.op {
                     Opcode::ArgsObject | Opcode::FrameNewTarget => fixed = Fixed::All,
@@ -2772,6 +2783,7 @@ impl<'a> Lower<'a> {
                 Fixed::Env => voff + lay.env() + 8,
                 Fixed::None => voff + lay.fixed_base(),
             });
+            self.call_pc.push(call_pc);
             self.fixed.push(fixed);
             self.frame_layouts.push(lay);
         }
@@ -2865,6 +2877,47 @@ impl<'a> Lower<'a> {
         Ok(stores)
     }
 
+    /// The pc of the op that `i` was built for. An instruction that a pass
+    /// inserted has none and gets pc 0.
+    fn pc_of(&self, i: mir::Inst) -> Pc {
+        Pc::new(self.f.inst_pc[i].saturating_sub(1))
+    }
+
+    /// Store frame `fid`'s site word (`SiteWord`).
+    fn set_site(&mut self, fid: u32, w: SiteWord) {
+        let off = self.frame_voff[fid as usize] + self.frame_layouts[fid as usize].site();
+        let bits = self.i64c(w.encode());
+        self.store_i64(self.vp, off, bits);
+    }
+
+    /// Store the current frame's site word for a direct call at the current
+    /// instruction. The callee's frame is at `frame`, an offset from `vp`.
+    fn set_call_site(&mut self, frame: u32, argc: u32) {
+        let fid = self.cur_frame;
+        let pc = self.cur_inst.map_or(Pc::new(0), |i| self.pc_of(i));
+        let offset = (frame - self.frame_voff[fid as usize]) / 8;
+        self.set_site(fid, SiteWord::Call { pc, offset, argc });
+    }
+
+    /// Store the site words of the current frame and of the frames it is
+    /// inlined into. Returns the stores made.
+    fn set_leaf_sites(&mut self) -> u32 {
+        let mut fid = self.cur_frame;
+        let pc = self.cur_inst.map_or(Pc::new(0), |i| self.pc_of(i));
+        self.set_site(fid, SiteWord::Leaf { pc });
+        let mut stores = 1;
+        while fid != 0 {
+            let fr = &self.f.inline_frames[fid as usize - 1];
+            let (parent, argc) = (fr.parent, fr.argc.unwrap_or(fr.shape.formals));
+            let offset = (self.frame_off[fid as usize] - self.frame_voff[parent as usize]) / 8;
+            let pc = self.call_pc[fid as usize];
+            self.set_site(parent, SiteWord::Call { pc, offset, argc });
+            stores += 1;
+            fid = parent;
+        }
+        stores
+    }
+
     /// Make valid the lazy inline frames among `fid` and its ancestors
     /// still unmaterialized on the emission path (`unmat`), which the next
     /// GC scan covers: each of `this`, the formals and the locals that
@@ -2932,6 +2985,7 @@ impl<'a> Lower<'a> {
         let mut stores = self.flush_retain(Some(live))?;
         let fr = self.cur_frame;
         stores += self.materialize(fr);
+        stores += self.set_leaf_sites();
         for &v in live {
             if self.slotted.contains(&v) {
                 continue;
@@ -4691,6 +4745,7 @@ impl<'a> Lower<'a> {
                     },
                 );
                 self.cur = call_b;
+                self.set_call_site(frame, argc);
                 let thisv = self.load_i64(top, 0);
                 self.store_i64(base, FrameLayout::THIS, thisv);
                 // `create_this` may GC: the frame's copies are current, the
@@ -8728,6 +8783,7 @@ impl<'a> Lower<'a> {
         self.cond_br(direct, Self::to(direct_b), Self::to(generic_b));
 
         self.cur = direct_b;
+        self.set_call_site(frame, argc);
         let argc_v = self.i32c(argc);
         let undef = self.i64c(UNDEF);
         // The site's likely callees (one, or a guard
@@ -8858,6 +8914,7 @@ impl<'a> Lower<'a> {
         self.cond_br(fits, Self::to(direct_b), Self::to(generic_b));
 
         self.cur = direct_b;
+        self.set_call_site(frame, argc);
         let script = self.i32c(addr);
         let funcidx = self.load_i32(script, BASESCRIPT_NIGHTFUNCINDEX_OFFSET);
         let argc_v = self.i32c(argc);

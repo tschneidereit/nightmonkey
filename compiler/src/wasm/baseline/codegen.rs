@@ -23,7 +23,7 @@ use waffle::{
 };
 
 use super::layout::{
-    self, FrameLayout, ResumeMode, ResumeWord, StackDepths, ARGC_FLAGS, ARGC_ONRAMP_BIT,
+    self, FrameLayout, ResumeMode, ResumeWord, SiteWord, StackDepths, ARGC_FLAGS, ARGC_ONRAMP_BIT,
     ARGC_RESUME_BIT, ERR_DEOPT, ONRAMP_BACKOFF, ONRAMP_COUNT_MASK, ONRAMP_LEVEL_MAX,
     ONRAMP_LEVEL_SHIFT,
 };
@@ -564,11 +564,19 @@ impl<'a> Gen<'a> {
 
     // --- helper calls and exceptions ------------------------------------------
 
+    /// Store the frame's site word, for a call that can run script, allocate
+    /// or throw.
+    fn set_site(&mut self, w: SiteWord) {
+        let bits = self.i64c(w.encode());
+        self.store_i64(self.vp, self.layout.site(), bits);
+    }
+
     /// A may-GC, may-throw helper: `helper(cx, top, args...)` with `top`
     /// above the operand stack at the op's entry depth. Branches to the
     /// op's exception landing on failure; returns the boxed result the
     /// helper wrote to `*top` (meaningless for helpers without one).
     fn rt(&mut self, f: Func, args: &[Value]) -> Value {
+        self.set_site(SiteWord::Leaf { pc: self.pc });
         let top = self.top_addr(self.d);
         let mut full = vec![self.cx, top];
         full.extend_from_slice(args);
@@ -580,6 +588,7 @@ impl<'a> Gen<'a> {
 
     /// A may-GC helper that always throws.
     fn rt_throw(&mut self, f: Func, args: &[Value]) {
+        self.set_site(SiteWord::Leaf { pc: self.pc });
         let top = self.top_addr(self.d);
         let mut full = vec![self.cx, top];
         full.extend_from_slice(args);
@@ -729,7 +738,7 @@ impl<'a> Gen<'a> {
         } else {
             let saved = (self.cur, self.live);
             let t = self.fresh();
-            self.run_closes(&closes, depth);
+            self.run_closes(&closes, depth, pc);
             let dest = self.handler_dest(pc, handler);
             self.br(dest);
             (self.cur, self.live) = saved;
@@ -754,7 +763,7 @@ impl<'a> Gen<'a> {
         let (all_closes, closing_handler) = self.walk_try_notes_impl(pc, depth, true);
         let saved = (self.cur, self.live);
         let t = self.fresh();
-        self.run_closes(&closes, depth);
+        self.run_closes(&closes, depth, pc);
         let closing_blk = self.body.add_block();
         let catch_blk = self.body.add_block();
         let gic = self.h.gen_is_closing;
@@ -766,7 +775,7 @@ impl<'a> Gen<'a> {
         self.br(dest);
         self.cur = closing_blk;
         self.live = true;
-        self.run_closes(&all_closes[closes.len()..], depth);
+        self.run_closes(&all_closes[closes.len()..], depth, pc);
         let dest = self.handler_dest(pc, closing_handler);
         self.br(dest);
         (self.cur, self.live) = saved;
@@ -805,7 +814,8 @@ impl<'a> Gen<'a> {
         self.set_env(env);
     }
 
-    fn run_closes(&mut self, closes: &[Close], depth: u32) {
+    /// Close the iterators that an exception thrown at `pc` leaves.
+    fn run_closes(&mut self, closes: &[Close], depth: u32, pc: Pc) {
         for c in closes {
             match *c {
                 Close::ForIn(sd) => {
@@ -816,6 +826,7 @@ impl<'a> Gen<'a> {
                 Close::Destructuring(sd) => {
                     let done = self.slot(sd - 1);
                     let it = self.slot(sd - 2);
+                    self.set_site(SiteWord::Leaf { pc });
                     let top = self.top_addr(depth);
                     let f = self.h.close_iter_for_exception;
                     self.call(f, &[self.cx, top, done, it], None);
@@ -954,6 +965,8 @@ impl<'a> Gen<'a> {
             self.store_i64(self.sp, off, v);
         }
         // Every slot is a valid Value before the first helper call.
+        let none = self.i64c(SiteWord::NONE);
+        self.store_i64(self.vp, self.layout.site(), none);
         for j in 0..self.layout.nlocals {
             self.store_i64(self.vp, self.layout.local(j), undef);
         }
@@ -1431,16 +1444,18 @@ impl<'a> Gen<'a> {
         };
         self.cur = disp;
         self.live = true;
-        // The descriptor [index i32, kind i32, gen, arg] overlaps the
-        // locals: read it all before writing the frame.
-        let desc = self.add_off(self.vp, self.layout.local_base());
+        // The descriptor [index i32, kind i32, gen, arg] overlaps the site
+        // word and the locals: read it all before writing the frame.
+        let desc = self.add_off(self.vp, self.layout.site());
         let ridx = self.load_i32(desc, 0);
         let rkind = self.load_i32(desc, 4);
         let m = self.mem(3, 8);
         let rgen = self.unop(Operator::I64Load { memory: m }, desc, Type::I64);
         let m = self.mem(3, 16);
         let rarg = self.unop(Operator::I64Load { memory: m }, desc, Type::I64);
-        // The fixed slots the skipped prologue would have set.
+        // The slots the skipped prologue would have set.
+        let none = self.i64c(SiteWord::NONE);
+        self.store_i64(self.vp, self.layout.site(), none);
         let undef = self.i64c(UNDEF);
         let mut fixed = self.layout.optional_slots();
         fixed.push(self.layout.rval());
@@ -2661,6 +2676,7 @@ impl<'a> Gen<'a> {
                 let k = self.slot(d - 1);
                 let k = self.unop(Operator::I32WrapI64, k, Type::I32);
                 let rval = self.add_off(self.vp, self.layout.rval());
+                self.set_site(SiteWord::Leaf { pc: self.pc });
                 let top = self.top_addr(d);
                 self.call(
                     h.gen_check_resume,
@@ -3315,6 +3331,11 @@ impl<'a> Gen<'a> {
 
         self.cur = direct_blk;
         self.live = true;
+        self.set_site(SiteWord::Call {
+            pc: self.pc,
+            offset: self.layout.top(d - need) / 8,
+            argc,
+        });
         let argc_v = self.i32c(argc);
         let undef = self.i64c(UNDEF);
         // Bodies sit `N` table slots below their adapters (`wasm/mod.rs`).
@@ -3347,6 +3368,7 @@ impl<'a> Gen<'a> {
 
         self.cur = generic_blk;
         self.live = true;
+        self.set_site(SiteWord::Leaf { pc: self.pc });
         let argc_v = self.i32c(argc);
         let ok_generic = self
             .call(self.h.call, &[self.cx, top, base, argc_v], Some(Type::I32))

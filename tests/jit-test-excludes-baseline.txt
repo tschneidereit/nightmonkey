@@ -12,13 +12,7 @@ basic/bug646968-7.js
 basic/bug646968-8.js
 debug/Frame-onStack-01.js
 jaeger/bug563000/eif-call-newvar.js
-saved-stacks/caching-and-ccws.js
 # `fun.arguments` of an active compiled frame reads as null.
 basic/testBug668479.js
 # Decompiled operand names in error messages.
 heap-analysis/shortestPaths.js
-# Indirect eval / Function() find their introducing script by walking to
-# the scripted caller frame, so a relative import() in that code has no
-# referencing script.
-modules/dynamic-import-module.js
-modules/dynamic-import-script.js

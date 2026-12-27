@@ -241,7 +241,8 @@ pub struct Func {
     pub witnesses: EntityMap<Inst, Option<Witness>>,
     /// The bytecode op each instruction was built for, as its pc + 1 (0 for
     /// one no op made: a pass's, or parsed text), in its frame's script
-    /// (`inst_frame`): diagnostics only (the visualizer's links).
+    /// (`inst_frame`). Used for the visualizer's links and for the frame's
+    /// site word (`SiteWord`).
     pub inst_pc: EntityMap<Inst, u32>,
     /// What `add_inst` records in `inst_pc`: the builder sets it per op.
     pub cur_pc: u32,
