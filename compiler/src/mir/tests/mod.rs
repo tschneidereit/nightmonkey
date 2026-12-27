@@ -845,6 +845,31 @@ b11:\n  exit pc=5 this=v1 args=[v2] locals=[] rval=v1 stack=[v5]\n}\n",
     assert!(text.contains("return v8") || text.contains("return v7"), "{text}");
 }
 
+/// `sroa` moves the literal's allocation to the exit that needs the object. If
+/// the moved allocation or an init fails, the function must throw, not trap.
+#[test]
+fn rebuilt_literal_failure_throws() {
+    let text = optimized(
+        "module {\n  layout L3 = { x: val{int32} }\n}\n\
+func @s1 (formals=1, locals=0, depths={0:0, 3:0, 5:1}) {\n  root entry b0\n\
+b0(v0: obj{Function(s1)}, v1: val, v2: val):\n  lit.new 2 -> ok b1(v5: val{object}), err b10\n\
+b1(v5: val{object}):\n  stamp.fresh v5 0x20004\n  v6 = const.i32 7\n  v7 = box v6\n  v8: val{int32} = weaken v7\n\
+  lit.init v5, v8 x, L3 -> ok b2, err b10\n\
+b2:\n  guard.unbox.i32 v2 -> ok b3(v9: i32), fail b11\n\
+b3(v9: i32):\n  guard.unbox.obj v5 -> ok b4(v10: obj), fail b9\n\
+b4(v10: obj):\n  guard.layout v10 L3 slots -> ok b5(v11: obj{L3 slots}), fail b9\n\
+b5(v11: obj{L3 slots}):\n  v12 = load_slot v11 x\n  return v12\n\
+b9:\n  exit pc=0 this=v1 args=[v2] locals=[] rval=v1 stack=[]\n\
+b10:\n  exit.throw pc=3 this=v1 args=[v2] locals=[] rval=v1 stack=[]\n\
+b11:\n  exit pc=5 this=v1 args=[v2] locals=[] rval=v1 stack=[v5]\n}\n",
+    );
+    assert_eq!(text.matches("lit.new").count(), 1, "{text}");
+    assert_eq!(text.matches("lit.init").count(), 1, "{text}");
+    let (target, _) = text.split_once(":\n  v14 = const.val dead\n  exit.throw pc=0").expect(&text);
+    let target = target.rsplit('\n').next().unwrap();
+    assert_eq!(text.matches(&format!("err {target}\n")).count(), 2, "{text}");
+}
+
 #[test]
 fn owners_example_folds_to_a_constant() {
     // `let o = {x: 123}; return o.x + 2;` (the owner's example, with the
