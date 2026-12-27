@@ -478,6 +478,95 @@ fn trunc_demand_once(m: &Module, f: &mut Func) -> usize {
             }
         }
     }
+    // The results to wrap. An exit recomputes the exact value of a wrapped
+    // result from its operands, up to `RECOVER_DEPTH` levels deep, so a deeper
+    // chain keeps its checks. An addition that keeps its check needs exact
+    // operands, so nothing it consumes is wrapped either.
+    let arith = |op: &Opcode| {
+        matches!(
+            op,
+            Opcode::I32Ovf(ArithOp::Add | ArithOp::Sub | ArithOp::Mul)
+                | Opcode::I32Wrap(ArithOp::Add | ArithOp::Sub | ArithOp::Mul)
+        )
+    };
+    let mut arith_prod: HashMap<Value, Inst> = HashMap::new();
+    for &b in &live {
+        for &i in &f.blocks[b].insts {
+            if arith(&f.insts[i].op) {
+                if let Some(r) = produced(f, &f.insts[i]) {
+                    arith_prod.insert(r, i);
+                }
+            }
+        }
+    }
+    let mut depth: HashMap<Value, u32> = HashMap::new();
+    let depth_of = |depth: &HashMap<Value, u32>, v: Value| depth.get(&v).copied().unwrap_or(0);
+    for _ in 0..=RECOVER_DEPTH + 1 {
+        let mut changed = false;
+        for (&r, &i) in &arith_prod {
+            let a = &f.insts[i].args;
+            let d = (1 + depth_of(&depth, a[0]).max(depth_of(&depth, a[1]))).min(RECOVER_DEPTH + 1);
+            if d > depth_of(&depth, r) {
+                depth.insert(r, d);
+                changed = true;
+            }
+        }
+        for (&p, ins) in &params_in {
+            let d = ins.iter().map(|&x| depth_of(&depth, x)).max().unwrap_or(0);
+            if d > depth_of(&depth, p) {
+                depth.insert(p, d);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mul_fits = |f: &Func, i: Inst| {
+        let a = &f.insts[i].args;
+        let (Type::I32(x), Type::I32(y)) = (f.values[a[0]].ty, f.values[a[1]].ty) else {
+            return false;
+        };
+        [x.lo * y.lo, x.lo * y.hi, x.hi * y.lo, x.hi * y.hi]
+            .iter()
+            .all(|&p| (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&p))
+    };
+    let mut wrapped: BTreeSet<Value> = BTreeSet::new();
+    for (&r, &i) in &arith_prod {
+        let op_ok = match f.insts[i].op {
+            Opcode::I32Ovf(ArithOp::Mul) | Opcode::I32Wrap(ArithOp::Mul) => mul_fits(f, i),
+            _ => unit(&units, f, r) <= TRUNC_UNITS_CAP,
+        };
+        if trunc.contains(&r) && op_ok && depth_of(&depth, r) <= RECOVER_DEPTH {
+            wrapped.insert(r);
+        }
+    }
+    // Don't wrap a value consumed by an operation that keeps its check,
+    // directly or through a param. Repeat until nothing changes.
+    loop {
+        let mut changed = false;
+        for (&r, &i) in &arith_prod {
+            if wrapped.contains(&r) {
+                continue;
+            }
+            let mut seen: BTreeSet<Value> = BTreeSet::new();
+            let mut stack: Vec<Value> = f.insts[i].args.clone();
+            while let Some(x) = stack.pop() {
+                if !seen.insert(x) {
+                    continue;
+                }
+                if wrapped.remove(&x) {
+                    changed = true;
+                }
+                if let Some(ins) = params_in.get(&x) {
+                    stack.extend(ins.iter().copied());
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
     // Rewrite.
     let mut n = 0;
     for b in live {
@@ -494,11 +583,11 @@ fn trunc_demand_once(m: &Module, f: &mut Func) -> usize {
             let (Type::I32(x), Type::I32(y)) = (f.values[d.args[0]].ty, f.values[d.args[1]].ty) else { continue };
             let ps = [x.lo * y.lo, x.lo * y.hi, x.hi * y.lo, x.hi * y.hi];
             let fits = ps.iter().all(|&p| (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&p));
-            if !TRUNC_MUL || !fits || out.is_some_and(|r| !trunc.contains(&r)) {
+            if !TRUNC_MUL || !fits || out.is_some_and(|r| !wrapped.contains(&r)) {
                 continue;
             }
         } else if let Some(r) = out {
-            if !trunc.contains(&r) || unit(&units, f, r) > TRUNC_UNITS_CAP {
+            if !wrapped.contains(&r) {
                 continue;
             }
         }
@@ -2084,7 +2173,10 @@ pub fn hoist_guards(m: &Module, f: &mut Func) -> usize {
         } else {
             entry.state.clone()
         };
-        if entry.slots.iter().filter(|&&x| x).count() != params.len() || f.frame.exit_arity(entry.pc) != Some(entry.slots.len()) {
+        if entry.slots.iter().filter(|&&x| x).count() != params.len()
+            || f.frame.exit_arity(entry.pc) != Some(entry.slots.len())
+            || f.frame.live_elided_args(&entry.slots)
+        {
             continue;
         }
         let mut body: BTreeSet<Block> = BTreeSet::new();
@@ -2301,7 +2393,10 @@ pub fn hoist_reads(m: &Module, f: &mut Func) -> usize {
         } else {
             entry.state.clone()
         };
-        if entry.slots.iter().filter(|&&x| x).count() != params.len() || f.frame.exit_arity(entry.pc) != Some(entry.slots.len()) {
+        if entry.slots.iter().filter(|&&x| x).count() != params.len()
+            || f.frame.exit_arity(entry.pc) != Some(entry.slots.len())
+            || f.frame.live_elided_args(&entry.slots)
+        {
             continue;
         }
         let mut body: BTreeSet<Block> = BTreeSet::new();
@@ -2343,7 +2438,8 @@ pub fn hoist_reads(m: &Module, f: &mut Func) -> usize {
         let outside = |v: Value| def_block(f, v, &inst_block).is_some_and(|b| !body.contains(&b));
         // A value from before the loop up to representation: a chain of
         // `box`/`weaken`/`unbox` in the loop (which `licm` leaves) over
-        // one, which moves with the region. The chain's insts, defs first.
+        // one, or a constant, which moves with the region. The chain's
+        // insts, defs first.
         let chain = |v: Value| -> Option<Vec<Inst>> {
             let mut out = vec![];
             let mut work = vec![(v, 0usize)];
@@ -2353,7 +2449,19 @@ pub fn hoist_reads(m: &Module, f: &mut Func) -> usize {
                 }
                 let ValueDef::Result(i, 0) = f.values[v].def else { return None };
                 let d = &f.insts[i];
-                if depth > 8 || f.inst_frame[i] != 0 || !matches!(d.op, Opcode::Box | Opcode::Weaken | Opcode::Unbox(_)) {
+                if depth > 8
+                    || f.inst_frame[i] != 0
+                    || !matches!(
+                        d.op,
+                        Opcode::Box
+                            | Opcode::Weaken
+                            | Opcode::Unbox(_)
+                            | Opcode::ConstBool(_)
+                            | Opcode::ConstI32(_)
+                            | Opcode::ConstF64(_)
+                            | Opcode::ConstVal(_)
+                    )
+                {
                     return None;
                 }
                 if !out.contains(&i) {
@@ -2399,7 +2507,13 @@ pub fn hoist_reads(m: &Module, f: &mut Func) -> usize {
             if !starts || !movable(t) {
                 continue;
             }
-            let Some(mut lift) = d.args.iter().map(|&a| chain(a)).collect::<Option<Vec<_>>>().map(|c| c.concat()) else {
+            // The operands and the values passed on the edges move with it.
+            let edge_vals = d.succs.iter().flat_map(|s| s.args.iter()).filter_map(|a| match *a {
+                EdgeArg::Value(v) => Some(v),
+                _ => None,
+            });
+            let vals = d.args.iter().copied().chain(edge_vals);
+            let Some(mut lift) = vals.map(chain).collect::<Option<Vec<_>>>().map(|c| c.concat()) else {
                 continue;
             };
             // Every iteration passes it (as `hoist_guards` asks): a read

@@ -459,7 +459,7 @@ the eval ops, `DynamicImport`, `ImportMeta`, `GetImport`,
   enclosing loop spans at most `--mir-inner-onramp-bytes` of bytecode
   (default 400; 0 for outermost loops only), and only in a function with
   no inlined calls, which make the loops bigger than their bytecode
-  says.
+  says, and no elided `arguments` object, which each exit creates.
 
 ## 8. Limits
 

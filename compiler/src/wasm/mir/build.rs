@@ -581,9 +581,6 @@ const MAX_DIRECT_TARGETS: usize = 4;
 /// typed-array kinds (`ta_poly`).
 const TA_POLY: bool = true;
 
-/// A typed array's `.length` is its length slot (`length.ta`).
-const LENGTH_TA: bool = true;
-
 /// Property stores keep TYPES for a value of the field's predicted type
 /// (`field_claim`), and reads under TYPES are of that type.
 const FIELD_MASKS: bool = true;
@@ -1215,6 +1212,7 @@ impl<'s, 'a> Run<'s, 'a> {
             formals: s.nargs,
             locals: s.nlocals,
             depths: BTreeMap::new(),
+            elided_args: Default::default(),
         };
         let mut f = mir::Func::new(s.sid, frame);
         let cur = f.add_block();
@@ -2979,14 +2977,9 @@ impl<'s, 'a> Run<'s, 'a> {
             self.push(n, Ty::I32);
             return Ok(());
         }
-        // A typed array's length: its length slot.
-        if let (Ty::Ta(_), true) = (recv.ty, LENGTH_TA) {
-            if self.mm.atoms[a].chars() == "length".encode_utf16().collect::<Vec<u16>>().as_slice() {
-                let n = self.inst(Opcode::LengthTa, vec![recv.v], Some(MType::i32_range(0, i64::from(i32::MAX))));
-                self.push(n, Ty::I32);
-                return Ok(());
-            }
-        }
+        // A typed array's `length` isn't read from its length slot: the kind
+        // guard proves the class, but an own `length` property or a replaced
+        // getter on the prototype may shadow the builtin one.
         if self.mm.atoms[a].chars() == "length".encode_utf16().collect::<Vec<u16>>().as_slice()
             && self.length_op(recv)
         {
@@ -4872,9 +4865,14 @@ impl<'s, 'a> Run<'s, 'a> {
         match x.ty {
             Ty::Dead => unreachable!("a dead slot is never read"),
             Ty::Bool => x.v,
-            // A closure never emulates `undefined`.
-            Ty::Obj(..) | Ty::ObjHint(_) | Ty::Ctor(..) | Ty::Native | Ty::Ta(_) | Ty::Fn(_) => {
+            // A closure, a typed array or an object with a known layout never
+            // emulates `undefined`. Another native object may (`document.all`).
+            Ty::Obj(..) | Ty::ObjHint(_) | Ty::Ctor(..) | Ty::Ta(_) | Ty::Fn(_) => {
                 self.inst(Opcode::ConstBool(true), vec![], Some(MType::Bool))
+            }
+            Ty::Native => {
+                let v = self.boxed(x);
+                self.inst(Opcode::JsToBool, vec![v], Some(MType::Bool))
             }
             Ty::I32 => {
                 let z = self.const_i32(0);
@@ -5043,6 +5041,7 @@ impl<'s, 'a> Run<'s, 'a> {
         };
         if self.args_placeholder == Some(x.v) || self.args_copies.contains(&x.v) {
             self.args_locals.insert(ix);
+            self.f.frame.elided_args.insert(u32::try_from(ix).unwrap());
         }
         if x.ty != Ty::Dead && self.write_through(ix) {
             self.inst(Opcode::FrameStore(u32::try_from(ix).unwrap()), vec![x.v], None);
@@ -5154,6 +5153,9 @@ impl<'s, 'a> Run<'s, 'a> {
             // Inlined callees make the loops around it bigger than their
             // bytecode says, and the duplication with them.
             Some(_) if !self.f.inline_frames.is_empty() => false,
+            // Each exit of a function with an elided `arguments` object
+            // creates the object, so duplicating the exits is expensive.
+            Some(_) if !self.f.frame.elided_args.is_empty() => false,
             Some(len) => len <= self.s.ctx.opts.inner_onramp_bytes(),
         }
     }
@@ -6139,9 +6141,16 @@ impl<'s, 'a> Run<'s, 'a> {
                 };
                 // Against a null or undefined constant: tag tests, which
                 // run no user code (no fence).
+                // A strict comparison needs a constant that is known to be one
+                // of the two: `null` and `undefined` aren't strictly equal.
+                let strict = matches!(op, StrictEq | StrictNe);
                 let nullish = |t: Ty| {
                     let tags = t.tags();
-                    !tags.is_empty() && tags.subset_of(TagSet::prims(PRIM_NULL | PRIM_UNDEFINED))
+                    !tags.is_empty()
+                        && tags.subset_of(TagSet::prims(PRIM_NULL | PRIM_UNDEFINED))
+                        && (!strict
+                            || tags == TagSet::prims(PRIM_NULL)
+                            || tags == TagSet::prims(PRIM_UNDEFINED))
                 };
                 let equality = matches!(op, Eq | Ne | StrictEq | StrictNe);
                 let konst = if equality && nullish(b.ty) {

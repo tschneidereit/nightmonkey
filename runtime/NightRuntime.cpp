@@ -5519,14 +5519,21 @@ void night_runtime_ctor_restamp(uint64_t thisBits, uint32_t layoutId,
     }
     return false;
   };
+  // The fields added since a prefix was stamped were checked against any
+  // layout that extends the prefix, not against this one, so check the
+  // slots' names too.
   bool ok = false;
+  bool fromPrefix = false;
   if (w0 & js::night::kWordConstructing) {
     uint32_t key = (w0 >> 18) & 0x0FFF;
-    ok = key == 0 || key == layoutId + 1 || isPrefix(key);
+    fromPrefix = isPrefix(key);
+    ok = key == 0 || key == layoutId + 1 || fromPrefix;
   } else {
-    ok = isPrefix(idx) && !(w0 & js::night::kWordAdvIneligible);
+    fromPrefix = isPrefix(idx);
+    ok = fromPrefix && !(w0 & js::night::kWordAdvIneligible);
   }
-  if (!ok || !js::night::NightSlotsCovered(obj, nFields)) {
+  if (!ok || !js::night::NightSlotsCovered(obj, nFields) ||
+      (fromPrefix && !js::night::NightSlotsHoldRow(obj, layoutId, nFields))) {
     return;
   }
   NightCensusTraceStamp("restamp", layoutId, w0, keepBits);
@@ -7050,6 +7057,8 @@ bool night_runtime_create_this(JSContext* cx, uint32_t top, uint64_t calleeBits,
   SetNightTop(cx, top);
 #ifdef ENABLE_JS_NIGHTMONKEY
   uint64_t out = 0;
+  // The allocation may move the callee, which `FillConstructCell` reads.
+  JS::RootedValue callee(cx, JS::Value::fromRawBits(calleeBits));
   if (!js::night::NightCreateThis(cx, calleeBits, newTargetBits, nSlots, &out,
                                   stampWord)) {
     return false;
@@ -7062,7 +7071,7 @@ bool night_runtime_create_this(JSContext* cx, uint32_t top, uint64_t calleeBits,
   // protoSlotEnc@32]. The inline hit guards C's shape + generation + a LIVE
   // re-read of `.prototype == protoPtr` (a reassignment leaves the shape but
   // must not reuse the stale this-shape).
-  FillConstructCell(cx, cellAddr, out, calleeBits);
+  FillConstructCell(cx, cellAddr, out, callee.get().asRawBits());
   WriteNightOut(top, out);
   return true;
 #else
@@ -7084,11 +7093,12 @@ bool night_runtime_new_this(JSContext* cx, uint32_t top, uint64_t calleeBits,
   SetNightTop(cx, top);
 #ifdef ENABLE_JS_NIGHTMONKEY
   uint64_t out = 0;
+  JS::RootedValue callee(cx, JS::Value::fromRawBits(calleeBits));
   if (!js::night::NightNewThis(cx, calleeBits, protoBits, nSlots, &out,
                                stampWord)) {
     return false;
   }
-  FillConstructCell(cx, cellAddr, out, calleeBits);
+  FillConstructCell(cx, cellAddr, out, callee.get().asRawBits());
   WriteNightOut(top, out);
   return true;
 #else
@@ -7161,11 +7171,12 @@ uint32_t night_runtime_new_this_init(JSContext* cx, uint32_t top,
   }
   const std::vector<uint32_t>& row = RtLayouts(cx).rows[k - 1];
   uint64_t out = 0;
+  JS::RootedValue callee(cx, JS::Value::fromRawBits(calleeBits));
   if (!js::night::NightNewThis(cx, calleeBits, protoBits, nSlots, &out,
                                stampWord)) {
     return 0;
   }
-  FillConstructCell(cx, cellAddr, out, calleeBits);
+  FillConstructCell(cx, cellAddr, out, callee.get().asRawBits());
   JS::RootedObject obj(cx, &JS::Value::fromRawBits(out).toObject());
   for (uint32_t i = 0; i < n; i++) {
     // Reread each time: the values are rooted where they are (below
@@ -7534,6 +7545,29 @@ bool js::night::NightSlotsCovered(js::NativeObject* obj, uint32_t n) {
     if (iter->hasSlot() && iter->slot() < n) {
       count++;
     }
+  }
+  return count == n;
+}
+
+// Permuted slots are handled: properties are matched by slot, not by order.
+bool js::night::NightSlotsHoldRow(js::NativeObject* obj, uint32_t layoutId,
+                                  uint32_t n) {
+  JSContext* cx = CurrentNightContext();
+  const auto& rows = RtLayouts(cx).rows;
+  if (layoutId >= rows.size() || n > rows[layoutId].size() ||
+      !RtNames(cx).ids || obj->inDictionaryMode()) {
+    return false;
+  }
+  uint32_t count = 0;
+  for (js::ShapePropertyIter<js::NoGC> iter(&obj->shape()->asNative());
+       !iter.done(); iter++) {
+    if (!iter->hasSlot() || iter->slot() >= n) {
+      continue;
+    }
+    if (iter->key() != (*RtNames(cx).ids)[rows[layoutId][iter->slot()]].get()) {
+      return false;
+    }
+    count++;
   }
   return count == n;
 }

@@ -586,8 +586,9 @@ exit pc, this, [args…], [locals…], rval, [stack…]
   duplication. An inner loop's root side-enters the loops around it, so
   it gets one only if its outermost enclosing loop spans at most
   `--mir-inner-onramp-bytes` bytecode bytes (default 400) and the
-  function has no inlined callees: duplicating inlined code can pass
-  Wasm's function size limit.
+  function has no inlined callees and no elided `arguments` object:
+  duplicating inlined code, or exits that each create the object, can
+  pass Wasm's function size limit.
 - **Lowering.** Baseline calls the MIR body with its own `sp` and
   `ARGC_ONRAMP_BIT`, the header named in the resume word. The MIR entry
   dispatches to `O`, which loads its params from the frame.

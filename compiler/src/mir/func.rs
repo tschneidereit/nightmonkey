@@ -13,7 +13,7 @@
 //! weakening on a fence edge (§4.2) nothing more than a param of a weaker
 //! type.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ids::{Pc, ScriptId, Site, SlotIndex};
 use crate::mir::entity::{AttachId, Block, EntityMap, EntityVec, Inst, Value};
@@ -28,9 +28,19 @@ pub struct FrameShape {
     pub locals: u32,
     /// Operand-stack depth at each pc an exit or onramp names.
     pub depths: BTreeMap<Pc, u32>,
+    /// Frame slots that may hold the placeholder for an elided `arguments`
+    /// object. An exit must create the object before writing such a slot, and
+    /// only the builder's exits do.
+    pub elided_args: BTreeSet<u32>,
 }
 
 impl FrameShape {
+    /// Whether any live slot (`slots` has a flag for each exit operand) may
+    /// hold the placeholder for an elided `arguments` object.
+    pub fn live_elided_args(&self, slots: &[bool]) -> bool {
+        slots.iter().enumerate().any(|(i, &live)| live && self.elided_args.contains(&(i as u32)))
+    }
+
     /// Operand count of an exit at `pc`: `this`, formals, locals, rval,
     /// stack.
     pub fn exit_arity(&self, pc: Pc) -> Option<usize> {

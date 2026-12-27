@@ -55,6 +55,8 @@ void NightPurgeAddMemo();
 // this context's heap (JS::NightClearCaches).
 void NightClearCaches(JSContext* cx);
 bool NightSlotsCovered(NativeObject* obj, uint32_t n);
+// Whether each slot i below `n` holds the `i`th name of layout `layoutId`.
+bool NightSlotsHoldRow(NativeObject* obj, uint32_t layoutId, uint32_t n);
 
 // The engine invalidated constant-property assumptions about `fuse`'s
 // object (JS::ExternalCompilerHooks::objectFuseInvalidated): unarm the

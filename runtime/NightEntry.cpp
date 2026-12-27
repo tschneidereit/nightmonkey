@@ -46,6 +46,18 @@ using NightFn = int32_t (*)(JSContext* cx, void* sp, uint32_t argc,
                             uint64_t* retvalOut, void* script,
                             uint64_t newTarget);
 
+// Whether a call frame with `nslots` argument slots exceeds even an empty AOT
+// value stack, e.g. for `f.apply` with `getMaxArgs()` elements. The interpreter
+// runs such a call. Generators and async functions are excluded, because a
+// script's generators must all be created and resumed by the same tier.
+static bool FrameNeverFits(JSScript* script, size_t nslots) {
+  if (script->isGenerator() || script->isAsync()) {
+    return false;
+  }
+  return 2 + nslots + js::nightrt::kNightStackHeadroomSlots >
+         js::nightrt::kNightStackSlots;
+}
+
 // Build `script`'s incoming compiled-body frame on the AOT value stack and
 // dispatch to its AOT body, writing the boxed result into *rvalOut on success.
 // Returns NotEntered when the script has no AOT body, so the caller falls
@@ -76,6 +88,9 @@ static EnterNightStatus EnterNight(JSContext* cx, JSScript* script,
   // [callee, this, formal0..formal(N-1)] where N = max(argc, nargs).
   uint32_t nformals = script->function() ? script->function()->nargs() : 0;
   uint32_t nslots = argc > nformals ? argc : nformals;
+  if (FrameNeverFits(script, nslots)) {
+    return EnterNightStatus::NotEntered;
+  }
   JS::Value* frameTop = sp + 2 + nslots;
   if (frameTop + js::nightrt::kNightStackHeadroomSlots > stack.limit()) {
     // The AOT stack is the tier's recursion budget: exhausting it is
@@ -283,6 +298,9 @@ EnterNightStatus NightApplyOrCall(JSContext* cx, const Value& targetv,
   }
 
   uint32_t nslots = nactuals > nformals ? nactuals : nformals;
+  if (FrameNeverFits(script, nslots)) {
+    return EnterNightStatus::NotEntered;
+  }
   JS::Value* frameTop = sp + 2 + nslots;
   if (frameTop + js::nightrt::kNightStackHeadroomSlots > stack.limit()) {
     // The AOT stack is the tier's recursion budget: exhausting it is

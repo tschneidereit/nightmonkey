@@ -3571,7 +3571,7 @@ impl<'a> Lower<'a> {
             Opcode::LitInit(name, _) => {
                 // As `js.rt.initprop`: the site's add transition replayed
                 // inline, else the helper (which fills the row).
-                let site = self.init_prop_inline(inst, a[0], a[1])?;
+                let site = self.init_prop_inline(inst, a[0], a[1], false)?;
                 let at = self.atom(name);
                 let av = self.i32c(crate::wasm::mir::abi::INIT_ATTR_ENUMERATE);
                 let sv = self.i32c(site);
@@ -4245,7 +4245,7 @@ impl<'a> Lower<'a> {
                     }
                     RtOp::InitProp(name, attrs) => {
                         let site = if attrs == crate::wasm::mir::abi::INIT_ATTR_ENUMERATE {
-                            self.init_prop_inline(inst, a[0], a[1])?
+                            self.init_prop_inline(inst, a[0], a[1], true)?
                         } else {
                             u32::MAX
                         };
@@ -8988,13 +8988,24 @@ impl<'a> Lower<'a> {
     /// replay the site's add transition from its IC row (the helper fills
     /// it) while the literal has the row's old shape: store the value in
     /// the fresh slot (no pre-barrier: nothing was there), swap in the new
-    /// shape, taking `ok_clean`. Literals carry no class word, so no stamp
-    /// bit needs keeping. Returns the site's cache index, with `cur` on
-    /// the miss.
-    fn init_prop_inline(&mut self, inst: mir::Inst, objv: Value, val: Value) -> R<u32> {
+    /// shape, taking `ok_clean`. This skips the runtime's add check
+    /// (`NightAddPropCheck`). A literal's adds follow its layout, so it
+    /// doesn't need the check. Other receivers may be a constructor's
+    /// `this`, to which a class field initializer adds a field that isn't in
+    /// the predicted layout: with `check_claims`, a receiver whose word has
+    /// SLOTS or CLOSED takes the miss. Returns the site's cache index, with
+    /// `cur` on the miss.
+    fn init_prop_inline(&mut self, inst: mir::Inst, objv: Value, val: Value, check_claims: bool) -> R<u32> {
         let cache = self.atoms.next_prop_cache();
         let slow = self.body.add_block();
         let obj = self.un(Operator::I32WrapI64, objv, Type::I32);
+        if check_claims {
+            let word = self.load_i32(obj, OBJ_CLASS_IDX_OFFSET);
+            let claims = self.i32c(CLASS_WORD_SLOTS | CLASS_WORD_CLOSED);
+            let held = self.bin(Operator::I32And, word, claims, Type::I32);
+            let none = self.un(Operator::I32Eqz, held, Type::I32);
+            self.check(none, slow);
+        }
         let shape = self.load_i32(obj, SHAPE_OFFSET);
         let row = self.ic_addr(cache * INLINE_IC_STRIDE + IC_TRANS_ROW_OFF);
         let old = self.load_i32(row, IC_TRANS_OLDSHAPE);
@@ -9594,12 +9605,12 @@ impl<'a> Lower<'a> {
     /// `restamp`: the
     /// runtime's two-phase gates (`night_runtime_ctor_restamp`), with its
     /// two common outcomes inline: a word already of the layout stays,
-    /// and a native object under construction for it (its early key none,
-    /// the layout's or a prefix's) with every field's slot is stamped.
-    /// Anything else (a prefix-stamped word advancing, a short or capped
-    /// slot span, not an object) is the helper's.
+    /// and a native object under construction for it (its early key none
+    /// or the layout's) with every field's slot is stamped. Anything else
+    /// (a word stamped or keyed with a prefix, whose slots' names the helper
+    /// checks, a short or capped slot span, not an object) is the helper's.
     fn restamp(&mut self, this: Value, r: [u32; 7]) {
-        let [layout, nfields, keep, prefixes @ ..] = r;
+        let [layout, nfields, keep, ..] = r;
         let done = self.body.add_block();
         let (obj_b, slow) = (self.body.add_block(), self.body.add_block());
         let tag = self.tag_of(this);
@@ -9624,12 +9635,10 @@ impl<'a> Lower<'a> {
         let s_nz = self.bin(Operator::I32Ne, sent, z, Type::I32);
         let km = self.i32c(EARLY_KEY_MAX << EARLY_KEY_SHIFT);
         let key = self.bin(Operator::I32And, w0, km, Type::I32);
-        let mut k_ok = self.bin(Operator::I32Eq, key, z, Type::I32);
-        for k in std::iter::once(layout + 1).chain(prefixes.iter().copied().filter(|&p| p != 0)) {
-            let kv = self.i32c(k << EARLY_KEY_SHIFT);
-            let e = self.bin(Operator::I32Eq, key, kv, Type::I32);
-            k_ok = self.bin(Operator::I32Or, k_ok, e, Type::I32);
-        }
+        let no_key = self.bin(Operator::I32Eq, key, z, Type::I32);
+        let kv = self.i32c((layout + 1) << EARLY_KEY_SHIFT);
+        let own_key = self.bin(Operator::I32Eq, key, kv, Type::I32);
+        let k_ok = self.bin(Operator::I32Or, no_key, own_key, Type::I32);
         let ok = self.bin(Operator::I32And, s_nz, k_ok, Type::I32);
         // A native object with every field's slot.
         let shape = self.load_i32(obj, SHAPE_OFFSET);
@@ -10196,10 +10205,9 @@ impl<'a> Lower<'a> {
         let l = self.layout;
         // The fixed slots MIR does not keep current. The env slot is
         // written through (scopes), and the arguments-object slot holds the
-        // one `args.object` made, if any (the fresh entry cleared it).
-        if l.has_new_target {
-            self.store_i64(vp, l.new_target(), self.new_target);
-        }
+        // one `args.object` made, if any (the fresh entry cleared it). The
+        // new.target slot was written on entry, and a GC since then may have
+        // updated it.
         let w64 = self.un(Operator::I64ExtendI32U, word, Type::I64);
         let tag = self.i64c(TAG_INT32 << 32);
         let wv = self.bin(Operator::I64Or, w64, tag, Type::I64);
