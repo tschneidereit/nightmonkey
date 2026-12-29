@@ -30,7 +30,7 @@ namespace night {
 
 // Bump on any change to the registration block, the layout descriptor, or
 // the NIGHT_ENV_REGIONS wire.
-static constexpr uint32_t NightAotAbiVersion = 15;
+static constexpr uint32_t NightAotAbiVersion = 16;
 
 // Every field-offset / size / flag-bit constant the external reader
 // dereferences. Order is the wire order of `NightLayoutDescriptor::fields`;
@@ -224,11 +224,17 @@ void NightBuildLayoutDescriptor(JSContext* cx);
 // `field`.
 void NightCheckHostAddress(NightLayoutField field, const void* addr);
 
-// Delazify `script`'s function tree and add it to the registration digest
-// without recording a new root (extra compilation roots beyond the user
+// Delazify `script`'s function tree and add it to the scripts that
+// `NightSealSnapshotAddresses` digests, without recording a new root (extra compilation roots beyond the user
 // tree, e.g. self-hosted builtins joining an in-process batch). Requires a
 // prior JS::NightRegisterRoot.
 bool NightAppendDigestTree(JSContext* cx, JS::Handle<JSScript*> script);
+
+// Add the functions of the current realm that exist now and are in no
+// registered tree: those made by `eval`, the Function constructor and other
+// scripts that ran before the snapshot, up to a limit, and those of modules.
+// Requires a prior JS::NightRegisterRoot. Runs a full GC.
+bool NightRegisterLiveFunctions(JSContext* cx);
 
 // Re-derive every raw address the registration block mirrors from the copies
 // the GC traces (the rooted script vectors), so a compacting GC during the
@@ -271,6 +277,20 @@ namespace JS {
 extern JS_PUBLIC_API bool NightRegisterRoot(JSContext* cx,
                                             JS::Handle<JSScript*> script,
                                             bool executedAtInit);
+
+// What a snapshot contains of the source text of its scripts, which
+// `Function.prototype.toString` returns:
+// - `Compressed`: all of it, compressed in chunks of 64 KB that are decompressed
+//   when they are needed.
+// - `Plain`: all of it, as it is.
+// - `None`: nothing. `toString` returns the form of a native function,
+//   `function f() { [native code] }`. Functions that the resumed program
+//   creates have their source.
+enum class NightSource { Compressed, Plain, None };
+
+// Set the source mode of the snapshot to be taken; `Compressed` if this isn't
+// called. Call it in each realm before compiling anything there.
+extern JS_PUBLIC_API void NightSetSource(JSContext* cx, NightSource mode);
 
 // One-time arming after wizer resume; a no-op (returning false) when the
 // module was not transformed. Idempotent.

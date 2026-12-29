@@ -7,14 +7,26 @@ use anyhow::{bail, Context, Result};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 
+/// What the snapshot contains of the program's source text.
+#[derive(Clone, Copy)]
+pub enum SourceText {
+    Compressed,
+    Plain,
+    None,
+}
+
 /// Snapshot `shell` after it has run `program`, returning the snapshot
 /// module bytes.
-pub fn wizen(shell: &Path, program: &Path) -> Result<Vec<u8>> {
+pub fn wizen(shell: &Path, program: &Path, source: SourceText) -> Result<Vec<u8>> {
     let shell_bytes =
         std::fs::read(shell).with_context(|| format!("reading {}", shell.display()))?;
     let mut w = wizer::Wizer::new();
     w.allow_wasi(true)?
-        .init_func("wizer.initialize")
+        .init_func(match source {
+            SourceText::Compressed => "wizer.initialize",
+            SourceText::Plain => "night.initialize.plain",
+            SourceText::None => "night.initialize.none",
+        })
         // The resumed snapshot must NOT re-run the WASI ctors: `_start` has
         // already run at wizening time. Renaming `wizer.resume` over it is
         // what makes the snapshot resumable.

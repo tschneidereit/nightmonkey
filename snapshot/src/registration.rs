@@ -32,6 +32,9 @@ pub struct Registration {
     /// CallObjects -- the closure-captured module handles the analysis
     /// otherwise cannot see through. Keyed by `js::Scope` address.
     pub env_slots: FxHashMap<u32, Vec<(u32, u64)>>,
+    /// The memory (address, length) of the serialized tables, which only this
+    /// reader uses.
+    pub tables: [(u32, u32); 4],
 }
 
 /// One live object transcribed by `js::NightSnapshotCaptureHeap`.
@@ -113,8 +116,13 @@ impl Registration {
             mem.read_u32(addr + OFF_HEAP_OBJECTS)?,
             mem.read_u32(addr + OFF_HEAP_OBJECTS_LEN)?,
         )?;
+        let mut tables = [(0, 0); 4];
+        for (t, off) in tables.iter_mut().zip([OFF_DIGEST, OFF_SELFHOSTED, OFF_REGEX_PROGRAMS, OFF_HEAP_OBJECTS]) {
+            *t = (mem.read_u32(addr + off)?, mem.read_u32(addr + off + 4)?);
+        }
         Ok(Registration {
             addr,
+            tables,
             flags: mem.read_u32(addr + OFF_FLAGS)?,
             roots,
             layout,
@@ -294,6 +302,9 @@ pub struct DigestBinding {
 /// Engine-serialized facts keyed by cell address: per-script gcthing trace
 /// kinds (0xff = null entry) and per-scope binding lists.
 pub struct Digest {
+    /// The scripts of all registered trees and those of the functions that
+    /// belong to none, in registration order.
+    pub scripts: Vec<u32>,
     pub script_gcthing_kinds: FxHashMap<u32, Vec<u8>>,
     pub scope_bindings: FxHashMap<u32, Vec<DigestBinding>>,
     /// Per script, its source position, where the engine recorded one
@@ -314,6 +325,7 @@ impl Digest {
             *pos += 4;
             Ok(v)
         };
+        let mut scripts = Vec::new();
         let mut script_gcthing_kinds = FxHashMap::default();
         let num_scripts = u32_at(&mut pos)?;
         for _ in 0..num_scripts {
@@ -327,6 +339,7 @@ impl Digest {
             while pos & 3 != 0 {
                 pos += 1;
             }
+            scripts.push(script);
             script_gcthing_kinds.insert(script, kinds);
         }
         let mut scope_bindings = FxHashMap::default();
@@ -379,6 +392,7 @@ impl Digest {
             }
         }
         Ok(Digest {
+            scripts,
             script_gcthing_kinds,
             scope_bindings,
             script_pos,

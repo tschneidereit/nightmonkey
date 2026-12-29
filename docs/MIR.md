@@ -941,7 +941,9 @@ anything observable; those that can throw have `err`.
   baseline's helpers; with them the builder covers nearly all JSOps.
 - **Split ops (T):** `getprop.data`, `setprop.data`, `getelem.data`,
   `setelem.data`, `prim.*`: the generic op where it runs no user code,
-  failing where it would (`docs/MIR-MEMORY.md`).
+  failing where it would (`docs/MIR-MEMORY.md`). An element read whose value
+  the program tests (`layout::tested_elems`) goes on with `getelem.data` where
+  `load_elem` fails, so that a read past the end of an array doesn't exit.
 - **Objects:** `load_field`/`store_field` (T), `load_slot`/`store_slot`,
   `init_field` (T), `publish_layout`, `ctor.stamp`, `ctor.publish`,
   `restamp`, `stamp.fresh`, `create_this`, `new_this`, `new_this.init`,

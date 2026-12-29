@@ -3,7 +3,8 @@
 # `nightmonkey` and run the resulting module in Wasmtime, which calls the
 # test's `main()`. A test passes if all its scripts are compiled
 # (`--strict-coverage`) and the module exits with 0. If it has a line
-# `// stats: <text>`, `nightmonkey --stats` must also print `<text>`. Compiling
+# `// stats: <text>`, `nightmonkey --stats` must also print `<text>`. Options in
+# a line `// options: <options>` are passed to `nightmonkey`. Compiling
 # and running a test may each take two minutes.
 #
 #   scripts/run-snapshot-tests.sh [build-dir]
@@ -21,7 +22,8 @@ limit() {
 }
 for t in "$here"/tests/snapshot/*.js; do
   stats=$(sed -n 's|^// stats: ||p' "$t")
-  if out=$(limit "$build/bin/nightmonkey" --strict-coverage --stats --shell "$build/bin/js" "$t" -o "$tmp/out.wasm" 2>&1 &&
+  read -ra options < <(sed -n 's|^// options: ||p' "$t")
+  if out=$(limit "$build/bin/nightmonkey" --strict-coverage --stats ${options[@]+"${options[@]}"} --shell "$build/bin/js" "$t" -o "$tmp/out.wasm" 2>&1 &&
     limit wasmtime run "$tmp/out.wasm" 2>&1) &&
     { [ -z "$stats" ] || grep -qF -- "$stats" <<<"$out"; }; then
     pass=$((pass + 1))

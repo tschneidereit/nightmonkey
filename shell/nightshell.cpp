@@ -46,6 +46,7 @@ using namespace js::shell;
 using js::cli::OptionParser;
 
 static bool enableNightSnapshot = false;
+static JS::NightSource sourceMode = JS::NightSource::Compressed;
 #ifdef ENABLE_JS_NIGHTMONKEY_INPROCESS
 static bool enableNightInprocess = false;
 #endif
@@ -110,6 +111,10 @@ static bool NightSetAsyncStack(JSContext* cx, unsigned argc, JS::Value* vp) {
 }
 
 static bool DefineGlobals(JSContext* cx, JS::HandleObject global) {
+  if (enableNightSnapshot) {
+    JSAutoRealm ar(cx, global);
+    JS::NightSetSource(cx, sourceMode);
+  }
   return JS_DefineFunction(cx, global, "nightSetAsyncStack", NightSetAsyncStack,
                            1, 0) &&
          JS_DefineFunction(cx, global, "nightTierEnabled", NightTierEnabled, 0,
@@ -191,6 +196,19 @@ static void WizerInit() {
 }
 
 WIZER_INIT(WizerInit);
+
+// The same as `wizer.initialize` for the other source modes (`JS::NightSource`):
+// under wizer, there are no arguments to choose one.
+#  define NIGHT_INIT(name, mode)                            \
+    extern "C" __attribute__((export_name(name))) void      \
+        night_initialize_##mode() {                         \
+      __wasm_call_ctors();                                  \
+      sourceMode = JS::NightSource::mode;                   \
+      WizerInit();                                          \
+    }
+NIGHT_INIT("night.initialize.plain", Plain)
+NIGHT_INIT("night.initialize.none", None)
+#  undef NIGHT_INIT
 
 int main(int argc, char** argv) {
   if (!wizenedContext) {

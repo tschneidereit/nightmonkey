@@ -509,7 +509,8 @@ The MIR tier declines more scripts, by op coverage and size (MIR.md
 §11); such a script is compiled as baseline alone.
 
 Other limitations:
-- The module ops compile, but module scripts never reach the compiler:
+- The module ops compile, and so do the functions of modules that exist when a
+  snapshot is taken. The top level of a module never reaches the compiler:
   the module loader does not call the hook that registers a script
   (`docs/TODO`).
 - Baseline does not run `validate()` on its bodies, because waffle's

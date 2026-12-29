@@ -66,6 +66,12 @@ impl Image {
         Ok(())
     }
 
+    pub fn clear(&mut self, addr: u32, len: u32) -> Result<()> {
+        let range = addr as usize..addr as usize + len as usize;
+        self.bytes.get_mut(range).with_context(|| format!("image clear out of bounds: {addr:#x}+{len}"))?.fill(0);
+        Ok(())
+    }
+
     pub fn write_u32(&mut self, addr: u32, value: u32) -> Result<()> {
         self.write_bytes(addr, &value.to_le_bytes())
     }

@@ -33,6 +33,8 @@
 #include "vm/StaticStrings.h"
 #include "vm/StringType.h"
 
+#include "gc/GC-inl.h"
+#include "vm/JSContext-inl.h"
 #include "vm/JSScript-inl.h"
 
 namespace js {
@@ -71,10 +73,16 @@ void NightBuildLayoutDescriptor(JSContext* cx) {
 #undef NIGHT_LAYOUT_FILL
 }
 
+using ScriptSet =
+    HashSet<BaseScript*, DefaultHasher<BaseScript*>, SystemAllocPolicy>;
+
 // Eagerly delazify every function script reachable from `script` so the
-// snapshot contains bytecode for the whole tree, collecting the scripts.
+// snapshot contains bytecode for the whole tree, collecting the scripts. If
+// `seen` is given, scripts in it are left out with their inner functions, and
+// the others are added to it.
 static bool DelazifyTree(JSContext* cx, JS::Handle<JSScript*> script,
-                         GCVector<JSScript*, 0, SystemAllocPolicy>& scripts) {
+                         GCVector<JSScript*, 0, SystemAllocPolicy>& scripts,
+                         ScriptSet* seen = nullptr) {
   Rooted<GCVector<JSScript*, 0, SystemAllocPolicy>> worklist(cx);
   if (!worklist.append(script)) {
     return false;
@@ -83,9 +91,20 @@ static bool DelazifyTree(JSContext* cx, JS::Handle<JSScript*> script,
   Rooted<JSFunction*> fun(cx);
   while (!worklist.empty()) {
     current = worklist.popCopy();
+    if (seen) {
+      auto p = seen->lookupForAdd(current);
+      if (p) {
+        continue;
+      }
+      if (!seen->add(p, current)) {
+        return false;
+      }
+    }
     if (!scripts.append(current)) {
       return false;
     }
+    // A function that a GC relazifies loses its compiled code.
+    current->clearAllowRelazify();
     for (JS::GCCellPtr thing : current->gcthings()) {
       if (!thing.is<JSObject>()) {
         continue;
@@ -302,18 +321,75 @@ bool js::night::NightSealSnapshotAddresses(JSContext* cx) {
 
 bool js::night::NightAppendDigestTree(JSContext* cx,
                                       JS::Handle<JSScript*> script) {
-  NightRegistration& reg = gNightRegistration;
-  if (reg.numRoots == 0 || !gNightAllScripts || !gDigest) {
+  return gNightAllScripts &&
+         DelazifyTree(cx, script, gNightAllScripts->get());
+}
+
+// How much bytecode to compile of functions that evaluated source made. A program
+// can make arbitrarily many, for example one per template. Their code is about 150
+// times as large as the bytecode.
+static constexpr size_t kMaxEvaluatedBytecode = 512 * 1024;
+
+bool js::night::NightRegisterLiveFunctions(JSContext* cx) {
+  if (gNightRegistration.numRoots == 0 || !gNightAllScripts) {
     return false;
   }
-  if (!DelazifyTree(cx, script, gNightAllScripts->get())) {
-    return false;
+  // Leaves only scripts that something refers to.
+  JS::PrepareForFullGC(cx);
+  JS::NonIncrementalGC(cx, JS::GCOptions::Normal, JS::GCReason::API);
+
+  gc::AutoSuppressGC nogc(cx);
+  ScriptSet seen;
+  for (JSScript* script : gNightAllScripts->get()) {
+    if (!seen.put(script)) {
+      return false;
+    }
   }
-  if (!BuildDigest(cx, gNightAllScripts->get(), *gDigest)) {
-    return false;
+  JS::RootedVector<JSObject*> functions(cx);
+  for (auto script = cx->zone()->cellIter<BaseScript>(); !script.done();
+       script.next()) {
+    if (script->function() && script->realm() == cx->realm() &&
+        !script->selfHosted() && !script->hasNonSyntacticScope() &&
+        !seen.has(script) && !functions.append(script->function())) {
+      return false;
+    }
   }
-  reg.digest = uint32_t(reinterpret_cast<uintptr_t>(gDigest->data()));
-  reg.digestLen = uint32_t(gDigest->size());
+  JS::Rooted<JSFunction*> fun(cx);
+  JS::Rooted<JSScript*> script(cx);
+  // Counts those of an earlier call too.
+  static size_t evaluatedBytecode = 0;
+  size_t omitted = 0;
+  auto& scripts = gNightAllScripts->get();
+  for (JSObject* obj : functions) {
+    fun = &obj->as<JSFunction>();
+    // An inner function of a function that is still lazy is part of the tree
+    // of that function, which is alive too.
+    if (!fun->hasBytecode() && !fun->baseScript()->isReadyForDelazification()) {
+      continue;
+    }
+    script = JSFunction::getOrCreateScript(cx, fun);
+    if (!script) {
+      return false;
+    }
+    bool evaluated = !script->enclosingScope()->hasOnChain(ScopeKind::Module);
+    if (evaluated && evaluatedBytecode >= kMaxEvaluatedBytecode) {
+      omitted++;
+      continue;
+    }
+    size_t first = scripts.length();
+    if (!DelazifyTree(cx, script, scripts, &seen)) {
+      return false;
+    }
+    for (size_t i = first; evaluated && i < scripts.length(); i++) {
+      evaluatedBytecode += scripts[i]->length();
+    }
+  }
+  if (omitted) {
+    fprintf(stderr,
+            "night: WARNING: evaluated source made too many functions, %zu of "
+            "them stay interpreted\n",
+            omitted);
+  }
   return true;
 }
 

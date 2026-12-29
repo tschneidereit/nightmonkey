@@ -205,6 +205,12 @@ nightmonkey --shell build/bin/js program.js --keep-snapshot snap.wasm -o out.was
 nightmonkey snap.wasm -o out.wasm      # recompile without re-wizening
 ```
 
+The module contains the program's source text in compressed form, for
+`Function.prototype.toString`. `--source plain` keeps it uncompressed, and
+`--source none` leaves it out, so that functions print like native ones. If you
+run Wizer on the shell yourself, pass `--init-func night.initialize.plain` or
+`--init-func night.initialize.none` instead.
+
 `nightmonkey --help` lists the diagnostics (`--stats`, `--dump-tiers`,
 `--dump-mir`, `--dump-facts`, `--dump-graph`, ...), the instrumentation
 switches (`--mir-exit-census`, `--block-census`) and the compilation

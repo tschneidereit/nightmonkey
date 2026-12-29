@@ -273,8 +273,12 @@ pub fn serialize_fuse_table(env: &EnvLayout, atoms: &mut translate::AtomTable) -
     out
 }
 
+/// Marks the length of a Latin-1 name in the atom table (`BuildAtoms`).
+const ATOM_LATIN1: u32 = 1 << 31;
+
 /// Serialize the property-name atom table: `u32 count`, then `count` ×
-/// (`u32 char_len`, `char_len` × `u16` UTF-16 code units). `atomId` is the
+/// (`u32`, characters). The word is the number of characters, with the high bit
+/// set if they are Latin-1 bytes and not UTF-16 code units. `atomId` is the
 /// index. `night_runtime_install_env` interns each to a `JSAtom*`; the generic
 /// property helpers index by `atomId`. Little-endian throughout.
 ///
@@ -293,9 +297,13 @@ pub fn serialize_atom_table(env: &EnvLayout, atoms: &mut translate::AtomTable) -
     }
     out.extend_from_slice(&(atoms.emitted_len() as u32).to_le_bytes());
     for name in atoms.emitted_names() {
-        out.extend_from_slice(&(name.len() as u32).to_le_bytes());
-        for &u in name.chars() {
-            out.extend_from_slice(&u.to_le_bytes());
+        let len = name.len() as u32;
+        if name.chars().iter().all(|&u| u <= 0xFF) {
+            out.extend_from_slice(&(len | ATOM_LATIN1).to_le_bytes());
+            out.extend(name.chars().iter().map(|&u| u as u8));
+        } else {
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend(name.chars().iter().flat_map(|u| u.to_le_bytes()));
         }
     }
     for w in tail {

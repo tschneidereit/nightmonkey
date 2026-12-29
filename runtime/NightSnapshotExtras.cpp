@@ -13,8 +13,10 @@
 #include <algorithm>
 #include <array>
 #include <functional>
+#include <malloc.h>
 #include <set>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string>
 #include <string_view>
 #include <string.h>
@@ -25,8 +27,10 @@
 #include "irregexp/RegExpShim.h"  // ByteArrayData::data (inline)
 #include "gc/AllocKind.h"
 #include "js/GCVector.h"
+#include "js/RealmOptions.h"
 #include "runtime/Night.h"
 #include "runtime/NightEnv.h"
+#include "runtime/NightInlineHeap.h"
 #include "runtime/NightRegistration.h"
 #include "vm/ArrayObject.h"
 #include "vm/EnvironmentObject.h"
@@ -876,7 +880,62 @@ void js::night::NightSetWizening(bool on) {
   gNightHooks.minConstructorThisSlots = on ? uint32_t(kWizenThisSlots) : 0;
 }
 
-bool js::NightSnapshotCaptureHeap(JSContext* cx) {
+static JS::NightSource gSourceMode = JS::NightSource::Compressed;
+
+static void SetDiscardSource(JS::Realm* realm, bool discard) {
+  // The engine only lets embedders set this when they create the realm.
+  const_cast<JS::RealmBehaviors&>(realm->behaviors()).setDiscardSource(discard);
+}
+
+void JS::NightSetSource(JSContext* cx, NightSource mode) {
+  gSourceMode = mode;
+  SetDiscardSource(cx->realm(), mode == NightSource::None);
+}
+
+// Apply the source mode to the scripts that exist: compress the sources that
+// get smaller, and let the resumed program keep the sources that it compiles.
+static bool FinishSources(JSContext* cx) {
+  // The minimum of `ScriptSource::tryCompressOffThread`.
+  constexpr size_t kMinLength = 256;
+  if (gSourceMode == JS::NightSource::None) {
+    for (RealmsIter realm(cx->runtime()); !realm.done(); realm.next()) {
+      SetDiscardSource(realm, false);
+    }
+  }
+  if (gSourceMode != JS::NightSource::Compressed) {
+    return true;
+  }
+  JS::RootedVector<BaseScript*> scripts(cx);
+  {
+    gc::AutoSuppressGC nogc(cx);
+    std::set<ScriptSource*> seen;
+    for (ZonesIter zone(cx->runtime(), SkipAtoms); !zone.done(); zone.next()) {
+      for (auto script = zone->cellIter<BaseScript>(); !script.done(); script.next()) {
+        ScriptSource* source = script->scriptSource();
+        if (!seen.insert(source).second) {
+          continue;
+        }
+        ScriptSource::DataReader reader(source);
+        if (reader.hasSourceText() && reader->hasUncompressedSource() &&
+            reader->length() >= kMinLength && !scripts.append(script)) {
+          return false;
+        }
+      }
+    }
+  }
+  JS::Rooted<BaseScript*> script(cx);
+  for (BaseScript* s : scripts) {
+    script = s;
+    // This returns false if the source wouldn't get smaller.
+    (void)SynchronouslyCompressSource(cx, script);
+    if (cx->isExceptionPending()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool CaptureHeap(JSContext* cx) {
   gWizening = false;
   night::NightRegistration& reg = night::gNightRegistration;
   if (reg.numRoots == 0) {
@@ -887,9 +946,12 @@ bool js::NightSnapshotCaptureHeap(JSContext* cx) {
     return false;
   }
 
-  // The top level may have created more regexps. This allocates, so it comes
-  // before the last GC.
-  if (!CaptureRegexPrograms(cx)) {
+  // The top level may have created more functions and regexps. This allocates,
+  // so it comes before the last GC.
+  if (!night::NightRegisterLiveFunctions(cx) || !CaptureSelfHosted(cx)) {
+    return false;
+  }
+  if (!CaptureRegexPrograms(cx) || !FinishSources(cx)) {
     return false;
   }
 
@@ -1170,4 +1232,61 @@ bool js::NightSnapshotCaptureHeap(JSContext* cx) {
           entries.size());
 #endif
   return true;
+}
+
+#ifdef __wasi__
+// Zero the free blocks of the malloc heap and the free part of the nursery, so
+// that their old contents, mostly the parser's, don't become part of the
+// snapshot.
+//
+// For the malloc heap, this allocates the free blocks, clears them and frees
+// them again. dlmalloc only grows the memory for a request that no free block
+// can hold, which happens once, by 128 KB. From then on, a block past the old
+// end means that all free blocks of that size are taken.
+static void ClearFreedMemory(JSContext* cx) {
+  struct Block {
+    Block* next;
+  };
+  uint32_t position = 0;
+  uint32_t nurseryEnd = 0;
+  js::night::NightNurseryAddresses(cx, &position, &nurseryEnd);
+  if (position) {
+    auto* from = *reinterpret_cast<char**>(position);
+    memset(from, 0, *reinterpret_cast<char**>(nurseryEnd) - from);
+  }
+
+  Block* taken = nullptr;
+  uintptr_t end = __builtin_wasm_memory_size(0) * uintptr_t(65536);
+  for (size_t size = 32 * 1024; size >= 32; size /= 2) {
+    for (;;) {
+      auto* block = static_cast<Block*>(malloc(size));
+      if (!block) {
+        break;
+      }
+      memset(static_cast<void*>(block), 0, malloc_usable_size(block));
+      block->next = taken;
+      taken = block;
+      if (reinterpret_cast<uintptr_t>(block) >= end) {
+        break;
+      }
+    }
+  }
+  while (taken) {
+    Block* block = taken;
+    taken = block->next;
+    block->next = nullptr;
+    // Without this, the compiler removes the stores to a block about to be freed.
+    asm volatile("" : : "r"(block) : "memory");
+    free(block);
+  }
+}
+#endif
+
+bool js::NightSnapshotCaptureHeap(JSContext* cx) {
+  // The tables that this builds are freed when it returns.
+  bool ok = CaptureHeap(cx);
+#ifdef __wasi__
+  ClearFreedMemory(cx);
+#endif
+  return ok;
 }

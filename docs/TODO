@@ -1,7 +1,7 @@
-- module scripts are never compiled by any tier: the shell loads a root
+- the top level of a module is never compiled by any tier, and the in-process
+  flow doesn't compile the functions of modules either: the shell loads a root
   module through the module loader, which never calls the `scriptCompiled`
-  extension hook, so neither the in-process batch nor snapshot
-  registration sees module scripts. Register module roots in both flows.
+  extension hook. Register module roots in both flows.
 - move abstract-interpretation transfer func for ops to types analysis
   (currently in emitter)
 - use a DSL to write lowering cases and type transfer functions for each op?

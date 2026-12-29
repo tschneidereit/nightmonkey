@@ -19,6 +19,8 @@ const SOURCE_OTHER: u32 = 0xffff_ffff;
 pub struct WalkOutput {
     pub source: Source,
     pub root_ids: Vec<SourceObjectId>,
+    /// How many scripts belong to functions in no root's tree.
+    pub n_rootless: usize,
     /// Source id of each walked script -> its BaseScript linear-memory
     /// address (the nightFuncIndex_ patch target).
     pub script_addr: FxHashMap<u32, u32>,
@@ -73,6 +75,7 @@ pub fn walk(mem: &impl MemAccess, reg: &Registration) -> Result<WalkOutput> {
         w.drain()?;
         root_ids.push(SourceObjectId::new(id));
     }
+    let n_rooted = w.script_addr.len();
     // The live global, when the snapshot was taken after the top level ran:
     // its own properties are the heap oracle's entry point.
     if reg.global_object != 0 {
@@ -82,6 +85,13 @@ pub fn walk(mem: &impl MemAccess, reg: &Registration) -> Result<WalkOutput> {
         if id != SOURCE_OTHER {
             w.source.global_object = Some(SourceObjectId::new(id));
         }
+    }
+    // Functions that no root's tree contains, such as those made by the
+    // Function constructor before the snapshot.
+    for &script in &reg.digest.scripts {
+        let kind_script = w.lay.get(Field::traceKindScript) as u8;
+        w.add(script, kind_script)?;
+        w.drain()?;
     }
     // Objects that only opaque objects refer to.
     let mut heap: Vec<u32> = reg.heap.keys().copied().collect();
@@ -94,6 +104,7 @@ pub fn walk(mem: &impl MemAccess, reg: &Registration) -> Result<WalkOutput> {
     Ok(WalkOutput {
         source: w.source,
         root_ids,
+        n_rootless: w.script_addr.len() - n_rooted,
         script_addr: w.script_addr,
         object_addr: w.object_addr,
     })

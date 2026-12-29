@@ -41,12 +41,26 @@ Two deployment modes use the same analysis and translator.
 
 1. The wasm32-wasi shell compiles and registers script roots.
 2. Registration delazifies reachable function trees and serializes information
-   an external memory reader cannot safely derive.
-3. Wizer captures the initialized module.
-4. The host `nightmonkey` tool reads the registration block and snapshot,
+   an external memory reader cannot safely derive. After the top level has run,
+   it adds the functions that belong to no registered tree
+   (`NightRegisterLiveFunctions`): those that `eval` or the Function constructor
+   made, up to a limit on their bytecode size, and those of modules.
+3. The source texts are compressed. `Function.prototype.toString`, and the first
+   call of a function that wasn't compiled yet, decompress the chunk of 64 KB
+   that they need. The embedder can also keep the plain text or leave it out
+   (`JS::NightSetSource`). Without it, the engine compiles all functions at
+   once, and functions print like native ones.
+4. The last GC runs, and freed `malloc` memory and the free part of the nursery
+   are zeroed. Otherwise the snapshot would contain what the parser and the
+   program left there, which can be a third or half of its data and can include
+   parts of the source or of files read at build time. Free cells in the tenured
+   heap aren't cleared.
+5. Wizer captures the initialized module.
+6. The host `nightmonkey` tool reads the registration block and snapshot,
    constructs `Source`, runs analysis, appends compiled functions, lays out AOT
-   data, and patches function indices and object stamps.
-5. On resume, `JS::NightActivate` installs the environment and enables AOT
+   data, and patches function indices and object stamps. It clears the tables
+   that only it reads.
+7. On resume, `JS::NightActivate` installs the environment and enables AOT
    dispatch.
 
 ### In-process flow

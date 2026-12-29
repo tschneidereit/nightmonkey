@@ -1556,7 +1556,7 @@ static void BuildBindingOfAtom() {
 }
 
 // Build the property-name atom table from the merge-embedded data (`u32 count`,
-// then `count` x (`u32 char_len`, `char_len` x LE `u16`)).
+// then `count` x (`u32`, characters): `serialize_atom_table`).
 static void BuildAtoms(uint32_t atom_ptr, uint32_t atom_len) {
   JSContext* cx = CurrentNightContext();
   RtNames(cx).atoms.clear();
@@ -1570,14 +1570,21 @@ static void BuildAtoms(uint32_t atom_ptr, uint32_t atom_len) {
     if (br.remaining() < sizeof(uint32_t)) {
       return;
     }
-    uint32_t clen = br.u32();
-    if (br.remaining() < size_t(clen) * 2) {
+    uint32_t word = br.u32();
+    bool latin1 = word >> 31;
+    size_t clen = word & 0x7FFFFFFF;
+    size_t bytes = latin1 ? clen : clen * 2;
+    if (br.remaining() < bytes) {
       return;
     }
     std::u16string s;
-    s.resize(clen);
-    memcpy(s.data(), br.p, size_t(clen) * 2);  // LE u16 == char16_t on LE
-    br.p += size_t(clen) * 2;
+    if (latin1) {
+      s.assign(br.p, br.p + clen);
+    } else {
+      s.resize(clen);
+      memcpy(s.data(), br.p, bytes);  // LE u16 == char16_t on LE
+    }
+    br.p += bytes;
     RtNames(cx).atoms.push_back(std::move(s));
   }
   // The private names (`serialize_atom_table`).

@@ -42,6 +42,8 @@ struct Args {
     shell: Option<PathBuf>,
     #[cfg(all(feature = "wizen", unix))]
     keep_snapshot: Option<PathBuf>,
+    #[cfg(all(feature = "wizen", unix))]
+    source: Option<wizen::SourceText>,
     keep_names: bool,
     dump_graph: bool,
     opts: Options,
@@ -54,6 +56,9 @@ Input
   --shell <path>           the wasm JS shell to wizen the program into;
                            required for a .js input
   --keep-snapshot <path>   also write the intermediate wizer snapshot here
+  --source <s>             the program's source text in the module, for
+                           Function.prototype.toString: compressed (default),
+                           plain, or none (functions print as native ones)
 ";
 
 #[cfg(not(all(feature = "wizen", unix)))]
@@ -123,6 +128,8 @@ fn parse_args() -> Result<Args> {
     let mut shell = None;
     #[cfg(all(feature = "wizen", unix))]
     let mut keep_snapshot = None;
+    #[cfg(all(feature = "wizen", unix))]
+    let mut source = None;
     let mut keep_names = false;
     let mut dump_graph = false;
     let mut opts = Options::default();
@@ -143,6 +150,15 @@ fn parse_args() -> Result<Args> {
             #[cfg(all(feature = "wizen", unix))]
             "--keep-snapshot" => {
                 keep_snapshot = Some(PathBuf::from(val(&mut it, "--keep-snapshot")?))
+            }
+            #[cfg(all(feature = "wizen", unix))]
+            "--source" => {
+                source = Some(match val(&mut it, "--source")?.as_str() {
+                    "compressed" => wizen::SourceText::Compressed,
+                    "plain" => wizen::SourceText::Plain,
+                    "none" => wizen::SourceText::None,
+                    s => bail!("--source is compressed, plain or none, not `{s}`"),
+                })
             }
             "--keep-names" => keep_names = true,
             "--dump-graph" => dump_graph = true,
@@ -166,6 +182,8 @@ fn parse_args() -> Result<Args> {
         shell,
         #[cfg(all(feature = "wizen", unix))]
         keep_snapshot,
+        #[cfg(all(feature = "wizen", unix))]
+        source,
         keep_names,
         dump_graph,
         opts,
@@ -195,7 +213,7 @@ fn main() -> Result<()> {
                 .shell
                 .as_deref()
                 .context("--shell <wasm> is required when the input is a program")?;
-            bytes = wizen::wizen(shell, &args.input)
+            bytes = wizen::wizen(shell, &args.input, args.source.unwrap_or(wizen::SourceText::Compressed))
                 .with_context(|| format!("wizening {input} against {}", shell.display()))?;
             if stats {
                 eprintln!("nightmonkey: [time] wizen {}ms", t0.elapsed().as_millis());
@@ -203,6 +221,11 @@ fn main() -> Result<()> {
         }
         #[cfg(not(all(feature = "wizen", unix)))]
         bail!("this nightmonkey build accepts only an existing wizer snapshot (.wasm)");
+    } else {
+        #[cfg(all(feature = "wizen", unix))]
+        if args.source.is_some() {
+            bail!("--source needs a program as input: a snapshot has its source text already");
+        }
     }
     #[cfg(all(feature = "wizen", unix))]
     if let Some(path) = &args.keep_snapshot {
@@ -251,9 +274,10 @@ fn main() -> Result<()> {
     let root_id = walk_out.root_ids[0];
     if stats {
         eprintln!(
-            "nightmonkey: walked {} objects ({} selfhosted roots, {} regex programs), \
-             image+walk {}ms",
+            "nightmonkey: walked {} objects ({} rootless scripts, {} selfhosted roots, \
+             {} regex programs), image+walk {}ms",
             source.objects.len(),
+            walk_out.n_rootless,
             wreg.selfhosted.len(),
             n_regex,
             t.elapsed().as_millis()
@@ -760,6 +784,10 @@ fn main() -> Result<()> {
     }
     img.write_u32(reg_addr + OFF_COMPILED, 1)?;
     img.write_u32(reg_addr + OFF_TOOL_VERSION, TOOL_VERSION)?;
+    // Only this tool reads these tables.
+    for (addr, len) in wreg.tables {
+        img.clear(addr, len)?;
+    }
 
     image::update(&mut m, &img);
     let t = std::time::Instant::now();
