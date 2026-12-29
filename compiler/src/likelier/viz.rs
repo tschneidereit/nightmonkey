@@ -356,12 +356,6 @@ impl Ctx<'_, '_> {
         for (&site, &c) in &f.aliased_sites {
             add(site, format!("closure variable claim: {}", claim(c)));
         }
-        for (&site, root) in &f.array_alloc_sites {
-            add(site, format!("array allocation: region {root}{}", self.elem_claim(*root)));
-        }
-        for (&site, root) in &f.array_elem_recv {
-            add(site, format!("array element receiver: region {root}{}", self.elem_claim(*root)));
-        }
         for (&site, &k) in &f.lit_stamps {
             add(site, format!("literal stamps L{}", k.get()));
         }
@@ -389,13 +383,6 @@ impl Ctx<'_, '_> {
             add(site, format!("analysis receiver: {k:?}"));
         }
         m
-    }
-
-    fn elem_claim(&self, root: crate::ids::RegionRoot) -> String {
-        match self.facts.array_elem_claims.get(&root) {
-            Some(&(p, r)) => format!(", elements {} in [{}, {}]", prims(p), r.lo, r.hi),
-            None => String::new(),
-        }
     }
 
     /// Every `LikelyFacts` row keyed by a script, and its formals',
@@ -457,13 +444,7 @@ impl Ctx<'_, '_> {
             let fields: Vec<String> = c
                 .fields
                 .iter()
-                .map(|fl| {
-                    let mut t = format!("{}: {}", self.name(fl.name), claim(fl.types));
-                    if let Some(r) = fl.range {
-                        t.push_str(&format!(" in [{}, {}]", r.lo, r.hi));
-                    }
-                    t
-                })
+                .map(|fl| format!("{}: {}", self.name(fl.name), claim(fl.types)))
                 .collect();
             m.insert(k.get(), format!("{{{}}}", fields.join(", ")));
         }

@@ -393,8 +393,7 @@ baseline: running user code is baseline's.
 pure lookups (`GetPropertyPure`, `LookupPropertyPure`). Stores use the
 engine's own set behind those checks, comparing the object's class word
 before and after for a demotion of TYPES, SLOTS, the closed claim or the
-class. RANGES, which no MIR claim reads, may drop as on every engine
-store.
+class.
 
 Two rules for such a helper:
 - **It must accept every case a program commonly hits.** A refusal is an

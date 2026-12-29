@@ -38,9 +38,9 @@ use super::types::{ClassId, NameId, ObjType, TypeSet};
 use super::{SharedCtorSite, Solver};
 use crate::constants::{LAY_CAP, MAX_DELEG_DEPTH, MAX_SITE_TARGETS, MAX_TRACKED_FORMALS};
 use crate::facts::LikelyFacts;
-use crate::facts::{CallResolution, Claim, ClassFacts, ClassFieldFacts, ValueRange};
+use crate::facts::{CallResolution, Claim, ClassFacts, ClassFieldFacts};
 use crate::ids::{
-    ArgIndex, FormalIndex, LayoutKey, Pc, RegionRoot, ScriptId, Site, SlotIndex, VarId,
+    ArgIndex, FormalIndex, LayoutKey, Pc, ScriptId, Site, SlotIndex, VarId,
 };
 use crate::opsem::{Prims, PRIM_DOUBLE, PRIM_INT32, PRIM_NULL, PRIM_UNDEFINED};
 use rustc_hash::FxHashMap as HashMap;
@@ -458,15 +458,13 @@ fn ordered_groups(sv: &Solver<'_>, rows: &RowSet) -> Vec<GroupId> {
 }
 
 /// One predicted layout row: the field names in slot order, with the claim
-/// and the value range each position carries.
+/// of each position.
 ///
-/// Keying one map by a row makes "a key has all three, of the same length"
-/// a type rather than a convention, and gives the mask/range pairing rule
-/// (`pair_ranges`) exactly one place to be applied.
+/// Keying one map by a row makes "a key has both, of the same length"
+/// a type rather than a convention.
 struct LayoutRowFacts {
     names: Vec<NameId>,
     masks: Vec<Prims>,
-    ranges: Vec<Option<ValueRange>>,
 }
 
 /// The predicted-instance-layout half of the analysis: what each
@@ -1583,9 +1581,8 @@ impl LayoutPlan {
         self.rows.get(&key).map_or(&[], |r| &r.names)
     }
 
-    /// Mint a key for `names`, reading each position's claim and range off
-    /// `class`'s view cells. The one place a layout row is created, so the
-    /// one place the mask/range pairing has to hold.
+    /// Mint a key for `names`, reading each position's claim off
+    /// `class`'s view cells. The one place a layout row is created.
     fn add_row(&mut self, sv: &Solver<'_>, class: Option<ClassId>, names: Vec<NameId>) -> u32 {
         let key = self.next_key;
         self.next_key += 1;
@@ -1597,21 +1594,7 @@ impl LayoutPlan {
                     .unwrap_or(Prims::EMPTY)
             })
             .collect();
-        let ranges = pair_ranges(
-            &masks,
-            names
-                .iter()
-                .map(|n| class.and_then(|c| sv.class_view_range(c, *n)))
-                .collect(),
-        );
-        self.rows.insert(
-            key,
-            LayoutRowFacts {
-                names,
-                masks,
-                ranges,
-            },
-        );
+        self.rows.insert(key, LayoutRowFacts { names, masks });
         key
     }
 
@@ -1724,28 +1707,6 @@ impl LayoutPlan {
     }
 }
 
-/// A range row is meaningful only where the mask row claims: pair them at
-/// every insertion so the two can never drift apart.
-///
-/// Narrowed further to INT32-only masks. The store-side check that
-/// maintains a range is then two compares on the int32 payload, licensed by
-/// the tag check the mask arm already emits; an int|double field would need
-/// the same bounds tested in f64 as well, which buys nothing on the
-/// populations this targets (integer digit arrays and plain int fields).
-fn pair_ranges(masks: &[Prims], ranges: Vec<Option<ValueRange>>) -> Vec<Option<ValueRange>> {
-    masks
-        .iter()
-        .zip(ranges)
-        .map(|(&m, r)| {
-            if m == Prims::from_bits(PRIM_INT32.bits()) {
-                r
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
 /// The slot half of a property fact: which keys agree, where the field
 /// sits in them, and what the position claims.
 #[derive(Clone, Copy)]
@@ -1790,12 +1751,6 @@ struct Delegation {
 struct SiteFactTotals {
     /// (key, slot) positions some typed read site actually consumes.
     typed_read_positions: HashSet<(LayoutKey, SlotIndex)>,
-    /// Element read sites an array claim could fold at.
-    array_fold_reads: u32,
-    /// Element write sites whose receiver did not resolve to one array
-    /// population, and which therefore owe the maintenance duty
-    /// unconditionally.
-    array_unresolved_writes: u32,
 }
 
 impl Solver<'_> {
@@ -1854,7 +1809,6 @@ impl Solver<'_> {
         let totals = self.emit_site_facts(&mut facts, &plan);
         self.emit_arg_cls(&mut facts, &plan);
         self.emit_class_rows(&mut facts, &plan, &totals.typed_read_positions);
-        self.emit_array_claims(&mut facts, &totals);
         facts.n_classes = self.heap.classes.len();
         facts.n_cons = self.engine.cons.len();
         // Drops the fixpoint recorded but never reported, plus everything
@@ -2363,7 +2317,7 @@ impl Solver<'_> {
                 }
             }
             if name == self.names_of.elems {
-                self.emit_elem_site(facts, site, is_read, &mut totals);
+                self.emit_elem_site(facts, site, is_read);
                 continue;
             }
             if is_read {
@@ -2613,28 +2567,13 @@ impl Solver<'_> {
         totals
     }
 
-    /// One element site: the typed-array kind, the value claim, and the
-    /// array-claim cost/benefit tally.
+    /// One element site: the typed-array kind and the value claim.
     fn emit_elem_site(
         &self,
         facts: &mut LikelyFacts,
         site: Site,
         is_read: bool,
-        totals: &mut SiteFactTotals,
     ) {
-        let recv_root = self
-            .site_recv_class
-            .get(&site)
-            .and_then(Agreed::get)
-            .map(|&c| self.engine.region_root(c))
-            .filter(|&r| self.heap[r].is_array);
-        if is_read {
-            if recv_root.is_some() {
-                totals.array_fold_reads += 1;
-            }
-        } else if recv_root.is_none() {
-            totals.array_unresolved_writes += 1;
-        }
         if let Some(&tk) = self.site_recv_ta.get(&site).and_then(Agreed::get) {
             facts.ta_elem_sites.insert(site, tk);
         }
@@ -2832,7 +2771,7 @@ impl Solver<'_> {
     }
 
     /// The per-layout field rows the translator reads: name, write-tier
-    /// claim, value range, and the typed-tier claim.
+    /// claim and the typed-tier claim.
     fn emit_class_rows(
         &self,
         facts: &mut LikelyFacts,
@@ -2874,7 +2813,6 @@ impl Solver<'_> {
         }
         for (&k, row) in &plan.rows {
             let prims = &row.masks;
-            let ranges = &row.ranges;
             let typed = typed_prims_by_class.get(&k);
             let fields = row
                 .names
@@ -2888,7 +2826,6 @@ impl Solver<'_> {
                         .unwrap_or(Claim::NONE),
                     name: *n,
                     prims: prims.get(i).copied().unwrap_or(Prims::EMPTY),
-                    range: ranges.get(i).copied().flatten(),
                     // An absent typed row means "same as the write tier",
                     // so the effective fullword claim is the write claim.
                     typed_prims: typed
@@ -2904,94 +2841,6 @@ impl Solver<'_> {
             facts
                 .group_tables
                 .insert(LayoutKey::new(lo), (pt.to_vec(), pm.clone()));
-        }
-    }
-
-    /// Array element claims. A claim is keyed on the class-region root,
-    /// never a member site: `region_root` already merged the sites whose
-    /// arrays flowed together, and the root's cell holds their joined
-    /// evidence -- keying a member would let a tight sibling claim cover a
-    /// wilder population.
-    ///
-    /// Cost gate. An element write whose receiver did not resolve to a
-    /// single array population owes the maintenance duty unconditionally:
-    /// an element has no name to gate on, so unlike a field store it cannot
-    /// be shown irrelevant to every claim. That duty is paid at every such
-    /// site in the bundle, while the benefit accrues only at read sites a
-    /// claim can fold. Where the writes outnumber the folds the dimension
-    /// is pure tax, which is the shape of a large compiled-to-JS bundle:
-    /// one claiming population against thousands of unresolved element
-    /// writes. Static site counts only; no profile.
-    fn emit_array_claims(&self, facts: &mut LikelyFacts, totals: &SiteFactTotals) {
-        if totals.array_fold_reads <= totals.array_unresolved_writes {
-            return;
-        }
-        let n_elems = self.names_of.elems;
-        let mut roots: Vec<ClassId> = Vec::new();
-        for (i, ci) in self.heap.classes.iter().enumerate() {
-            if !ci.is_array || ci.ta_kind.is_some() {
-                continue;
-            }
-            let c = ClassId(u32::try_from(i).unwrap());
-            let root = self.engine.region_root(c);
-            if let ClassKey::Site(site) = ci.key {
-                facts
-                    .array_alloc_sites
-                    .insert(site, RegionRoot::new(root.0));
-            }
-            if !roots.contains(&root) {
-                roots.push(root);
-            }
-        }
-        // Per-site receiver root, for both reads (the fold) and writes (the
-        // maintenance duty). Keyed by pc, so a field site on an array
-        // receiver can land here too -- harmless, the translator only
-        // consults this at element ops.
-        for (&site, c) in &self.site_recv_class {
-            if let Some(&c) = c.get() {
-                let root = self.engine.region_root(c);
-                if self.heap[root].is_array {
-                    facts.array_elem_recv.insert(site, RegionRoot::new(root.0));
-                }
-            }
-        }
-        for root in roots {
-            // The claim needs both: the range is the value's magnitude, the
-            // mask its tag, and the fold serves one int32 arm.
-            let (Some(m), Some(range)) = (
-                self.class_view_prims(root, n_elems),
-                self.class_view_range(root, n_elems),
-            ) else {
-                continue;
-            };
-            if m != PRIM_INT32 {
-                continue;
-            }
-            // A claim spanning all of int32 buys a consumer nothing -- an
-            // i32 operand already carries IV_I32 -- while still costing the
-            // fold and the store duty. A digit array whose hull is
-            // full-width lands exactly here: it needs a narrower range
-            // before the claim is worth anything.
-            if range.lo <= i64::from(i32::MIN) && range.hi >= i64::from(i32::MAX) {
-                continue;
-            }
-            facts
-                .array_elem_claims
-                .insert(RegionRoot::new(root.0), (m, range));
-        }
-    }
-
-    /// The predicted value range of a class's view cell, if bounded. The
-    /// interval component is already int32-clipped and quantized, so this is
-    /// just a projection; callers pair it with `class_view_prims` and drop
-    /// it wherever the mask claim is absent.
-    fn class_view_range(&self, c: ClassId, name: NameId) -> Option<ValueRange> {
-        let cell = self
-            .engine
-            .lookup(super::engine::CellKey::ClassView { class: c, name })?;
-        match self.engine.ts(cell).interval {
-            super::types::Interval::In(r) => Some(r),
-            _ => None,
         }
     }
 

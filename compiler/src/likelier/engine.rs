@@ -733,8 +733,7 @@ impl Engine {
     ///
     /// Collapsing all three cases into the `AnyOf` rule would land every
     /// array population of a program in one region, so
-    /// `array_alloc_sites`/`array_elem_recv`/`typed_sites` could no
-    /// longer tell them apart.
+    /// `typed_sites` could no longer tell them apart.
     pub fn join_ts(&mut self, dst: &mut TypeSet, src: &TypeSet) -> bool {
         use super::types::ObjType;
         // Identical object parts meet as themselves: the join must be

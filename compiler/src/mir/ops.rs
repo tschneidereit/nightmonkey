@@ -262,10 +262,7 @@ pub enum RtOp {
     /// Define own property `name` of `obj` to `v`, with the attributes.
     InitProp(AtomId, u32),
     /// Define own element `key` of `obj` to `v`, with the attributes.
-    /// Its attrs, and whether the store owes the array stamp's RANGES
-    /// claim a clear (`ranges`: a claim applies and the value is not
-    /// proven inside it).
-    InitElem(u32, bool),
+    InitElem(u32),
     /// ToPropertyKey (a string, a symbol or an int32) -> val.
     ToPropertyKey,
     /// The regexp literal the script's gcthing `index` names, cloned ->
@@ -692,15 +689,14 @@ pub enum Opcode {
     /// fails before anything happened; an engine error (OOM, interning the
     /// key) takes `err`. Reads anything, writes nothing.
     GetElemData,
-    /// `recv[key] = v` where the set runs no code, with the RANGES duty
-    /// (as `JsSetElem`'s): an element of a native object or array (an
+    /// `recv[key] = v` where the set runs no code: an element of a native object or array (an
     /// overwrite of a writable one; an add with no setter or read-only
     /// element on the chain; a writable length), or a typed array's of a
     /// number. Edges as `setprop.data`'s. With an int32 key its clean edge
     /// writes elements and lengths only.
-    SetElemData(bool),
-    /// Strictness, and the RANGES duty (as `InitElem`'s).
-    JsSetElem(bool, bool),
+    SetElemData,
+    /// Whether the code is strict.
+    JsSetElem(bool),
     JsGetName(AtomId),
     /// Sloppy-mode `this` that is not an object: the global `this` for
     /// null/undefined, a wrapper object for a primitive.
@@ -768,7 +764,7 @@ pub enum Opcode {
     LoadSlot(AtomId),
     /// `store_field` through a receiver whose type proves the field's slot
     /// and TYPES, of a value conforming to the field's claim: the slot
-    /// written (RANGES dropped, as every store does). Not a terminator: it
+    /// written. Not a terminator: it
     /// cannot miss, demote, GC, throw or run JS.
     StoreSlot(AtomId),
     StoreField(AtomId),
@@ -787,11 +783,10 @@ pub enum Opcode {
     LitInit(AtomId, LayoutKey),
     NewArray,
     LoadElem,
-    /// The RANGES duty (as `InitElem`'s).
-    /// ... and whether it also appends (past the initialized length, or
-    /// into a hole, where the prototypes' proof allows: it then writes
-    /// the lengths too), else fails; without, only an overwrite.
-    StoreElem(bool, bool),
+    /// Whether it also appends (past the initialized length, or into a
+    /// hole, where the prototypes' proof allows: it then writes the lengths
+    /// too). Otherwise only an overwrite succeeds.
+    StoreElem(bool),
     LoadTa,
     StoreTa,
     LengthArray,
@@ -870,8 +865,8 @@ pub enum Opcode {
     /// `i`): the two-phase restamp at an init delegate's or fill script's
     /// returns, or after a fill sequence's last add.
     Restamp(u32),
-    /// Write class word `w` into a freshly allocated object literal or
-    /// array (`lit_stamps_in`, `array_stamp_in`): nothing can have read
+    /// Write class word `w` into a freshly allocated object literal
+    /// (`lit_stamps_in`): nothing can have read
     /// the old word, and the claims it seeds hold vacuously.
     StampFresh(u32),
     /// A layout constructor's first stamp of its completed `this`
@@ -982,7 +977,7 @@ impl Opcode {
             ArgsObject | RestArray(_) => OK_ERR.to_vec(),
             JsThrow => vec![SuccRole::Err],
             Prim(_) | GetElemData => OK_FAIL_ERR.to_vec(),
-            SetPropData(_) | SetElemData(_) => {
+            SetPropData(_) | SetElemData => {
                 vec![SuccRole::OkClean, SuccRole::OkDirty, SuccRole::Fail, SuccRole::Err]
             }
             // The exiting terminators, and every op that does not end a block.
@@ -1781,7 +1776,7 @@ pub fn signature(op: &Opcode, args: &[Type], m: &Module) -> SigResult {
             val(&args[1], "getelem.data key")?;
             Sig::output(Type::VAL_TOP)
         }
-        SetElemData(_) => {
+        SetElemData => {
             arity(args, 3)?;
             for t in args {
                 val(t, "setelem.data operand")?;
@@ -2604,7 +2599,7 @@ pub fn effects(op: &Opcode, args: &[Type], m: &Module) -> Effects {
         }
         // An int32 key names an element: the elements, an array's length,
         // a typed array's data; any other key may name a field.
-        SetElemData(_) => {
+        SetElemData => {
             let int_key = matches!(args.get(1), Some(Type::Val(v)) if v.tags.is_nonempty_subset_of(TagSet::INT32));
             fx.writes = if int_key {
                 [Region::Elements(None), Region::ArrayLength(None)]
@@ -2713,7 +2708,7 @@ pub fn effects(op: &Opcode, args: &[Type], m: &Module) -> Effects {
             fx.writes = vec![Region::Unknown];
             fx.flags = FlagsEffect::Bits(FlagBits::MUT_OTHER);
         }
-        StoreElem(_, append) => {
+        StoreElem(append) => {
             // An overwrite, or an append (the lengths too).
             let root = elements_root(recv, m);
             fx.writes = vec![Region::Elements(root)];

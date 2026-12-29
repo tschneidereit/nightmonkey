@@ -482,8 +482,8 @@ impl LayoutState {
 }
 
 /// A claim about an object's layout: its stamp identity is in `keys`, its
-/// state is `state`, and (if `types`) the stamp's `TYPES`/`RANGES` bits
-/// hold, so its protected fields hold their claimed types (§4.3). `SLOTS`
+/// state is `state`, and (if `types`) the stamp's `TYPES` bit
+/// holds, so its protected fields hold their claimed types (§4.3). `SLOTS`
 /// is never in a type: each field op tests it locally.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct LayoutClaim {
@@ -900,7 +900,7 @@ impl KillSet {
     pub const NONE: KillSet = KillSet(0);
     /// A layout claim as a whole: identity, `types` and state.
     pub const LAYOUT: KillSet = KillSet(1 << 0);
-    /// Only a claim's `TYPES`/`RANGES` bit.
+    /// Only a claim's `TYPES` bit.
     pub const TYPES: KillSet = KillSet(1 << 1);
     /// The constructing state (a claim weakens to its prefix).
     pub const CONSTRUCTING: KillSet = KillSet(1 << 2);

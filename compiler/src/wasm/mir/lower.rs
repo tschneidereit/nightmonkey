@@ -71,7 +71,7 @@ use crate::wasm::mir::abi::{
     LAMBDA_CELL_GEN, LAMBDA_CELL_TEMPLATE,
     BINOP_BITAND, BINOP_BITNOT, BINOP_BITOR, BINOP_BITXOR, BINOP_DEC, BINOP_DIV, BINOP_INC,
     BINOP_LSH, BINOP_MOD, BINOP_MUL, BINOP_RSH, BINOP_SUB, BINOP_URSH, CLASS_WORD_SHALLOW,
-    CLASS_WORD_CLOSED, CLASS_WORD_RANGES, CLASS_WORD_SENTINEL, CLASS_WORD_SLOTS, SHAPE_SMALL_SLOTSPAN_MASK_BITS,
+    CLASS_WORD_CLOSED, CLASS_WORD_SENTINEL, CLASS_WORD_SLOTS, SHAPE_SMALL_SLOTSPAN_MASK_BITS,
     SHAPE_PERMUTED_SLOTS_BIT, SHAPE_SMALL_SLOTSPAN_SHIFT, TA_DATA_PAYLOAD_OFFSET, TA_LENGTH_PAYLOAD_OFFSET, ELEMENTS_LENGTH_BACK,
     ELEMENTS_CAPACITY_BACK, ELEMENTS_PUSH_BAIL_MASK, ELEMENTS_HEADER_BYTES, ALLOC_CELL_ADDR_PLACEHOLDER,
     STRING_LENGTH_OFFSET, STRING_FLAGS_OFFSET, STRING_CHARS_OFFSET, STRING_LINEAR_BIT,
@@ -275,7 +275,7 @@ fn gc_only_off_path(op: &Opcode) -> bool {
         Opcode::StoreElem(..)
             | Opcode::InitField(_)
             | Opcode::GetElemData
-            | Opcode::SetElemData(_)
+            | Opcode::SetElemData
             | Opcode::GetPropData(_)
             | Opcode::SetPropData(_)
             | Opcode::Prim(_)
@@ -1748,7 +1748,7 @@ impl<'a> Lower<'a> {
         let op = &self.f.insts[inst].op;
         // `init_field` (ok, fail) calls the runtime's plain add on its
         // slow path.
-        matches!(op, Opcode::InitField(_) | Opcode::StoreElem(_, true))
+        matches!(op, Opcode::InitField(_) | Opcode::StoreElem(true))
             || op.roles().iter().any(|r| matches!(r, SuccRole::Err | SuccRole::OkDirty))
     }
 
@@ -2747,7 +2747,7 @@ impl<'a> Lower<'a> {
                     | Opcode::ArgsMapped(..) | Opcode::ArgsMappedSet(..) | Opcode::JsToBool
                     | Opcode::JsToNumeric | Opcode::Prim(..) | Opcode::JsGetProp(..)
                     | Opcode::GetPropData(..) | Opcode::SetPropData(..) | Opcode::JsSetProp(..)
-                    | Opcode::JsGetElem | Opcode::GetElemData | Opcode::SetElemData(..)
+                    | Opcode::JsGetElem | Opcode::GetElemData | Opcode::SetElemData
                     | Opcode::JsSetElem(..) | Opcode::JsGetName(..) | Opcode::JsBoxThis
                     | Opcode::JsBindGName(..) | Opcode::JsSetName(..) | Opcode::JsRt(..)
                     | Opcode::ArgsLength | Opcode::FrameCallee | Opcode::IterMore
@@ -3798,7 +3798,7 @@ impl<'a> Lower<'a> {
                     self.js_call(inst, self.h.get_element, &[a[0], a[1]], false)?;
                 }
             }
-            Opcode::JsSetElem(_, duty) | Opcode::SetElemData(duty) => {
+            Opcode::JsSetElem(_) | Opcode::SetElemData => {
                 // An in-bounds overwrite of a non-hole dense element inline,
                 // taking `ok_clean`: an own writable data property unless
                 // the elements are frozen. The store bypasses the engine,
@@ -3815,9 +3815,6 @@ impl<'a> Lower<'a> {
                 let frozen = self.bin(Operator::I32And, flags, fz, Type::I32);
                 let good = self.un(Operator::I32Eqz, frozen, Type::I32);
                 self.check(good, slow);
-                if duty {
-                    self.elem_duty(obj);
-                }
                 if !num {
                     self.pre_barrier(addr, 0);
                 }
@@ -3831,7 +3828,7 @@ impl<'a> Lower<'a> {
                 self.cur = slow;
                 if APPEND_ARM {
                     let generic = self.body.add_block();
-                    self.elem_append_arm(inst, a[0], a[1], a[2], duty, num, generic)?;
+                    self.elem_append_arm(inst, a[0], a[1], a[2], num, generic)?;
                     self.cur = generic;
                 }
                 if self.ta_poly(inst) {
@@ -3854,7 +3851,7 @@ impl<'a> Lower<'a> {
                     self.elem_add_arm(inst, a[0], a[1], a[2], generic)?;
                     self.cur = generic;
                 }
-                if let Opcode::JsSetElem(strict, _) = d.op {
+                if let Opcode::JsSetElem(strict) = d.op {
                     let sv = self.i32c(u32::from(strict));
                     self.js_call(inst, self.h.set_element, &[a[0], a[1], a[2], sv], false)?;
                 } else {
@@ -4039,10 +4036,10 @@ impl<'a> Lower<'a> {
                 let f = self.edge(inst, 1, &[])?;
                 self.terminate(Terminator::Br { target: f });
             }
-            Opcode::StoreElem(duty, append) => {
+            Opcode::StoreElem(append) => {
                 // An in-bounds overwrite of a non-hole dense element of
                 // unfrozen elements (an own writable data property); else
-                // `fail`. RANGES is dropped under the store's duty.
+                // `fail`.
                 let num = matches!(self.ty(d.args[2]), MType::Val(s) if s.tags.subset_of(TagSet::NUMBER));
                 let fail = self.body.add_block();
                 let (addr, _) = self.elem_addr(a[0], a[1], fail, true);
@@ -4054,9 +4051,6 @@ impl<'a> Lower<'a> {
                 let frozen = self.bin(Operator::I32And, flags, fz, Type::I32);
                 let thawed = self.un(Operator::I32Eqz, frozen, Type::I32);
                 self.check(thawed, fail);
-                if duty {
-                    self.elem_duty(a[0]);
-                }
                 if !num {
                     self.pre_barrier(addr, 0);
                 }
@@ -4075,13 +4069,10 @@ impl<'a> Lower<'a> {
                     let miss = self.body.add_block();
                     let recv = self.box_tagged(TAG_OBJECT, a[0]);
                     let key = self.box_tagged(TAG_INT32, a[1]);
-                    self.elem_append_arm(inst, recv, key, a[2], duty, num, miss)?;
+                    self.elem_append_arm(inst, recv, key, a[2], num, miss)?;
                     self.cur = miss;
                     // What the arm refused (growth, a row not yet cached):
                     // the runtime's append, which runs no JS.
-                    if duty {
-                        self.elem_duty(a[0]);
-                    }
                     let live = self.live_across(inst);
                     let (ok, _) = self.gc_call(self.h.elem_grow, &[recv, a[1], a[2]], &live)?;
                     self.epoch_same = None;
@@ -4306,7 +4297,7 @@ impl<'a> Lower<'a> {
                         let (at, av, sv) = (self.atom(name), self.i32c(attrs), self.i32c(site));
                         (h.init_prop, vec![a[0], at, a[1], av, sv])
                     }
-                    RtOp::InitElem(attrs, duty) => {
+                    RtOp::InitElem(attrs) => {
                         let key = self.f.insts[inst].args[1];
                         let index = match self.f.values[key].def {
                             mir::func::ValueDef::Result(i, _) => match self.f.insts[i].op {
@@ -4320,7 +4311,7 @@ impl<'a> Lower<'a> {
                                 if attrs == crate::wasm::mir::abi::INIT_ATTR_ENUMERATE
                                     && i < crate::constants::INLINE_INIT_ELEM_CAP =>
                             {
-                                self.init_elem_inline(inst, a[0], i, a[2], duty)?
+                                self.init_elem_inline(inst, a[0], i, a[2])?
                             }
                             _ => {}
                         }
@@ -5079,16 +5070,14 @@ impl<'a> Lower<'a> {
             }
             Opcode::StoreField(name) => self.field_op(inst, name, a[0], Some(a[1]))?,
             Opcode::StoreSlot(name) => {
-                // `field_op`'s store with TYPES kept by type: RANGES dropped
-                // (no MIR claim reads it), the barriers unless a number.
+                // `field_op`'s store with TYPES kept by type: the barriers
+                // unless a number.
                 let d = &self.f.insts[inst];
                 let t = self.ty(d.args[0]);
                 let num = matches!(self.ty(d.args[1]), MType::Val(s) if s.tags.subset_of(TagSet::NUMBER));
                 let o = t.obj_info().ok_or("lowering: store_slot of a non-object")?;
                 let slot = mir::ops::slot_of(o, name, self.mm).ok_or("lowering: store_slot without a proven slot")?;
                 let off = FIXED_SLOTS_BASE + 8 * slot;
-                let w = self.load_i32(a[0], OBJ_CLASS_IDX_OFFSET);
-                self.clear_bits(a[0], w, CLASS_WORD_RANGES);
                 if !num {
                     self.pre_barrier(a[0], off);
                 }
@@ -6903,13 +6892,13 @@ impl<'a> Lower<'a> {
             return Ok(());
         };
         let num = matches!(self.ty(self.f.insts[inst].args[1]), MType::Val(s) if s.tags.subset_of(TagSet::NUMBER));
-        let w = self.load_i32(obj, OBJ_CLASS_IDX_OFFSET);
         let demote = self.body.add_block();
-        self.store_types(inst, obj, w, v, demote);
+        self.store_types(inst, obj, None, v, demote);
         for dirty in [false, true] {
             if dirty {
                 self.cur = demote;
-                self.clear_bits(obj, w, CLASS_WORD_RANGES | CLASS_WORD_SHALLOW);
+                let w = self.load_i32(obj, OBJ_CLASS_IDX_OFFSET);
+                self.clear_bits(obj, w, CLASS_WORD_SHALLOW);
             }
             if !num {
                 self.pre_barrier(obj, off);
@@ -7053,7 +7042,7 @@ impl<'a> Lower<'a> {
     /// way's shape, store `val` to the slot the way names and take
     /// `ok_clean`; else branch to `slow`. The store bypasses the engine's
     /// choke, so it also requires the object's word to carry no bit it
-    /// could falsify: RANGES never, TYPES unless `val` is a number.
+    /// could falsify: no TYPES unless `val` is a number.
     /// A set IC's overwrite arms: way 0 (the site's one shape), or past
     /// one shape (way 0 sentineled) the (shape, atom) row the module's
     /// `night_ic_set_cold` finds in the mega-set table. Both
@@ -7168,9 +7157,10 @@ impl<'a> Lower<'a> {
     /// A set IC's add-transition row replayed inline (in a
     /// sound subset): `recv` an object of the row's pre-add shape, the
     /// row's prototype hops unchanged (all four, live), and the add unable to falsify the object's class-word bits.
-    /// That holds when it has no SLOTS, or lands where one of the name's
-    /// predicted (layout key, offset) pairs says; with no RANGES; and no
     /// TYPES unless the value is a number. Then store the fresh slot, swap
+    /// That holds when it has no SLOTS, or lands at the offset of one of the
+    /// name's predicted (layout key, offset) pairs, and when it has no TYPES or
+    /// the value is a number. An add past the object's own layout
     /// the shape word and take `ok_clean`; else branch to `slow` (the
     /// helper keeps the bits itself).
     fn set_ic_trans(
@@ -7601,24 +7591,23 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// An inline store's duty to the receiver's class word `w`: RANGES is
-    /// consumed checklessly, but by no MIR claim, so it is dropped here
-    /// rather than sent to the engine; TYPES survives a number store, and
+    /// An inline store's duty to the receiver's class word `w`: TYPES
+    /// survives a number store, and
     /// a non-number one clears it only on an object still under
     /// construction (the CONSTRUCTING sentinel: no guard can have proven
     /// it, so no claim rests on it); on a published one it goes to
     /// `slow`, where the engine keeps the bit.
     fn check_store_bits(&mut self, inst: mir::Inst, obj: Value, w: Value, val: Value, _num: bool, slow: Block) {
-        self.store_types(inst, obj, w, val, slow);
+        self.store_types(inst, obj, Some(w), val, slow);
     }
 
     /// A store's duty to the object's word `w` (§4.6): TYPES survives
     /// only a value of the stored field's predicted type for the object's
     /// own class (`field_types`: the classes the site expects, as an IC
     /// validating the object's class before it stores); any other store
-    /// drops it (`drop_types`). RANGES, which no MIR claim reads, is
-    /// dropped either way.
-    fn store_types(&mut self, inst: mir::Inst, obj: Value, w: Value, val: Value, slow: Block) {
+    /// drops it (`drop_types`). `w` is loaded where it's needed if the
+    /// caller doesn't have it.
+    fn store_types(&mut self, inst: mir::Inst, obj: Value, w: Option<Value>, val: Value, slow: Block) {
         let Some(a) = self.f.insts[inst].attach.filter(|&a| {
             let at = &self.f.attachments[a];
             at.field_types_complete || !at.field_types.is_empty()
@@ -7643,7 +7632,6 @@ impl<'a> Lower<'a> {
                 let n = (hi - lo + 1) as usize;
                 let first = classes.first().map(|c| c.1);
                 if classes.is_empty() {
-                    self.clear_bits(obj, w, CLASS_WORD_RANGES);
                     return;
                 }
                 if classes.len() == n && classes.iter().all(|c| Some(c.1) == first) {
@@ -7654,6 +7642,8 @@ impl<'a> Lower<'a> {
         }
         // By the object's class: its stamp's identity, or while it is
         // constructed its early key (none: no class, no claim to check).
+        let word = w.unwrap_or_else(|| self.load_i32(obj, OBJ_CLASS_IDX_OFFSET));
+        let (w, word) = (word, Some(word));
         let m16 = self.i32c(0xFFFF);
         let idx = self.bin(Operator::I32And, w, m16, Type::I32);
         let ksh = self.i32c(EARLY_KEY_SHIFT);
@@ -7670,7 +7660,7 @@ impl<'a> Lower<'a> {
             let (this_b, next) = (self.body.add_block(), self.body.add_block());
             self.cond_br(is, Self::to(this_b), Self::to(next));
             self.cur = this_b;
-            self.keep_types_known(inst, obj, w, val, t, slow);
+            self.keep_types_known(inst, obj, word, val, t, slow);
             self.terminate(Terminator::Br { target: Self::to(join) });
             self.cur = next;
         }
@@ -7679,14 +7669,11 @@ impl<'a> Lower<'a> {
         if complete {
             let z = self.i32c(0);
             let none = self.bin(Operator::I32Eq, id, z, Type::I32);
-            let (drop_b, keep_b) = (self.body.add_block(), self.body.add_block());
-            self.cond_br(none, Self::to(drop_b), Self::to(keep_b));
-            self.cur = keep_b;
-            self.clear_bits(obj, w, CLASS_WORD_RANGES);
-            self.terminate(Terminator::Br { target: Self::to(join) });
+            let drop_b = self.body.add_block();
+            self.cond_br(none, Self::to(drop_b), Self::to(join));
             self.cur = drop_b;
         }
-        self.drop_types(inst, obj, w, slow);
+        self.drop_types(inst, obj, word, slow);
         self.terminate(Terminator::Br { target: Self::to(join) });
         self.cur = join;
     }
@@ -7762,7 +7749,8 @@ impl<'a> Lower<'a> {
     /// fact covers its word) the bit is cleared here; on a published one
     /// the store goes to `slow`, the engine's, which clears it and bumps
     /// the epoch (so the op reports dirt, and facts leave with it).
-    fn drop_types(&mut self, inst: mir::Inst, obj: Value, w: Value, slow: Block) {
+    fn drop_types(&mut self, inst: mir::Inst, obj: Value, w: Option<Value>, slow: Block) {
+        let w = w.unwrap_or_else(|| self.load_i32(obj, OBJ_CLASS_IDX_OFFSET));
         let m = self.i32c(CLASS_WORD_SHALLOW | CLASS_WORD_SENTINEL);
         let bits = self.bin(Operator::I32And, w, m, Type::I32);
         let pub_shallow = self.i32c(CLASS_WORD_SHALLOW);
@@ -7793,27 +7781,25 @@ impl<'a> Lower<'a> {
             self.terminate(Terminator::Br { target: Self::to(go) });
             self.cur = go;
         }
-        self.clear_bits(obj, w, CLASS_WORD_RANGES | CLASS_WORD_SHALLOW);
+        self.clear_bits(obj, w, CLASS_WORD_SHALLOW);
     }
 
     /// A store of `val` to an object whose class types the field `mask`:
     /// TYPES survives iff the value is of it.
-    fn keep_types_known(&mut self, inst: mir::Inst, obj: Value, w: Value, val: Value, mask: TagSet, slow: Block) {
+    fn keep_types_known(&mut self, inst: mir::Inst, obj: Value, w: Option<Value>, val: Value, mask: TagSet, slow: Block) {
         let vt = match self.ty(self.f.insts[inst].args[1]) {
             MType::Val(s) => s.tags,
             _ => TagSet::ALL,
         };
         if vt.is_nonempty_subset_of(mask) {
-            self.clear_bits(obj, w, CLASS_WORD_RANGES);
-        } else if vt.intersect(mask).is_empty() {
+            return;
+        }
+        if vt.intersect(mask).is_empty() {
             self.drop_types(inst, obj, w, slow);
         } else {
             let conf = self.has_tags(val, mask);
-            let (keep, drop, join) = (self.body.add_block(), self.body.add_block(), self.body.add_block());
-            self.cond_br(conf, Self::to(keep), Self::to(drop));
-            self.cur = keep;
-            self.clear_bits(obj, w, CLASS_WORD_RANGES);
-            self.terminate(Terminator::Br { target: Self::to(join) });
+            let (drop, join) = (self.body.add_block(), self.body.add_block());
+            self.cond_br(conf, Self::to(join), Self::to(drop));
             self.cur = drop;
             self.drop_types(inst, obj, w, slow);
             self.terminate(Terminator::Br { target: Self::to(join) });
@@ -7828,8 +7814,7 @@ impl<'a> Lower<'a> {
     /// `set_ic_trans`); else the runtime's plain add, which also fills the
     /// row, continuing iff the object is then `constructing(n + 1)`, and
     /// leaving the rest of the constructor to baseline (`fail`) if not.
-    /// TYPES holds by the value's type; RANGES, which no MIR claim reads,
-    /// is dropped.
+    /// TYPES holds by the value's type.
     fn init_field(&mut self, inst: mir::Inst, name: mir::entity::AtomId, obj: Value, val: Value) -> R<()> {
         let d = &self.f.insts[inst];
         let c = self
@@ -7885,18 +7870,14 @@ impl<'a> Lower<'a> {
             let abs = self.load_i32(row, IC_TRANS_ABSSLOT);
             self.post_barrier(self.h.post_write_barrier, obj, abs, val);
         }
-        // The word: the field in its set; RANGES dropped (no MIR claim
-        // reads it). The word is the sentinel's, which no fact covers.
-        let w = self.load_i32(obj, OBJ_CLASS_IDX_OFFSET);
-        let keep = self.i32c(!CLASS_WORD_RANGES);
-        let w = self.bin(Operator::I32And, w, keep, Type::I32);
-        let w = if i < mir::types::FieldSet::WORD_BITS {
+        // The word: the field in its set. The word is the sentinel's, which
+        // no fact covers.
+        if i < mir::types::FieldSet::WORD_BITS {
+            let w = self.load_i32(obj, OBJ_CLASS_IDX_OFFSET);
             let b = self.i32c(1 << i);
-            self.bin(Operator::I32Or, w, b, Type::I32)
-        } else {
-            w
-        };
-        self.store_i32(obj, OBJ_CLASS_IDX_OFFSET, w);
+            let w = self.bin(Operator::I32Or, w, b, Type::I32);
+            self.store_i32(obj, OBJ_CLASS_IDX_OFFSET, w);
+        }
         let t = self.edge(inst, 0, &[obj])?;
         self.terminate(Terminator::Br { target: t });
         self.cur = slow;
@@ -7911,38 +7892,6 @@ impl<'a> Lower<'a> {
         let f = self.edge(inst, 1, &[])?;
         self.cond_br(ok, t, f);
         Ok(())
-    }
-
-    /// An element store's duty to the array stamp's claims on `obj`'s
-    /// word (`ranges_duty` says it owes one): RANGES cleared, and TYPES
-    /// where the word is an array's stamp, whose TYPES claims its
-    /// elements. On any other object (BigInteger's digits are elements of
-    /// a plain object) TYPES is its fields' claim, which an element store
-    /// cannot touch.
-    fn elem_duty(&mut self, obj: Value) {
-        let w = self.load_i32(obj, OBJ_CLASS_IDX_OFFSET);
-        let Some(min) = self.mm.array_key_min else {
-            self.clear_bits(obj, w, CLASS_WORD_RANGES);
-            return;
-        };
-        // A stamped word's identity (under the sentinel the low half is a
-        // set of fields).
-        let m16 = self.i32c(CLASS_WORD_SENTINEL | 0xFFFF);
-        let idx = self.bin(Operator::I32And, w, m16, Type::I32);
-        let lo = self.i32c(min);
-        let hi = self.i32c(0xFFFF);
-        let arr_lo = self.bin(Operator::I32GeU, idx, lo, Type::I32);
-        let arr_hi = self.bin(Operator::I32LeU, idx, hi, Type::I32);
-        let arr = self.bin(Operator::I32And, arr_lo, arr_hi, Type::I32);
-        let (a, o, join) = (self.body.add_block(), self.body.add_block(), self.body.add_block());
-        self.cond_br(arr, Self::to(a), Self::to(o));
-        self.cur = a;
-        self.clear_bits(obj, w, CLASS_WORD_RANGES | CLASS_WORD_SHALLOW);
-        self.terminate(Terminator::Br { target: Self::to(join) });
-        self.cur = o;
-        self.clear_bits(obj, w, CLASS_WORD_RANGES);
-        self.terminate(Terminator::Br { target: Self::to(join) });
-        self.cur = join;
     }
 
     /// Clear `mask`'s bits of `obj`'s class word `w`, if any is set.
@@ -8239,7 +8188,7 @@ impl<'a> Lower<'a> {
     /// part armed under the live IC generation, `proto` its prototype, and
     /// the prototype chain's shapes as recorded (no setter or read-only
     /// property of the fields' names added since), a nursery bump with the
-    /// final shape, the class word (RANGES cleared, as the adds leave it),
+    /// final shape, the class word,
     /// and the fields `xs` in their fixed slots (no barriers: the object is
     /// in the nursery, and new). Returns the object, the miss block and the
     /// cell.
@@ -8287,7 +8236,7 @@ impl<'a> Lower<'a> {
         self.store_i32(obj, SHAPE_OFFSET, fshape);
         // The fields' set with them.
         let set = mir::types::FieldSet::prefix(u32::try_from(xs.len()).unwrap());
-        let wv = self.i32c((word & !CLASS_WORD_RANGES) | set.word_bits());
+        let wv = self.i32c(word | set.word_bits());
         self.store_i32(obj, OBJ_CLASS_IDX_OFFSET, wv);
         let slotsw = self.load_i32(cell, 8);
         self.store_i32(obj, NATIVE_SLOTS_OFFSET, slotsw);
@@ -8560,7 +8509,7 @@ impl<'a> Lower<'a> {
     /// address, store it and, for an append, bump the initialized length,
     /// and an Array's length when the index passes it; taking `ok_clean`.
     /// Else `miss`.
-    fn elem_append_arm(&mut self, inst: mir::Inst, recv: Value, key: Value, val: Value, duty: bool, num: bool, miss: Block) -> R<()> {
+    fn elem_append_arm(&mut self, inst: mir::Inst, recv: Value, key: Value, val: Value, num: bool, miss: Block) -> R<()> {
         let tag = self.tag_of(recv);
         let is_obj = self.tag_is(tag, TAG_OBJECT as u32);
         let ktag = self.tag_of(key);
@@ -8584,9 +8533,6 @@ impl<'a> Lower<'a> {
         let sh = self.i64c(32);
         let row = self.bin(Operator::I64ShrU, packed, sh, Type::I64);
         let row = self.un(Operator::I32WrapI64, row, Type::I32);
-        if duty {
-            self.elem_duty(obj);
-        }
         // A hole or the space past the initialized length holds no GC
         // thing: no pre-barrier.
         self.store_i64(addr, 0, val);
@@ -9216,10 +9162,10 @@ impl<'a> Lower<'a> {
     /// `InitElemArray index` filling an array literal:
     /// with a value that is not the hole, dense elements with no flag but
     /// FIXED, and the initialized length at `index` with room, store (with
-    /// the post-barrier a tenured literal owes a nursery value) and bump it
-    /// (clearing RANGES under the store's `duty`), taking `ok_clean`;
+    /// the post-barrier a tenured literal owes a nursery value) and bump it,
+    /// taking `ok_clean`;
     /// `cur` is left on the miss.
-    fn init_elem_inline(&mut self, inst: mir::Inst, arr: Value, index: u32, val: Value, duty: bool) -> R<()> {
+    fn init_elem_inline(&mut self, inst: mir::Inst, arr: Value, index: u32, val: Value) -> R<()> {
         use crate::wasm::mir::abi::ELEMENTS_FLAG_FIXED;
         let slow = self.body.add_block();
         let vt = self.tag_of(val);
@@ -9246,9 +9192,6 @@ impl<'a> Lower<'a> {
         let b = self.bin(Operator::I32And, c_ok, l_ok, Type::I32);
         let all = self.bin(Operator::I32And, a, b, Type::I32);
         self.check(all, slow);
-        if duty {
-            self.elem_duty(obj);
-        }
         self.store_i64(elems, index * 8, val);
         let nl = self.i32c(index + 1);
         self.set_elem_header(elems, ELEMENTS_INITLEN_BACK, nl);
@@ -9332,9 +9275,6 @@ impl<'a> Lower<'a> {
         let three = self.i32c(3);
         let off = self.bin(Operator::I32Shl, initlen, three, Type::I32);
         let addr = self.bin(Operator::I32Add, elements, off, Type::I32);
-        // A stamped array's element claims (RANGES, TYPES) hold for a value
-        // no site proves here: dropped (the array stamp's store duty).
-        self.elem_duty(obj);
         for (k, &arg) in args.iter().enumerate() {
             self.store_i64(addr, 8 * u32::try_from(k).unwrap(), arg);
         }

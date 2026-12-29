@@ -1224,7 +1224,6 @@ impl<'s, 'a> Run<'s, 'a> {
             out: BTreeMap::new(),
             f,
             mm: mir::Module {
-                array_key_min: s.ctx.array_stamp_in.values().map(|&w| w & 0xFFFF).min(),
                 ..mir::Module::default()
             },
             blocks: BTreeMap::new(),
@@ -1313,7 +1312,7 @@ impl<'s, 'a> Run<'s, 'a> {
                 return;
             }
         }
-        if self.ta_poly_site && matches!(self.f.insts[inst].op, Opcode::JsGetElem | Opcode::GetElemData | Opcode::JsSetElem(..) | Opcode::SetElemData(_)) {
+        if self.ta_poly_site && matches!(self.f.insts[inst].op, Opcode::JsGetElem | Opcode::GetElemData | Opcode::JsSetElem(..) | Opcode::SetElemData) {
             let a = self.f.attachments.push(mir::func::Attachment {
                 site: Some(self.site(self.pc)),
                 ta_poly: true,
@@ -1399,8 +1398,7 @@ impl<'s, 'a> Run<'s, 'a> {
                 return true;
             }
         }
-        let array_cls = |k: u32| self.mm.array_key_min.is_some_and(|min| k + 1 >= min);
-        let evidence = recv.ty == Ty::Native || self.val_cls.get(&recv.v).is_some_and(|&k| array_cls(k));
+        let evidence = recv.ty == Ty::Native;
         if !LENGTH_ARRAY || !evidence || !TagSet::OBJECT.subset_of(recv.ty.tags()) {
             return false;
         }
@@ -1701,26 +1699,6 @@ impl<'s, 'a> Run<'s, 'a> {
         let i = u32::try_from(self.mm.restamps.len()).unwrap();
         self.mm.restamps.push(r);
         self.inst(Opcode::Restamp(i), vec![v], None);
-    }
-
-    /// Whether an element store at `pc` of `v` owes the array stamp's
-    /// RANGES and TYPES claims a clear: the
-    /// site's claim, or the intersection of every claim for a receiver
-    /// the analysis did not place, unless `v` is proven an int32 inside it
-    /// (an element claim is an int32 range). No claim, no duty.
-    fn ranges_duty(&self, pc: Pc, v: Slot) -> bool {
-        let ctx = self.s.ctx;
-        let claim = ctx.array_elem_in.get(&self.site(pc)).map(|a| a.range).or(ctx.array_any_claim);
-        let Some(r) = claim else { return false };
-        let inside = |lo: i64, hi: i64| lo >= r.lo && hi <= r.hi;
-        let proven = match self.f.ty(v.v) {
-            MType::I32(ir) | MType::Int(ir) => inside(ir.lo, ir.hi),
-            MType::Val(s) if s.tags.is_nonempty_subset_of(TagSet::INT32) => {
-                s.num.range.is_some_and(|x| inside(x.lo, x.hi))
-            }
-            _ => false,
-        };
-        !proven
     }
 
     /// Whether atom `a` is `s`.
@@ -2702,8 +2680,7 @@ impl<'s, 'a> Run<'s, 'a> {
         // string's characters), or write, or knows the array's class.
         let site = self.site(pc);
         let facts = &self.s.ctx.facts;
-        let predicted = self.s.ctx.array_elem_in.contains_key(&site)
-            || facts.elem_write_sites.contains_key(&site)
+        let predicted = facts.elem_write_sites.contains_key(&site)
             || facts.elem_sites.get(&site).is_some_and(|c| {
                 c.is_object() || (!c.prims().is_empty() && c.prims().subset_of(crate::opsem::NUM))
             });
@@ -3224,14 +3201,14 @@ impl<'s, 'a> Run<'s, 'a> {
     /// a set that runs no code (`setelem.data`) where a demotion can exit
     /// after it, a set that would run code exiting here, before the op;
     /// else the generic set.
-    fn set_elem(&mut self, strict: bool, duty: bool, x: mir::Value, k: mir::Value, y: mir::Value, post: Slot) {
+    fn set_elem(&mut self, strict: bool, x: mir::Value, k: mir::Value, y: mir::Value, post: Slot) {
         let int_key = matches!(self.f.ty(k), MType::Val(v) if v.tags.is_nonempty_subset_of(TagSet::INT32));
         if ELEM_DATA && int_key {
             if let Some(dirty) = self.dirty_exit(None, Some(post)) {
                 let ok = self.new_block();
                 let fail = self.exit_block(false);
                 let err = self.exit_block(true);
-                let op = Opcode::SetElemData(duty);
+                let op = Opcode::SetElemData;
                 self.retain_locals(&op);
                 let (inst, _) = self.f.add_inst(
                     self.cur,
@@ -3246,7 +3223,7 @@ impl<'s, 'a> Run<'s, 'a> {
                 return;
             }
         }
-        self.js_void_keep(Opcode::JsSetElem(strict, duty), vec![x, k, y], post);
+        self.js_void_keep(Opcode::JsSetElem(strict), vec![x, k, y], post);
     }
 
     /// `x[k]` as a data read (`getelem.data`): a read that would run code
@@ -6785,7 +6762,6 @@ impl<'s, 'a> Run<'s, 'a> {
                 let v = self.pop();
                 let key = self.pop();
                 let recv = self.pop();
-                let duty = self.ranges_duty(pc, v);
                 // The value as the kind stores it, raw: an int32 for an
                 // integer kind (Uint8Clamped clamps it), a number for a
                 // float one. A value of unknown type is unboxed at run
@@ -6835,7 +6811,7 @@ impl<'s, 'a> Run<'s, 'a> {
                     self.term(Opcode::Jump, vec![], vec![Self::goto(join)]);
                     self.at(generic);
                     let (x, kb, y) = (self.boxed(recv), self.boxed(key), self.boxed(v));
-                    self.set_elem(op == StrictSetElem, duty, x, kb, y, v);
+                    self.set_elem(op == StrictSetElem, x, kb, y, v);
                     self.term(Opcode::Jump, vec![], vec![Self::goto(join)]);
                     self.at(join);
                     self.st.push(v);
@@ -6861,7 +6837,7 @@ impl<'s, 'a> Run<'s, 'a> {
                         };
                         let ok = self.new_block();
                         let fail = self.exit_block(false);
-                        self.term(Opcode::StoreElem(duty, true), vec![o, i, y], vec![Self::goto(ok), Self::goto(fail)]);
+                        self.term(Opcode::StoreElem(true), vec![o, i, y], vec![Self::goto(ok), Self::goto(fail)]);
                         self.at(ok);
                         self.st.push(v);
                     }
@@ -6887,7 +6863,7 @@ impl<'s, 'a> Run<'s, 'a> {
                         };
                         let (ok, generic, join) = (self.new_block(), self.new_block(), self.new_block());
                         self.term(
-                            Opcode::StoreElem(duty, false),
+                            Opcode::StoreElem(false),
                             vec![o, i, y],
                             vec![Self::goto(ok), Self::goto(generic)],
                         );
@@ -6895,14 +6871,14 @@ impl<'s, 'a> Run<'s, 'a> {
                         self.term(Opcode::Jump, vec![], vec![Self::goto(join)]);
                         self.at(generic);
                         let (x, k) = (self.boxed(recv), self.boxed(key));
-                        self.set_elem(op == StrictSetElem, duty, x, k, y, v);
+                        self.set_elem(op == StrictSetElem, x, k, y, v);
                         self.term(Opcode::Jump, vec![], vec![Self::goto(join)]);
                         self.at(join);
                         self.st.push(v);
                     }
                     None => {
                         let (x, k, y) = (self.boxed(recv), self.boxed(key), self.boxed(v));
-                        self.set_elem(op == StrictSetElem, duty, x, k, y, v);
+                        self.set_elem(op == StrictSetElem, x, k, y, v);
                         self.repush(v);
                     }
                 }
@@ -6964,12 +6940,6 @@ impl<'s, 'a> Run<'s, 'a> {
             NewArray if RT_OPS => {
                 let len = p.next_uint32().unwrap();
                 let v = self.js(Opcode::JsRt(RtOp::NewArray(len)), vec![], MType::val(TagSet::OBJECT));
-                // An array stamp site: the key with TYPES and RANGES, which
-                // an empty array's elements satisfy vacuously; element
-                // stores keep them.
-                if let Some(&w) = self.s.ctx.array_stamp_in.get(&self.site(self.pc)) {
-                    self.inst(Opcode::StampFresh(w), vec![v], None);
-                }
                 self.push(v, Ty::Val(TagSet::OBJECT));
             }
             InitProp | InitHiddenProp | InitLockedProp if RT_OPS => {
@@ -7006,9 +6976,8 @@ impl<'s, 'a> Run<'s, 'a> {
                 let v = self.pop();
                 let k = self.pop();
                 let o = self.top();
-                let r = self.ranges_duty(pc, v);
                 let (x, y, z) = (self.boxed(o), self.boxed(k), self.boxed(v));
-                self.js_void(Opcode::JsRt(RtOp::InitElem(attrs, r)), vec![x, y, z]);
+                self.js_void(Opcode::JsRt(RtOp::InitElem(attrs)), vec![x, y, z]);
             }
             InitElemArray if RT_OPS => {
                 // [obj, v] -> [obj]
@@ -7016,10 +6985,9 @@ impl<'s, 'a> Run<'s, 'a> {
                 let v = self.pop();
                 let o = self.top();
                 let k = self.const_val(ConstVal::Int32(index as i32));
-                let r = self.ranges_duty(pc, v);
                 let (x, z) = (self.boxed(o), self.boxed(v));
                 let e = crate::wasm::mir::abi::INIT_ATTR_ENUMERATE;
-                self.js_void(Opcode::JsRt(RtOp::InitElem(e, r)), vec![x, k, z]);
+                self.js_void(Opcode::JsRt(RtOp::InitElem(e)), vec![x, k, z]);
             }
             InitElemInc if RT_OPS => {
                 // [obj, idx, v] -> [obj, idx + 1]: an array literal's
@@ -7030,10 +6998,9 @@ impl<'s, 'a> Run<'s, 'a> {
                     return Err("InitElemInc index not int32".into());
                 }
                 let o = self.top();
-                let r = self.ranges_duty(pc, v);
                 let (x, k, z) = (self.boxed(o), self.boxed(i), self.boxed(v));
                 let e = crate::wasm::mir::abi::INIT_ATTR_ENUMERATE;
-                self.js_void(Opcode::JsRt(RtOp::InitElem(e, r)), vec![x, k, z]);
+                self.js_void(Opcode::JsRt(RtOp::InitElem(e)), vec![x, k, z]);
                 let iv = self.as_i32(i);
                 let one = self.const_i32(1);
                 let n = self.inst(Opcode::I32Wrap(ArithOp::Add), vec![iv, one], Some(MType::I32_TOP));

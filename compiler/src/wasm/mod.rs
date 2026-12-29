@@ -8,8 +8,7 @@
 //! compiler (`nightmonkey`).
 
 use crate::facts::{Claim, LikelyFacts};
-use crate::ids::{JsString, LayoutKey, NameId, Names, RegionRoot, ScriptId, Site, StampKey};
-use crate::opsem::ValueRange;
+use crate::ids::{JsString, LayoutKey, NameId, Names, ScriptId, Site, StampKey};
 use waffle::{ExportKind, Func, FuncDecl, Module, Operator, SignatureData, Table, Type, ValueDef};
 
 use crate::options::Options;
@@ -957,13 +956,6 @@ pub struct EnvLayout {
     pub this_layouts_tx: HashMap<ScriptId, translate::ThisLayoutIn>,
     pub prop_sites_tx: HashMap<Site, translate::PropSiteIn>,
     pub layout_field_types_tx: HashMap<StampKey, HashMap<NameId, Claim>>,
-    /// Array alloc site -> the stamp word to write at allocation.
-    pub array_stamp_tx: HashMap<Site, u32>,
-    /// Element site -> (stamp key, mask, lo, hi).
-    pub array_elem_tx: HashMap<Site, translate::ArrayElemIn>,
-    /// Intersection of every array claim: what an unclassified element
-    /// store must prove. None = nothing claims, so stores owe nothing.
-    pub array_any_claim: Option<ValueRange>,
     pub fused_gnames_tx: HashMap<NameId, translate::FusedGname>,
     pub ctor_layout_id: HashMap<LayoutKey, u32>,
     pub layout_ctors: Vec<LayoutKey>,
@@ -1228,26 +1220,6 @@ pub fn layout_env(
             })
             .collect()
     };
-    let ranges_of = |ctor: LayoutKey| -> Vec<Option<ValueRange>> {
-        facts.classes[&ctor]
-            .fields
-            .iter()
-            .map(|f| f.range)
-            .collect()
-    };
-    // The range a fact spanning layout keys `lo..=hi` may claim at slot
-    // `i`: the hull of the members' claims, and only if every member
-    // claims (a member that does not is a member whose stores were never
-    // range-checked). Exact facts (lo == hi) fall out as the single row.
-    let span_range = |lo: LayoutKey, hi: LayoutKey, i: usize| -> Option<ValueRange> {
-        (lo.get()..=hi.get())
-            .filter(|k| facts.classes.contains_key(&LayoutKey::new(*k)))
-            .try_fold(None::<ValueRange>, |acc, k| {
-                let r = *ranges_of(LayoutKey::new(k)).get(i)?.as_ref()?;
-                Some(Some(acc.map_or(r, |a| a.hull(r))))
-            })
-            .flatten()
-    };
     // Ctor-epilogue class-idx stamps: one per layout ctor; the stamped u16
     // index is `layout_id + 1` (0 = no likely class), so the id space must
     // fit a u16.
@@ -1259,7 +1231,7 @@ pub fn layout_env(
     );
     // The early-key field is the narrower ceiling: a key past it is
     // stamped keyless (sized, SLOTS-unseeded), a perf effect only. Logged
-    // so a corpus run confirms the headroom the RANGES bit cost it.
+    // so a corpus run confirms the headroom.
     if layout_ctors.len() >= EARLY_KEY_MAX as usize {
         log::warn!(
             "night: {} layout keys exceeds the {} early-key ceiling -- \
@@ -1308,7 +1280,6 @@ pub fn layout_env(
                     layout_id: ctor_layout_id[&key],
                     fields: fields.clone(),
                     masks: masks_of(LayoutKey::new(key.get())),
-                    ranges: ranges_of(LayoutKey::new(key.get())),
                     prefix_keys,
                     ext_bound: ext_bound_of(LayoutKey::new(key.get())),
                     closable: facts.closed_layouts.contains(&key),
@@ -1385,68 +1356,6 @@ pub fn layout_env(
             )
         })
         .collect();
-    // Array stamp keys (increment 2). Arrays share the object stamp word,
-    // so their idx must never collide with a layout key -- `emit_class_fact_get`
-    // compares the full idx half, and a collision would let a field site
-    // serve a fixed slot off an array. Layout keys grow UP from 1 and are
-    // asserted below 0x7FFF; array keys grow down from 0x7FFE, so the two
-    // are disjoint by construction as long as they never meet.
-    let array_keys: HashMap<RegionRoot, u32> = {
-        let mut roots: Vec<RegionRoot> = facts.array_elem_claims.keys().copied().collect();
-        roots.sort_unstable();
-        assert!(
-            layout_ctors.len() + roots.len() < 0x7FFE,
-            "layout and array key spaces collide"
-        );
-        roots
-            .iter()
-            .enumerate()
-            .map(|(i, &r)| (r, 0x7FFE - u32::try_from(i).unwrap()))
-            .collect()
-    };
-    // Alloc site -> the word a compiled array allocation stamps. TYPES and
-    // RANGES seed together and vacuously hold: the array is fresh and
-    // empty, so every claim about its elements is trivially true, and the
-    // element writes that follow carry the maintenance duty.
-    let array_stamp_tx: HashMap<Site, u32> = facts
-        .array_alloc_sites
-        .iter()
-        .filter_map(|(&site, root)| {
-            let k = array_keys.get(root)?;
-            Some((site, k | mir::abi::CLASS_WORD_SHALLOW | mir::abi::CLASS_WORD_RANGES))
-        })
-        .collect();
-    // Element site -> (stamp key, mask, lo, hi): the read fold's target and
-    // the write's obligation.
-    let array_elem_tx: HashMap<Site, translate::ArrayElemIn> = facts
-        .array_elem_recv
-        .iter()
-        .filter_map(|(&site, root)| {
-            let key = StampKey::new(*array_keys.get(root)?);
-            let &(mask, range) = facts.array_elem_claims.get(root)?;
-            Some((site, translate::ArrayElemIn { key, mask, range }))
-        })
-        .collect();
-    // The obligation an element store carries when its receiver did not
-    // classify: it could be any claiming population, so only the
-    // intersection of every claim is safe to prove against. None = no
-    // population claims at all, and then no element store anywhere owes
-    // anything -- which is the common case (most bundles claim nothing).
-    let array_any_claim: Option<ValueRange> = facts
-        .array_elem_claims
-        .values()
-        .fold(None, |acc: Option<ValueRange>, &(_, r)| {
-            Some(acc.map_or(r, |a| ValueRange::new(a.lo.max(r.lo), a.hi.min(r.hi))))
-        })
-        .filter(|r| r.lo <= r.hi);
-    if opts.diagnostics.stats && (!array_stamp_tx.is_empty() || !array_elem_tx.is_empty()) {
-        crate::diag_line!(
-            "night: array stamps: {} claiming populations, {} alloc sites, {} elem sites",
-            array_keys.len(),
-            array_stamp_tx.len(),
-            array_elem_tx.len()
-        );
-    }
     // Construct-site nSlots predictions. Not filtered to stamped ctors:
     // sizing is layout-independent (extra fixed slots are just room), and
     // an empty-prefix two-phase ctor -- an empty `function(){}` plus an init
@@ -1503,23 +1412,14 @@ pub fn layout_env(
         .this_layouts
         .iter()
         .filter_map(|(&m, &(lo, hi))| {
-            let (fields, masks, ranges) = if lo == hi {
+            let (fields, masks) = if lo == hi {
                 (
                     likely_class_layouts[&lo].clone(),
                     masks_of(LayoutKey::new(lo.get())),
-                    ranges_of(LayoutKey::new(lo.get())),
                 )
             } else {
                 let (f, mk) = facts.group_tables.get(&lo)?;
-                // A group home serves every member of the contiguous id
-                // span, so a position may claim a range only if every
-                // member claims one; the group's row is their hull.
-                let rs = (0..f.len()).map(|i| span_range(lo, hi, i)).collect();
-                (
-                    f.clone(),
-                    mk.iter().copied().map(Claim::of_prims).collect(),
-                    rs,
-                )
+                (f.clone(), mk.iter().copied().map(Claim::of_prims).collect())
             };
             Some((
                 m,
@@ -1529,7 +1429,6 @@ pub fn layout_env(
                     hi_layout_id: ctor_layout_id[&hi],
                     fields,
                     masks,
-                    ranges,
                     init_home: facts.deleg_inits.contains(&m),
                 },
             ))
@@ -1564,12 +1463,6 @@ pub fn layout_env(
             } else {
                 mask
             };
-            // Ranges ride the same key span as the fact, hulled over its
-            // members. Gated on the mask: the RANGES bit is only ever
-            // consumed beside a tag claim.
-            let range = (!mask.is_none())
-                .then(|| span_range(lo, hi, slot.get() as usize))
-                .flatten();
             (
                 k,
                 translate::PropSiteIn {
@@ -1578,7 +1471,6 @@ pub fn layout_env(
                     layout_id: ctor_layout_id[&lo],
                     hi_layout_id: ctor_layout_id[&hi],
                     claim: mask,
-                    range,
                     shallow_possible: (lo.get()..=hi.get())
                         .all(|key| shallow_possible(LayoutKey::new(key))),
                 },
@@ -1699,9 +1591,6 @@ pub fn layout_env(
         this_layouts_tx,
         prop_sites_tx,
         layout_field_types_tx,
-        array_stamp_tx,
-        array_elem_tx,
-        array_any_claim,
         fused_gnames_tx,
         ctor_layout_id,
         layout_ctors,
@@ -1893,9 +1782,6 @@ pub fn translate_all(
         method_sites_in: &env.method_sites_tx,
         closed_layouts_in: &env.closed_layouts_tx,
         layout_field_types_in: &env.layout_field_types_tx,
-        array_stamp_in: &env.array_stamp_tx,
-        array_elem_in: &env.array_elem_tx,
-        array_any_claim: env.array_any_claim,
         fused_gnames: &env.fused_gnames_tx,
     };
     let mut tier_census = tier::TierCensus::default();

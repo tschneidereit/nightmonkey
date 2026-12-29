@@ -43,12 +43,8 @@ pub use crate::opsem::NumOp;
 pub use crate::opsem::ValueRange;
 
 /// Value-interval component of a cell: the likely bounds of its Number
-/// inhabitants. A prediction like every other typeset component --
-/// consumed behind the object stamp's range conformance (checked stores
-/// maintain it, the RANGES stamp bit asserts it), never as proof. It
-/// reaches codegen as `ClassFieldFacts::range` and the range half of
-/// `LikelyFacts::array_elem_claims`, where it folds bounds checks and
-/// overflow checks a `Range` claim alone cannot.
+/// inhabitants. A prediction like every other typeset component, never a
+/// proof. No fact holds one: only the visualizer (`viz`) shows them.
 ///
 /// This is the bounds dimension; `Range` above is the coarse
 /// int32/i53/arbitrary ladder that says which machine domain a number

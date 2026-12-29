@@ -2480,9 +2480,6 @@ impl<'a> Gen<'a> {
                 let len = p.next_uint32().unwrap();
                 let (lv, z) = (self.i32c(len), self.i32c(0));
                 let r = self.rt(h.new_array, &[lv, z]);
-                let site = crate::ids::Site::new(self.sid, self.pc);
-                let w = self.ctx.array_stamp_in.get(&site).copied();
-                self.stamp_fresh(r, w);
                 self.set_slot(d, r);
             }
             InitProp | InitHiddenProp | InitLockedProp => {

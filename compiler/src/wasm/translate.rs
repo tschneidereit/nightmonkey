@@ -1249,9 +1249,7 @@ pub use crate::region_shape::{MEGA_SET_ENTRY_BYTES, MEGA_SET_SIZE};
 // definitions live in the op-semantics vocabulary.
 pub(crate) use crate::facts::{CallForm, Claim, LikelyFacts};
 pub(crate) use crate::ids::{JsString, NameId, Names, Pc, ScriptId, Site, StampKey};
-pub(crate) use crate::opsem::{
-    Prims, TaKind, ValueRange,
-};
+pub(crate) use crate::opsem::TaKind;
 
 /// Likely this-layout input for one method script (from the likely-facts
 /// analysis via the
@@ -1267,9 +1265,6 @@ pub struct ThisLayoutIn {
     pub fields: Vec<NameId>,
     /// Per-field likely value claims, parallel to `fields`.
     pub masks: Vec<Claim>,
-    /// Per-field likely value RANGES, parallel to `fields` (None = no
-    /// claim; only ever set where `masks` also claims).
-    pub ranges: Vec<Option<ValueRange>>,
     /// The script is a this-forwarded init delegate (its layout-field
     /// stores are instance inits: the layout-set slow tail carries the
     /// add-transition arm so construction preserves the sentinel).
@@ -1298,10 +1293,6 @@ pub struct PropSiteIn {
     pub hi_layout_id: u32,
     /// The field's likely value mask (PRIM_* bits; 0 = no claim).
     pub claim: Claim,
-    /// The field's likely value range (None = no claim). Consumed
-    /// checklessly behind the RANGES stamp bit, so it seeds the pushed
-    /// operand's interval directly.
-    pub range: Option<ValueRange>,
     /// Whether a receiver of the site's layouts can carry the SHALLOW bit
     /// at all: the allocation seeds it only for a layout with masked
     /// fields, and a prefix-stamped object (a two-phase or post-fill
@@ -1324,9 +1315,6 @@ pub struct StampCtorIn {
     /// stores that keep the CONSTRUCTING sentinel alive).
     pub fields: Vec<NameId>,
     pub masks: Vec<Claim>,
-    /// Per-field likely value RANGES, parallel to `fields`: the checked
-    /// init stores maintain these alongside the masks.
-    pub ranges: Vec<Option<ValueRange>>,
     /// Layout ids whose field lists are proper nonempty prefixes of this
     /// layout's: the receivers a delegate-exit restamp may advance (their
     /// validity-bit history covers this clump).
@@ -1912,15 +1900,6 @@ pub struct TranslateCtx<'a> {
     /// Same keying, each field's full predicted type (`ClassFieldFacts::
     /// types`): what MIR's TYPES bit asserts, for any type.
     pub layout_field_types_in: &'a HashMap<StampKey, HashMap<NameId, Claim>>,
-    /// Array alloc site -> the whole class word a compiled allocation
-    /// writes: the array's stamp key plus the validity bits that seed with
-    /// it (`CLASS_WORD_*`), not a bare key.
-    pub array_stamp_in: &'a HashMap<Site, u32>,
-    /// Element site -> what the read fold may assume and what the write
-    /// owes.
-    pub array_elem_in: &'a HashMap<Site, ArrayElemIn>,
-    /// Intersection of every array claim (see `EnvLayout`).
-    pub array_any_claim: Option<ValueRange>,
     /// Global names whose binding is fused to a constant.
     pub fused_gnames: &'a HashMap<NameId, FusedGname>,
 }
@@ -1933,16 +1912,6 @@ pub struct TranslateCtx<'a> {
 pub struct AddPred {
     pub key: StampKey,
     pub offset: u32,
-}
-
-/// What the analysis predicts about one element site's receiver: the stamp
-/// key that identifies its array population, and the value mask and range
-/// every element of that population is claimed to hold.
-#[derive(Clone, Copy)]
-pub struct ArrayElemIn {
-    pub key: StampKey,
-    pub mask: Prims,
-    pub range: ValueRange,
 }
 
 /// A global binding proven to hold one constant: the address of the fuse
@@ -2754,9 +2723,6 @@ mod tests {
             method_sites_in: empty_method_sites(),
             closed_layouts_in: empty_closed_layouts(),
             layout_field_types_in: empty_layout_field_types(),
-            array_stamp_in: empty_array_stamp(),
-            array_elem_in: empty_array_elem(),
-            array_any_claim: None,
             fused_gnames: empty_fused_gnames(),
         }
     }
@@ -2804,8 +2770,6 @@ mod tests {
     empty_table!(empty_layout_addpred, HashMap<NameId, Vec<AddPred>>);
     empty_table!(empty_ctor_nslots, HashMap<ScriptId, u32>);
     empty_table!(empty_layout_field_types, HashMap<StampKey, HashMap<NameId, Claim>>);
-    empty_table!(empty_array_stamp, HashMap<Site, u32>);
-    empty_table!(empty_array_elem, HashMap<Site, ArrayElemIn>);
     empty_table!(empty_syn_gnames, HashMap<NameId, u32>);
     empty_table!(empty_binding_preds, HashMap<u32, (ScriptId, u32)>);
     fn op_byte(o: JSOp) -> u8 {

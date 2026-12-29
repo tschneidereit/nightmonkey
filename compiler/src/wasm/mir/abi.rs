@@ -58,10 +58,9 @@ pub(crate) const MAX_FIXED_SLOTS: u32 = 16;
 //   bits  18..29  the predicted alloc site's early class key, while the
 //                 CONSTRUCTING sentinel is set; once stamped, bit 18 is
 //                 advance-ineligible and bit 19 CLOSED
-//   bit   30      RANGES         the predicted field value ranges hold
 //   bit   31      CONSTRUCTING sentinel
 //
-// TYPES, SLOTS and RANGES keep the same bit positions in both phases (during
+// TYPES and SLOTS keep the same bit positions in both phases (during
 // construction, under the sentinel, and after the ctor-exit stamp), which is
 // what lets one guard form serve both.
 
@@ -73,14 +72,6 @@ pub(crate) const CLASS_WORD_SLOTS: u32 = 0x0002_0000;
 /// row's length; an add of a name outside the row clears it (the engine's
 /// add hook, by name; a compiled add arm, always), bumping the epoch.
 pub(crate) const CLASS_WORD_CLOSED: u32 = 0x0008_0000;
-/// The predicted VALUE RANGES of the layout's masked fields hold. Unlike
-/// TYPES -- whose engine-wide claim is only numberness, with the finer mask
-/// re-checked at every load -- this one is consumed checklessly, so it gets a
-/// bit of its own that every unchecked write drops. It sits at the TOP of the
-/// early-key region rather than beside SLOTS so the engine choke's
-/// unconditional clear can never corrupt a key mid-construction; the key gave
-/// up its 13th bit for it.
-pub(crate) const CLASS_WORD_RANGES: u32 = 0x4000_0000;
 pub(crate) const CLASS_WORD_SENTINEL: u32 = 0x8000_0000;
 pub(crate) const EARLY_KEY_SHIFT: u32 = 18;
 pub const EARLY_KEY_MAX: u32 = 0x0FFF;

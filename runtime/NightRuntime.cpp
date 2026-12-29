@@ -2167,7 +2167,7 @@ static bool GenericSetWithStrict(JSContext* cx, JS::HandleObject obj,
   return result.checkStrictModeError(cx, obj, id, strict != 0);
 }
 
-// While in scope, and `vouched`, the engine's store choke drops RANGES but
+// While in scope, and `vouched`, the engine's store choke
 // keeps TYPES: the one store made inside is of a conforming value.
 static void NightCensusTraceSet(uint32_t atomId, uint32_t word,
                                 uint32_t flags);
@@ -2224,7 +2224,7 @@ class MOZ_RAII AutoVouchedStore {
  public:
   explicit AutoVouchedStore(bool vouched) : on_(vouched) {
     if (on_) {
-      js::night::gNightHooks.storeClearMask = js::night::kWordRanges;
+      js::night::gNightHooks.storeClearMask = 0;
       js::night::gNightHooks.storeNonNumberClearMask = 0;
     }
   }
@@ -2943,9 +2943,8 @@ static bool SetPropCached(JSContext* cx, uint32_t top, uint64_t recv,
 
 // Whether a store that changed `obj`'s word from `before` to `after`
 // demoted a claim of its published class MIR reads: TYPES, SLOTS or CLOSED,
-// or the class itself. RANGES, which no MIR claim reads, may drop as on every
-// engine store; a word under construction backs no fact past a generic op
-// (the builder demotes its `Ctor` slots).
+// or the class itself. A word under construction backs no fact past a generic
+// op (the builder demotes its `Ctor` slots).
 static bool DemotedForMir(uint32_t before, uint32_t after) {
   constexpr uint32_t claims = js::night::kWordTypes | js::night::kWordSlots |
                                js::night::kWordClosed;
@@ -3163,8 +3162,7 @@ uint32_t night_runtime_set_prop_pure(JSContext* cx, uint32_t top,
   }
   // The claims MIR reads of the object's published class: TYPES (kept
   // for a conforming value, the vouched store) and SLOTS (an add off the
-  // class's slots drops it), and the class itself. RANGES, which no MIR
-  // claim reads, drops as on every engine store; a word under
+  // class's slots drops it), and the class itself. A word under
   // construction backs no fact past a generic op (the builder demotes
   // its `Ctor` slots).
   uint32_t r = SetPropIcMiss(cx, top, recv, atomId, val, cacheIdx,
@@ -7610,8 +7608,7 @@ void js::night::NightAddPropCheck(JSObject* obj, JS::PropertyKey id,
   uint32_t half = w >> 16;
   uint32_t layout;
   if (half & 0x8000) {
-    // The key is half bits 2..13; bit 14 is RANGES, which is seeded during
-    // construction and so must not be read as part of the key.
+    // The key is half bits 2..13.
     uint32_t k = (half >> 2) & 0xfff;
     if (k == 0) {
       // A keyless sentinel never seeds SLOTS; stay conservative if one

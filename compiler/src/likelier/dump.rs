@@ -92,20 +92,6 @@ pub fn dump_facts(facts: &LikelyFacts, path: &str) {
     for (&site, key) in &facts.lit_stamps {
         lines.push(format!("lit_stamps {site} = {}", key.get()));
     }
-    for (&root, &(prims, range)) in &facts.array_elem_claims {
-        lines.push(format!(
-            "array_elem_claims {root} = {:#x} {} {}",
-            prims.bits(),
-            range.lo,
-            range.hi
-        ));
-    }
-    for (&site, &root) in &facts.array_alloc_sites {
-        lines.push(format!("array_alloc_sites {site} = {root}"));
-    }
-    for (&site, &root) in &facts.array_elem_recv {
-        lines.push(format!("array_elem_recv {site} = {root}"));
-    }
     for (&site, &key) in &facts.construct_site_keys {
         lines.push(format!("construct_site_keys {site} = {key}"));
     }

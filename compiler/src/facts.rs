@@ -6,7 +6,7 @@
 use rustc_hash::FxHashMap as HashMap;
 use rustc_hash::FxHashSet as HashSet;
 
-use crate::ids::{ArgIndex, LayoutKey, NameId, Names, RegionRoot, ScriptId, Site, SlotIndex};
+use crate::ids::{ArgIndex, LayoutKey, NameId, Names, ScriptId, Site, SlotIndex};
 pub use crate::opsem::ValueRange;
 use crate::opsem::{Prims, TaKind};
 
@@ -161,13 +161,6 @@ pub struct ClassFieldFacts {
     /// shallow-conforming flag asserts it, and conforming loads then skip
     /// the value tag check.
     pub prims: Prims,
-    /// Predicted value range. A range rides its own stamp bit (RANGES)
-    /// rather than TYPES, because it is consumed checklessly and so cannot
-    /// survive the engine choke's numberness-only maintenance. Claimed
-    /// only at positions that also carry a `prims` claim: the range is the
-    /// value's magnitude and `prims` is its tag, and no consumer wants one
-    /// without the other.
-    pub range: Option<ValueRange>,
     /// The field's predicted type in full (every primitive class it may
     /// hold, and whether objects: `Claim::OBJECT`'s bit beside the prims),
     /// or none where an unknown value may flow in. What MIR's TYPES bit
@@ -293,19 +286,6 @@ pub struct LikelyFacts {
     pub this_layouts: HashMap<ScriptId, (LayoutKey, LayoutKey)>,
     /// Predicted instance layout per class, keyed by layout key.
     pub classes: HashMap<LayoutKey, ClassFacts>,
-    /// Array element claims, keyed by the array class-region root (the
-    /// union-find root, so sibling alloc sites that flowed together share
-    /// one claim): root -> (element type, element range). Arrays carry the same
-    /// stamp word objects do; the claim covers a non-hole element's value,
-    /// which is all a reader ever sees -- the dense read hole-checks before
-    /// the value reaches any consumer.
-    pub array_elem_claims: HashMap<RegionRoot, (Prims, ValueRange)>,
-    /// Array allocation site its class-region root: where
-    /// a compiled allocation stamps the fresh array.
-    pub array_alloc_sites: HashMap<Site, RegionRoot>,
-    /// Element site the predicted receiver's class-region
-    /// root, for reads (the fold) and writes (the maintenance duty).
-    pub array_elem_recv: HashMap<Site, RegionRoot>,
     /// Per-property-site likely receiver: (lo key, hi
     /// key, predicted slot, mask). lo == hi = exact ctor-class fact
     /// (narrowed `this`); lo < hi = range fact over the group table OR a

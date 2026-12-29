@@ -376,10 +376,8 @@ pub fn mnemonic(op: &Opcode) -> String {
         JsSetProp(_, false) => "js.setprop".into(),
         JsSetProp(_, true) => "js.setprop.strict".into(),
         JsGetElem => "js.getelem".into(),
-        JsSetElem(false, false) => "js.setelem".into(),
-        JsSetElem(true, false) => "js.setelem.strict".into(),
-        JsSetElem(false, true) => "js.setelem.ranges".into(),
-        JsSetElem(true, true) => "js.setelem.strict.ranges".into(),
+        JsSetElem(false) => "js.setelem".into(),
+        JsSetElem(true) => "js.setelem.strict".into(),
         JsGetName(_) => "js.getname".into(),
         JsBoxThis => "js.box_this".into(),
         JsBindGName(_) => "js.bindgname".into(),
@@ -409,8 +407,7 @@ pub fn mnemonic(op: &Opcode) -> String {
             RtOp::NewObject(_) => "js.rt.newobject",
             RtOp::NewArray(_) => "js.rt.newarray",
             RtOp::InitProp(..) => "js.rt.initprop",
-            RtOp::InitElem(_, false) => "js.rt.initelem",
-            RtOp::InitElem(_, true) => "js.rt.initelem.ranges",
+            RtOp::InitElem(_) => "js.rt.initelem",
             RtOp::ToPropertyKey => "js.rt.topropertykey",
             RtOp::RegExp(_) => "js.rt.regexp",
             RtOp::InitPropGetSet(..) => "js.rt.initgetset",
@@ -478,8 +475,7 @@ pub fn mnemonic(op: &Opcode) -> String {
         StoreSlot(_) => "store_slot".into(),
         GetPropData(_) => "getprop.data".into(),
         GetElemData => "getelem.data".into(),
-        SetElemData(false) => "setelem.data".into(),
-        SetElemData(true) => "setelem.data.ranges".into(),
+        SetElemData => "setelem.data".into(),
         SetPropData(_) => "setprop.data".into(),
         StoreField(_) => "store_field".into(),
         InitField(_) => "init_field".into(),
@@ -489,10 +485,8 @@ pub fn mnemonic(op: &Opcode) -> String {
         LitInit(..) => "lit.init".into(),
         NewArray => "new_array".into(),
         LoadElem => "load_elem".into(),
-        StoreElem(false, false) => "store_elem".into(),
-        StoreElem(true, false) => "store_elem.ranges".into(),
-        StoreElem(false, true) => "store_elem.append".into(),
-        StoreElem(true, true) => "store_elem.ranges.append".into(),
+        StoreElem(false) => "store_elem".into(),
+        StoreElem(true) => "store_elem.append".into(),
         LoadTa => "load_ta".into(),
         StoreTa => "store_ta".into(),
         LengthArray => "length.array".into(),
@@ -616,7 +610,7 @@ fn immediates(m: &Module, op: &Opcode) -> Option<String> {
         }
         JsRt(RtOp::NewArray(n))
         | JsRt(RtOp::NewObject(n))
-        | JsRt(RtOp::InitElem(n, _))
+        | JsRt(RtOp::InitElem(n))
         | JsRt(RtOp::Symbol(n))
         | JsRt(RtOp::BuiltinObject(n))
         | JsRt(RtOp::Check(n))

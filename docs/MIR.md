@@ -311,7 +311,6 @@ identity (layout key + 1) in the low half, and validity bits above it.
 | `TYPES` | K's fields hold their claimed types (§4.6) | as identity |
 | `SLOTS` | K's fields sit in their row's fixed slots | as identity, if guarded |
 | `CLOSED` | no own property outside K's row | the method read's IC arm |
-| `RANGES` | numeric ranges; no MIR claim rests on it | (stores drop it) |
 
 While the sentinel bit is set, the low half is the set of fields added
 (§2.3) and bits 18–29 are the early key. `guard.layout` masks the
@@ -484,7 +483,7 @@ known kind until a guard, and a function-valued field's script comes
 from a guard or from `method.load`.
 
 **Maintenance.** TYPES stays set only if every writer conforms:
-- **Engine stores** clear TYPES and RANGES on every store
+- **Engine stores** clear TYPES on every store
   (`kStoreClearMask`). The engine does not know which field it writes.
   SLOTS is untouched: a value store moves no slot.
 - **Compiled stores to a known field** carry each expected class's
@@ -499,8 +498,7 @@ from a guard or from `method.load`.
   `field_classes`), or the helper checks the claim (`NightStoreConforms`).
   A vouched store keeps the bit only where it runs no JS (`PlainStore`
   and the replays).
-- **Element stores** owe the array stamp's claims only on arrays. Array
-  keys are the top of the key space (`array_key_min`).
+- **Element stores** touch no claim: arrays aren't stamped.
 - **Stamps.** Allocations seed TYPES, and stamps and restamps keep it,
   for any layout with a typed field (`layout_types_bit`, shared by the
   MIR and baseline tiers, so an object built in either carries the same
@@ -743,8 +741,8 @@ policy bounds the cost.
   from typed ops and the data ops (`docs/MIR-MEMORY.md`).
 - **Effect word.** Every MIR and baseline body returns `FLAGS_ALL`.
   Clean versus dirty comes from the stamp epoch (§4.2) instead.
-- **Limitation:** only arrays with an element claim are stamped
-  (`array_stamp_in`), so other arrays' accesses get wildcard regions.
+- **Limitation:** arrays aren't stamped, so their accesses get wildcard
+  regions.
 
 ## 7. Opcode set
 

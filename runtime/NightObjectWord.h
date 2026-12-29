@@ -7,7 +7,7 @@
 // 0x00010000) = TYPES (every masked layout field holds a value of its
 // mask), bit 1 (0x00020000) = SLOTS (the static slot predictions are valid
 // for this object; cleared only by add mismatches and delete/dictionary
-// paths), bit 14 (0x40000000) = RANGES, bit 15 = CONSTRUCTING sentinel,
+// paths), bit 15 = CONSTRUCTING sentinel,
 // bits 2..13 = the alloc site's early class key while the sentinel is set.
 //
 // The engine resets the word on any structural change and applies the
@@ -74,7 +74,6 @@ static constexpr uint32_t kWordAdvIneligible = 0x00040000u;
 // span of the row's length); since it then has every row field, any add
 // is outside the row and clears it.
 static constexpr uint32_t kWordClosed = 0x00080000u;
-static constexpr uint32_t kWordRanges = 0x40000000u;
 static constexpr uint32_t kWordConstructing = 0x80000000u;
 // Under the sentinel, the low half (a stamped word's identity) is the set
 // of the layout's fields added so far (bit i: field i), for the first
@@ -86,9 +85,8 @@ static constexpr uint32_t kCtorSetBits = 16;
 // type), and a read under a set bit on a valid stamp trusts it. The engine
 // cannot tell which field a store writes (and should not look it up), so
 // every store through it drops TYPES; compiled stores to a known field
-// keep it for a value of the field's predicted type. RANGES is
-// consumed CHECKLESSLY, so every store through the engine drops it.
-static constexpr uint32_t kStoreClearMask = kWordRanges | kWordTypes;
+// keep it for a value of the field's predicted type.
+static constexpr uint32_t kStoreClearMask = kWordTypes;
 static constexpr uint32_t kStoreNonNumberClearMask = kWordTypes;
 
 // Epoch discipline: a demotion bumps the epoch only for a NON-sentinel word.
@@ -133,11 +131,11 @@ inline void NightSetAdvIneligible(JSObject* obj) {
   obj->setExternalWord(obj->externalWord() | kWordAdvIneligible);
 }
 
-// Construct-time allocation marker without a key: TYPES and RANGES seed
-// (their discipline is key-free -- every unchecked write through the engine
-// drops them), SLOTS cannot (adds are uncheckable without a layout).
+// Construct-time allocation marker without a key: TYPES seeds
+// (its discipline is key-free -- every unchecked write through the engine
+// drops it), SLOTS cannot (adds are uncheckable without a layout).
 inline void NightSetConstructingSentinel(JSObject* obj) {
-  obj->setExternalWord(kWordConstructing | kWordRanges | kWordTypes);
+  obj->setExternalWord(kWordConstructing | kWordTypes);
 }
 
 // Construct-time allocation word from a resolved `new` site: sentinel +

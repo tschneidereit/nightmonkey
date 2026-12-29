@@ -9,20 +9,18 @@ use crate::ids::{ScriptId, Site};
 use crate::wasm::translate::{StampCtorIn, TranslateCtx};
 
 /// The construct-time allocation word for a resolved `new` site (see
-/// translate.rs `early_stamp_word`): sentinel + early key + all three
+/// translate.rs `early_stamp_word`): sentinel + early key + both
 /// validity bits seeded optimistically -- construction's checked stores
 /// maintain them and the ctor-exit stamp carries forward whichever
 /// survived. A key past the early-key space degrades gracefully: no key
 /// means the engine add hook cannot check predictions, so SLOTS must not
 /// be seeded.
-/// `keep_shallow`/`keep_ranges`: seed SHALLOW/RANGES only when the
-/// resolved layout has masked fields / range claims -- a vacuous bit
+/// `keep_shallow`: seed SHALLOW only when the
+/// resolved layout has masked fields -- a vacuous bit
 /// protects nothing and turns every engine-path non-number store into a
 /// demote-and-epoch-bump (see the exit stamp's matching gate).
-fn early_stamp_word(k_plus_1: u32, keep_shallow: bool, keep_ranges: bool) -> u32 {
-    let validity = CLASS_WORD_SLOTS
-        | if keep_shallow { CLASS_WORD_SHALLOW } else { 0 }
-        | if keep_ranges { CLASS_WORD_RANGES } else { 0 };
+fn early_stamp_word(k_plus_1: u32, keep_shallow: bool) -> u32 {
+    let validity = CLASS_WORD_SLOTS | if keep_shallow { CLASS_WORD_SHALLOW } else { 0 };
     if k_plus_1 <= EARLY_KEY_MAX {
         CLASS_WORD_SENTINEL | validity | (k_plus_1 << EARLY_KEY_SHIFT)
     } else {
@@ -48,11 +46,7 @@ pub(crate) fn construct_nslots(ctx: &TranslateCtx<'_>, mono: Option<ScriptId>, s
 /// callee is `mono` (shared with the baseline tier).
 pub(crate) fn construct_alloc_word(ctx: &TranslateCtx<'_>, mono: Option<ScriptId>, site: Site) -> u32 {
     let word_of = |si: &StampCtorIn| {
-        early_stamp_word(
-            si.layout_id + 1,
-            si.masks.iter().any(|m| !m.is_none()),
-            si.ranges.iter().any(Option::is_some),
-        )
+        early_stamp_word(si.layout_id + 1, si.masks.iter().any(|m| !m.is_none()))
     };
     if let Some(f) = mono {
         if let Some(si) = ctx.stamp_ctors_in.get(&f) {
@@ -67,7 +61,7 @@ pub(crate) fn construct_alloc_word(ctx: &TranslateCtx<'_>, mono: Option<ScriptId
     // flow self-detects by position mismatch), and every unchecked
     // add path clears it conservatively (engine keyless clear; the
     // compiled runtime form's keyless arm).
-    CLASS_WORD_SENTINEL | CLASS_WORD_SHALLOW | CLASS_WORD_SLOTS | CLASS_WORD_RANGES
+    CLASS_WORD_SENTINEL | CLASS_WORD_SHALLOW | CLASS_WORD_SLOTS
 }
 
 /// TYPES (the SHALLOW bit) where layout `k` predicts a type for any field
@@ -136,8 +130,7 @@ pub(crate) fn typed_restamp_args(ctx: &TranslateCtx<'_>, si: &StampCtorIn) -> Op
 }
 
 /// The validity bits a ctor-exit stamp of `si` carries forward: SLOTS,
-/// plus SHALLOW/RANGES only when the layout has masked fields / range
-/// claims (see `emit_class_idx_stamp_impl`). And CLOSED where the layout
+/// plus SHALLOW only when the layout has masked fields (see `emit_class_idx_stamp_impl`). And CLOSED where the layout
 /// may be, not as a bit to keep (under the sentinel it is a key bit) but
 /// to say the stamp sets it where the object holds exactly its row.
 pub(crate) fn ctor_stamp_keep_bits(si: &StampCtorIn) -> u32 {
@@ -145,7 +138,6 @@ pub(crate) fn ctor_stamp_keep_bits(si: &StampCtorIn) -> u32 {
     closed
         | CLASS_WORD_SLOTS
         | if si.masks.iter().any(|m| !m.is_none()) { CLASS_WORD_SHALLOW } else { 0 }
-        | if si.ranges.iter().any(Option::is_some) { CLASS_WORD_RANGES } else { 0 }
 }
 
 /// Whether the baseline and MIR tiers restamp at init delegates' returns.

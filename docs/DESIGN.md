@@ -221,7 +221,6 @@ an early key identifies the layout being built.
 | TYPES | each field of the layout holds a value of its predicted type (any tag set; shallow for objects) | typed, checkless field reads | an engine-path store (a compiled or vouched store of a conforming value keeps it) |
 | CLOSED | the object has no own property outside its layout's row | predicted prototype-method reads (`method.load`) | any property addition to the object |
 | SLOTS | properties occupy predicted slots | bake a fixed-slot offset | an unexpected in-prefix property addition |
-| RANGES | protected fields retain predicted intervals | propagate interval proofs | every unchecked engine store or an out-of-range compiled store |
 
 `docs/MIR.md` §4.3 and §4.6 describe how MIR consumes and maintains
 these claims.
