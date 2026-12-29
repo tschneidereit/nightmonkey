@@ -188,6 +188,8 @@ pub struct Solver<'a> {
     /// Per-elem-site receiver typed-array kind, while the site's receivers
     /// agree on one.
     pub site_recv_ta: HashMap<Site, types::Agreed<crate::opsem::TaKind>>,
+    /// `facts::coll_callback_sites`, while the receivers agree.
+    pub coll_callback_sites: HashMap<Site, types::Agreed<bool>>,
     /// Constructor scripts that were actually constructed.
     pub constructed: rustc_hash::FxHashSet<ScriptId>,
     /// The this-assertion, authoritative: a method homed to exactly one
@@ -354,6 +356,7 @@ impl<'a> Solver<'a> {
             site_value_class: HashMap::default(),
             site_recv_labels: HashMap::default(),
             site_recv_ta: HashMap::default(),
+            coll_callback_sites: HashMap::default(),
             constructed: rustc_hash::FxHashSet::default(),
             this_pin: HashMap::default(),
             this_homes: HashMap::default(),

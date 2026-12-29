@@ -118,6 +118,8 @@ pub(crate) const ELEMENTS_CAPACITY_BACK: u32 = 8;
 pub(crate) const ELEMENTS_LENGTH_BACK: u32 = 4;
 pub(crate) const ELEMENTS_FLAG_FIXED: u32 = 0x1;
 pub(crate) const ELEMENTS_FROZEN_FLAG: u32 = 0x40;
+/// The elements may contain holes.
+pub(crate) const ELEMENTS_NON_PACKED_FLAG: u32 = 0x80;
 /// Any of these set means the dense append arm must bail to the helper.
 pub(crate) const ELEMENTS_PUSH_BAIL_MASK: u32 = 0x72;
 
@@ -219,6 +221,10 @@ pub(crate) const MAP_HASH_SHIFT_OFFSET: u32 = 56;
 pub(crate) const MAP_ENTRY_KEY_OFFSET: u32 = 0;
 pub(crate) const MAP_ENTRY_VALUE_OFFSET: u32 = 8;
 pub(crate) const MAP_ENTRY_CHAIN_OFFSET: u32 = 16;
+pub(crate) const MAP_ENTRY_BYTES: u32 = 24;
+pub(crate) const SET_ENTRY_BYTES: u32 = 16;
+pub(crate) const TABLE_DATA_OFFSET: u32 = 24;
+pub(crate) const TABLE_DATA_LENGTH_OFFSET: u32 = 32;
 pub(crate) const ATOM_HASH_OFFSET: u32 = 20;
 pub(crate) const FAT_ATOM_HASH_OFFSET: u32 = 28;
 pub(crate) const STRING_FAT_INLINE_MASK: u32 = 0xC0;

@@ -91,7 +91,7 @@ use crate::wasm::mir::abi::{
     BASESCRIPT_NIGHTFUNCINDEX_OFFSET, FUNC_FLAGS_SLOT_OFFSET, FUNCTION_FLAGS_CONSTRUCTOR, FUNC_ENV_SLOT_OFFSET, FUNC_SCRIPT_SLOT_OFFSET,
     SHAPE_FIXED_SLOTS_MASK_BITS, SHAPE_FIXED_SLOTS_SHIFT, JSCONTEXT_REALM_OFFSET,
     REALM_GLOBAL_OFFSET, CHUNK_STORE_BUFFER_OFFSET, CMP_EQ, CMP_GE, CMP_GT, CMP_LE, CMP_LT, CMP_NE, CMP_STRICTEQ, CMP_STRICTNE,
-    ELEMENTS_FLAGS_BACK, ELEMENTS_FROZEN_FLAG, ELEMENTS_INITLEN_BACK, FIXED_SLOTS_BASE, FLAGS_ALL, OBJ_CLASS_IDX_OFFSET, OBJ_ELEMENTS_OFFSET,
+    ELEMENTS_FLAGS_BACK, ELEMENTS_FROZEN_FLAG, ELEMENTS_NON_PACKED_FLAG, ELEMENTS_INITLEN_BACK, FIXED_SLOTS_BASE, FLAGS_ALL, OBJ_CLASS_IDX_OFFSET, OBJ_ELEMENTS_OFFSET,
     JSCONTEXT_ZONE_OFFSET, NOT_CHUNK_MASK, SHAPE_IMMUTABLE_FLAGS_OFFSET, SHAPE_IS_NATIVE_BIT,
     SHAPE_OFFSET, VAL_GCTHING_TAG_MIN, ZONE_NEEDS_BARRIER_OFFSET,
 };
@@ -279,6 +279,17 @@ const FUSED_ELEM_UNBOX: bool = true;
 /// cross a GC on the loop's expected path (`gc_only_off_path`).
 const HOT_CROSSINGS_ONLY: bool = true;
 
+/// Whether `name` is an accessor property of a builtin prototype whose getter the
+/// runtime's `BuiltinGetterRead` serves, and whether it gives a flag (or a size).
+fn builtin_getter(name: &str, typed_arrays: bool) -> Option<bool> {
+    match name {
+        "length" => typed_arrays.then_some(false),
+        "size" | "byteLength" | "byteOffset" => Some(false),
+        "dotAll" | "global" | "hasIndices" | "ignoreCase" | "multiline" | "sticky" | "unicode" | "unicodeSets" => Some(true),
+        _ => None,
+    }
+}
+
 /// Whether `op`'s lowering reaches a may-GC call only off its expected
 /// path: an inline arm handles the common case, and the helper behind it
 /// (an IC miss, growth, a slow allocation, a generic numeric operand) or
@@ -293,6 +304,8 @@ fn gc_only_off_path(op: &Opcode) -> bool {
         Opcode::StoreElem(..)
             | Opcode::InitField(_)
             | Opcode::GetElemData
+            | Opcode::IterStart
+            | Opcode::IterStep
             | Opcode::SetElemData
             | Opcode::GetPropData(_)
             | Opcode::SetPropData(_)
@@ -303,6 +316,16 @@ fn gc_only_off_path(op: &Opcode) -> bool {
             | Opcode::JsBoxThis
     )
 }
+
+/// The item kind of an iterator whose values are arrays `[key, value]`
+/// (`SelfHostingDefines.h`).
+const ITEM_KIND_KEY_AND_VALUE: u32 = 2;
+
+/// The slots of a Map or Set iterator (`TableIteratorObject::Slots`).
+const TABLE_ITER_TARGET: u32 = FIXED_SLOTS_BASE;
+const TABLE_ITER_KIND: u32 = FIXED_SLOTS_BASE + 8;
+const TABLE_ITER_INDEX: u32 = FIXED_SLOTS_BASE + 16;
+const TABLE_ITER_COUNT: u32 = FIXED_SLOTS_BASE + 24;
 
 /// A generator's resume dispatch over at most this many yields is a chain
 /// of compares; past it, a `br_table`.
@@ -612,6 +635,7 @@ struct Lower<'a> {
     /// its site-index param and call status, and each site's tail
     /// (`exit_inline`).
     inline_hubs: BTreeMap<u32, (Block, Block, Value, Value, Value, Vec<Block>)>,
+    typed_arrays: bool,
     strict: bool,
     plain_env: bool,
     own_env: bool,
@@ -692,6 +716,8 @@ pub struct LowerOpts {
     /// instructions (`--viz`).
     pub viz: bool,
     /// Strict-mode code: a field store's generic fallback throws on failure.
+    /// Whether the program refers to a typed-array constructor.
+    pub typed_arrays: bool,
     pub strict: bool,
     /// The activation's environment is its callee's (`baseline::env_is_plain`).
     pub plain_env: bool,
@@ -902,6 +928,7 @@ pub fn lower<'a>(
         exit_hubs: BTreeMap::new(),
         inline_hubs: BTreeMap::new(),
         strict: o.strict,
+        typed_arrays: o.typed_arrays,
         plain_env: o.plain_env,
         own_env: o.own_env,
         forward_resume: o.forward_resume,
@@ -2897,7 +2924,8 @@ impl<'a> Lower<'a> {
                     | Opcode::ArgsMapped(..) | Opcode::ArgsMappedSet(..) | Opcode::JsToBool
                     | Opcode::JsToNumeric | Opcode::Prim(..) | Opcode::JsGetProp(..)
                     | Opcode::GetPropData(..) | Opcode::SetPropData(..) | Opcode::JsSetProp(..)
-                    | Opcode::JsGetElem | Opcode::GetElemData | Opcode::SetElemData
+                    | Opcode::JsGetElem | Opcode::GetElemData | Opcode::IterStart | Opcode::IterStep | Opcode::SetElemData
+                    | Opcode::TableNext(..)
                     | Opcode::JsSetElem(..) | Opcode::JsGetName(..) | Opcode::JsBoxThis
                     | Opcode::JsBindGName(..) | Opcode::JsSetName(..) | Opcode::JsRt(..)
                     | Opcode::ArgsLength | Opcode::FrameCallee | Opcode::IterMore
@@ -2914,10 +2942,10 @@ impl<'a> Lower<'a> {
                     | Opcode::EnvCurrent
                     | Opcode::EnvCallee(..) | Opcode::ObjectLit(..) | Opcode::EnvSet
                     | Opcode::EnvPop | Opcode::EnvParent | Opcode::EnvLoad(..)
-                    | Opcode::EnvStore(..) | Opcode::Call | Opcode::CallIter
+                    | Opcode::EnvStore(..) | Opcode::Call | Opcode::CallIter | Opcode::CallIntrinsic
                     | Opcode::CallEval(..) | Opcode::CallDirect | Opcode::Construct(..)
                     | Opcode::CreateThis(..) | Opcode::NewThis(..) | Opcode::NewThisInit { .. }
-                    | Opcode::FnIsCtor | Opcode::ObjEmulatesUndef | Opcode::Restamp(..)
+                    | Opcode::FnIsCtor | Opcode::ArrayAppend | Opcode::ObjEmulatesUndef | Opcode::Restamp(..)
                     | Opcode::StampFresh(..) | Opcode::CtorStamp(..) | Opcode::CtorPublish(..)
                     | Opcode::CallNative(..) => {}
                 }
@@ -3972,6 +4000,11 @@ impl<'a> Lower<'a> {
                     self.length_arms(inst, a[0], ic)?;
                     self.cur = ic;
                 }
+                if let Some(flag) = builtin_getter(&nm, self.typed_arrays) {
+                    let other = self.body.add_block();
+                    self.builtin_getter_arm(inst, a[0], cache, flag, other)?;
+                    self.cur = other;
+                }
                 if let Opcode::GetPropData(_) = d.op {
                     self.get_ic_pure(inst, name, a[0], way_base, cache)?;
                 } else {
@@ -4046,30 +4079,58 @@ impl<'a> Lower<'a> {
                 }
                 if d.op == Opcode::GetElemData {
                     self.slow_census(inst);
-                    let live = self.live_across(inst);
-                    let (r, v) = self.gc_call(self.h.get_elem_pure, &[a[0], a[1]], &live)?;
-                    self.epoch_same = None;
-                    let one = self.i32c(1);
-                    let ok = self.bin(Operator::I32Eq, r, one, Type::I32);
-                    let t = self.edge(inst, 0, &[v])?;
-                    let other = self.body.add_block();
-                    self.cond_br(ok, t, Self::to(other));
-                    self.cur = other;
-                    let none = self.un(Operator::I32Eqz, r, Type::I32);
-                    let f = self.edge(inst, 1, &[])?;
-                    let e = self.edge(inst, 2, &[])?;
-                    self.cond_br(none, f, e);
+                    self.fallible_call(inst, self.h.get_elem_pure, &[a[0], a[1]])?;
                 } else {
                     self.js_call(inst, self.h.get_element, &[a[0], a[1]], false)?;
                 }
             }
+            Opcode::IterStart => self.fallible_call(inst, self.h.iter_start, &a)?,
+            Opcode::IterStep => {
+                let slow = self.body.add_block();
+                let v = self.array_iter_step(a[0], a[1], slow);
+                let t = self.edge(inst, 0, &[v])?;
+                self.terminate(Terminator::Br { target: t });
+                self.cur = slow;
+                let slow = self.body.add_block();
+                let v = self.table_iter_step(a[0], a[1], slow);
+                let t = self.edge(inst, 0, &[v])?;
+                self.terminate(Terminator::Br { target: t });
+                self.cur = slow;
+                let live = self.live_across(inst);
+                let (r, v) = self.gc_call(self.h.iter_step, &[a[0], a[1]], &live)?;
+                self.epoch_same = None;
+                let edges = [
+                    self.edge(inst, 1, &[])?,
+                    self.edge(inst, 0, &[v])?,
+                    self.edge(inst, 2, &[])?,
+                    self.edge(inst, 3, &[])?,
+                ];
+                let [none, value, err, done] = edges;
+                self.terminate(Terminator::Select {
+                    value: r,
+                    targets: vec![none, value, err],
+                    default: done,
+                });
+            }
+            Opcode::TableNext(map) => {
+                let slow = self.body.add_block();
+                let tag = self.tag_of(a[0]);
+                let is_obj = self.tag_is(tag, TAG_OBJECT as u32);
+                self.check(is_obj, slow);
+                let iter = self.un(Operator::I32WrapI64, a[0], Type::I32);
+                let is_map = self.i32c(u32::from(map));
+                let (key, value, index) = self.table_entry(iter, is_map, slow);
+                self.table_advance(iter, index);
+                let t = self.edge(inst, 0, &[key, value])?;
+                self.terminate(Terminator::Br { target: t });
+                self.cur = slow;
+                let f = self.edge(inst, 1, &[])?;
+                self.terminate(Terminator::Br { target: f });
+            }
             Opcode::JsSetElem(_) | Opcode::SetElemData => {
                 // An in-bounds overwrite of a non-hole dense element inline,
                 // taking `ok_clean`: an own writable data property unless
-                // the elements are frozen. The store bypasses the engine,
-                // so it owes the array stamp's RANGES claim its duty: a
-                // clear for a value not proven inside the claim
-                // (no MIR fact rests on it; the epoch bump tells callers').
+                // the elements are frozen.
                 let num = matches!(self.ty(d.args[2]), MType::Val(s) if s.tags.subset_of(TagSet::NUMBER));
                 let slow = self.body.add_block();
                 let (obj, elements, idx, addr) = self.dense_slot_or_hole(Some(inst), a[0], a[1], slow);
@@ -4354,6 +4415,7 @@ impl<'a> Lower<'a> {
             }
             Opcode::Call => self.js_call_op(inst, &a, false)?,
             Opcode::CallIter => self.js_call_op(inst, &a, true)?,
+            Opcode::CallIntrinsic => self.framed_call(inst, self.h.call_intrinsic, &a, &|_| vec![])?,
             Opcode::CallEval(pc) => self.js_eval_op(inst, &a, pc)?,
             Opcode::GuardScript(sid) => self.guard_script(inst, &d, &a, sid)?,
             Opcode::AccessorProbe(name, set) => {
@@ -4533,7 +4595,16 @@ impl<'a> Lower<'a> {
                         self.instanceof_arms(inst, a[0], a[1], cell)?;
                         (h.instanceof_, vec![a[0], a[1], cell])
                     }
-                    RtOp::In => (h.in_, vec![a[0], a[1]]),
+                    RtOp::In => {
+                        // The index of a dense element that isn't a hole.
+                        let slow = self.body.add_block();
+                        self.dense_element(None, a[1], a[0], slow);
+                        let yes = self.i64c((TAG_BOOLEAN << 32) | 1);
+                        let t = self.edge(inst, 0, &[yes])?;
+                        self.terminate(Terminator::Br { target: t });
+                        self.cur = slow;
+                        (h.in_, vec![a[0], a[1]])
+                    }
                     RtOp::HasOwn => {
                         self.has_own_arm(inst, a[0], a[1])?;
                         (h.has_own, vec![a[0], a[1]])
@@ -4580,6 +4651,18 @@ impl<'a> Lower<'a> {
                                     && i < crate::constants::INLINE_INIT_ELEM_CAP =>
                             {
                                 self.init_elem_inline(inst, a[0], i, a[2])?
+                            }
+                            None if APPEND_ARM && attrs == crate::wasm::mir::abi::INIT_ATTR_ENUMERATE => {
+                                let miss = self.body.add_block();
+                                // A literal's hole makes the elements
+                                // non-packed, which the helper records.
+                                let tag = self.tag_of(a[2]);
+                                let hole = self.tag_is(tag, TAG_MAGIC as u32);
+                                let value = self.un(Operator::I32Eqz, hole, Type::I32);
+                                self.check(value, miss);
+                                let num = matches!(self.ty(self.f.insts[inst].args[2]), MType::Val(s) if s.tags.subset_of(TagSet::NUMBER));
+                                self.elem_append_arm(inst, a[0], a[1], a[2], num, miss)?;
+                                self.cur = miss;
                             }
                             _ => {}
                         }
@@ -4679,6 +4762,12 @@ impl<'a> Lower<'a> {
                     }
                     RtOp::MutateProto => (h.mutate_proto, vec![a[0], a[1]]),
                     RtOp::CheckIsObj(kind) => {
+                        let slow = self.body.add_block();
+                        let tag = self.tag_of(a[0]);
+                        let is_obj = self.tag_is(tag, TAG_OBJECT as u32);
+                        let t = self.edge(inst, 0, &[])?;
+                        self.cond_br(is_obj, t, Self::to(slow));
+                        self.cur = slow;
                         let k = self.i32c(kind);
                         (h.check_is_obj, vec![a[0], k])
                     }
@@ -4861,6 +4950,13 @@ impl<'a> Lower<'a> {
                 let t = self.edge(inst, 0, &[r])?;
                 self.terminate(Terminator::Br { target: t });
             }
+            Opcode::ArrayAppend => {
+                let live = self.live_across(inst);
+                let (ok, r) = self.gc_call(self.h.array_append, &[a[0], a[1], a[2]], &live)?;
+                let t = self.edge(inst, 0, &[r])?;
+                let e = self.edge(inst, 1, &[])?;
+                self.cond_br(ok, t, e);
+            }
             Opcode::RestArray(n) => {
                 let live = self.live_across(inst);
                 let nv = self.i32c(n);
@@ -4880,8 +4976,16 @@ impl<'a> Lower<'a> {
             }
             Opcode::IterEnd => self.iter_end(a[0]),
             Opcode::IterOptimizable => {
+                let (slow, done) = (self.body.add_block(), self.body.add_block());
+                let out = self.body.add_blockparam(done, Type::I32);
+                self.check_packed_array(a[0], slow);
+                let yes = self.i32c(1);
+                self.terminate(Terminator::Br { target: BlockTarget { block: done, args: vec![yes] } });
+                self.cur = slow;
                 let r = self.call1(self.h.optimize_get_iterator, &[self.cx, a[0]], Type::I32);
-                self.def(inst, r);
+                self.terminate(Terminator::Br { target: BlockTarget { block: done, args: vec![r] } });
+                self.cur = done;
+                self.def(inst, out);
             }
             Opcode::IterIsDone => {
                 let m = self.i64c((TAG_MAGIC << 32) | crate::wasm::translate::MAGIC_NO_ITER_VALUE);
@@ -7096,6 +7200,50 @@ impl<'a> Lower<'a> {
         self.js_call(inst, self.h.get_prop_ic_miss, &[recv, at, c], false)
     }
 
+    /// The builtin getter that the runtime recorded for a receiver of this shape
+    /// (`BuiltinGetRow`), taking `ok`, else `other`.
+    fn builtin_getter_arm(&mut self, inst: mir::Inst, recv: Value, cache: u32, flag: bool, other: Block) -> R<()> {
+        self.check_recv_object(inst, recv, other);
+        let obj = self.un(Operator::I32WrapI64, recv, Type::I32);
+        let row = self.ic_addr(cache * INLINE_IC_STRIDE + IC_TRANS_ROW_OFF);
+        let shape = self.load_i32(obj, SHAPE_OFFSET);
+        let known = self.load_i32(row, 0);
+        let same = self.bin(Operator::I32Eq, shape, known, Type::I32);
+        self.check(same, other);
+        let holder = self.load_i32(row, 4);
+        let holder_shape = self.load_i32(holder, SHAPE_OFFSET);
+        let known = self.load_i32(row, 8);
+        let same = self.bin(Operator::I32Eq, holder_shape, known, Type::I32);
+        self.check(same, other);
+        let offset = self.load_i32(row, 12);
+        let at = self.bin(Operator::I32Add, obj, offset, Type::I32);
+        let word = self.load_i32(at, 0);
+        let arg = self.load_i32(row, 16);
+        let r = if flag {
+            let bit = self.bin(Operator::I32And, word, arg, Type::I32);
+            let zero = self.i32c(0);
+            let set = self.bin(Operator::I32Ne, bit, zero, Type::I32);
+            self.box_tagged(TAG_BOOLEAN, set)
+        } else {
+            let check = self.load_i32(row, 20);
+            let at = self.bin(Operator::I32Add, obj, check, Type::I32);
+            let valid = self.load_i32(at, 0);
+            self.check(valid, other);
+            // An int32 after the shift.
+            let size = self.bin(Operator::I32Shl, word, arg, Type::I32);
+            let back = self.bin(Operator::I32ShrS, size, arg, Type::I32);
+            let exact = self.bin(Operator::I32Eq, back, word, Type::I32);
+            self.check(exact, other);
+            let zero = self.i32c(0);
+            let int = self.bin(Operator::I32GeS, size, zero, Type::I32);
+            self.check(int, other);
+            self.box_tagged(TAG_INT32, size)
+        };
+        let t = self.edge(inst, 0, &[r])?;
+        self.terminate(Terminator::Br { target: t });
+        Ok(())
+    }
+
     /// `getprop.data`'s inline cache: `get_ic`'s ways and probe taking
     /// `ok`, then the runtime's pure lookup (a leaf: no rooting), which
     /// fills the ways as the IC miss does; its magic result (the lookup
@@ -8960,11 +9108,15 @@ impl<'a> Lower<'a> {
     /// The dense element `key` of native object `recv`, or `fail`. `inst` is as
     /// for `check_obj_int`.
     fn dense_element(&mut self, inst: Option<mir::Inst>, recv: Value, key: Value, fail: Block) -> Value {
-        self.dense_slot(inst, recv, key, fail).4
+        let (_, _, _, addr) = self.dense_slot_or_hole(inst, recv, key, fail);
+        let v = self.load_i64(addr, 0);
+        let tag = self.tag_of(v);
+        let hole = self.tag_is(tag, TAG_MAGIC as u32);
+        let not_hole = self.un(Operator::I32Eqz, hole, Type::I32);
+        self.check(not_hole, fail);
+        v
     }
 
-    /// `dense_element`'s checks, returning the object, its elements, the
-    /// index, the element's address and its value.
     /// Element `idx` of native object `obj`: its address, branching to
     /// `fail` unless in bounds (and, with `load`, the value, unless a hole).
     fn elem_addr(&mut self, obj: Value, idx: Value, fail: Block, load: bool) -> (Value, Option<Value>) {
@@ -8987,17 +9139,8 @@ impl<'a> Lower<'a> {
         (addr, Some(v))
     }
 
-    fn dense_slot(&mut self, inst: Option<mir::Inst>, recv: Value, key: Value, fail: Block) -> (Value, Value, Value, Value, Value) {
-        let (obj, elements, idx, addr) = self.dense_slot_or_hole(inst, recv, key, fail);
-        let v = self.load_i64(addr, 0);
-        let tag = self.tag_of(v);
-        let hole = self.tag_is(tag, TAG_MAGIC as u32);
-        let not_hole = self.un(Operator::I32Eqz, hole, Type::I32);
-        self.check(not_hole, fail);
-        (obj, elements, idx, addr, v)
-    }
-
-    /// `dense_slot` without the element's value and the test for a hole.
+    /// `dense_element`'s checks except the one for a hole. Returns the object,
+    /// its elements, the index and the element's address.
     fn dense_slot_or_hole(&mut self, inst: Option<mir::Inst>, recv: Value, key: Value, fail: Block) -> (Value, Value, Value, Value) {
         self.check_obj_int(inst, recv, key, fail);
         let obj = self.un(Operator::I32WrapI64, recv, Type::I32);
@@ -9202,6 +9345,16 @@ impl<'a> Lower<'a> {
     /// evaluates in the frame's environment (or calls a callee that is not
     /// `eval`).
     fn js_eval_op(&mut self, inst: mir::Inst, ops: &[Value], pc: u32) -> R<()> {
+        self.framed_call(inst, self.h.eval, ops, &|s: &mut Self| {
+            let env = s.frame_env();
+            let script = s.script_ptr();
+            vec![env, script, s.i32c(pc)]
+        })
+    }
+
+    /// A call of helper `f(cx, top, frame, argc, extra...)`, with `ops` (callee,
+    /// `this` and arguments) as its frame above the live values.
+    fn framed_call(&mut self, inst: mir::Inst, f: Func, ops: &[Value], extra: &dyn Fn(&mut Self) -> Vec<Value>) -> R<()> {
         let live = self.live_across(inst);
         self.root(&live)?;
         let call_pre = self.epoch();
@@ -9214,10 +9367,9 @@ impl<'a> Lower<'a> {
         let base = self.add_off(self.vp, frame);
         let top = self.add_off(self.vp, top_off);
         let av = self.i32c(argc);
-        let env = self.frame_env();
-        let script = self.script_ptr();
-        let pcv = self.i32c(pc);
-        let ok = self.call1(self.h.eval, &[self.cx, top, base, av, env, script, pcv], Type::I32);
+        let mut args = vec![self.cx, top, base, av];
+        args.extend(extra(self));
+        let ok = self.call1(f, &args, Type::I32);
         self.after_gc(&live);
         let result = self.load_i64(self.vp, top_off);
         let post = self.epoch();
@@ -9410,7 +9562,6 @@ impl<'a> Lower<'a> {
     /// native arms and no classify; the script's table index, and the
     /// site's static call of that body where it is the one the site
     /// predicts. (Such a callee is never a class constructor, whose call
-    /// throws: no binding predicts one.)
     fn js_call_proven(&mut self, inst: mir::Inst, ops: &[Value], iter: bool, addr: u32, headroom: u32) -> R<()> {
         let live = self.live_across(inst);
         self.root(&live)?;
@@ -9575,6 +9726,47 @@ impl<'a> Lower<'a> {
         self.terminate(Terminator::Br { target: t });
         self.cur = slow;
         Ok(cell)
+    }
+
+    /// An array from the filled allocation cell `cell` (`NightArrayAllocCell`),
+    /// without elements, and the address of its elements. `slow` if the cell is
+    /// empty or the nursery full.
+    fn bump_array(&mut self, cell: Value, slow: Block) -> (Value, Value) {
+        let obj = self.bump_object(cell, slow);
+        let eoff = self.load_i32(cell, 12);
+        let elems = self.bin(Operator::I32Add, obj, eoff, Type::I32);
+        self.store_i32(obj, OBJ_ELEMENTS_OFFSET, elems);
+        let ehdr = self.elem_header_addr(elems, ELEMENTS_HEADER_BYTES);
+        let flags = self.load_i32(cell, 20);
+        self.store_i32(ehdr, 0, flags);
+        let z = self.i32c(0);
+        self.store_i32(ehdr, 4, z);
+        let cap = self.load_i32(cell, 24);
+        self.store_i32(ehdr, 8, cap);
+        let len = self.load_i32(cell, 28);
+        self.store_i32(ehdr, 12, len);
+        (obj, elems)
+    }
+
+    /// An object from allocation cell `cell`, all but its elements word set.
+    /// `slow` if the cell is empty or the nursery full.
+    fn bump_object(&mut self, cell: Value, slow: Block) -> Value {
+        let shape = self.load_i32(cell, 0);
+        self.check(shape, slow);
+        let total = self.load_i32(cell, 4);
+        let pos = self.nursery_bump(total, slow);
+        let hdr = self.load_i32(cell, 16);
+        self.store_i32(pos, 0, hdr);
+        // The site's count, as the engine's allocation bumps it.
+        self.bump_i32(hdr, region_shape::ALLOC_SITE_COUNT_OFF);
+        let hb = self.i32c(NURSERY_HEADER_BYTES);
+        let obj = self.bin(Operator::I32Add, pos, hb, Type::I32);
+        self.store_i32(obj, SHAPE_OFFSET, shape);
+        let z = self.i32c(0);
+        self.store_i32(obj, OBJ_CLASS_IDX_OFFSET, z);
+        let slots = self.load_i32(cell, 8);
+        self.store_i32(obj, NATIVE_SLOTS_OFFSET, slots);
+        obj
     }
 
     /// `InitProp` on a literal under construction:
@@ -10482,6 +10674,246 @@ impl<'a> Lower<'a> {
         self.cur = fail_b;
         let e = self.edge(inst, 1, &[])?;
         self.terminate(Terminator::Br { target: e });
+        Ok(())
+    }
+
+    /// `js::OptimizeGetIterator` for a plain array: branches to `slow` unless `v`
+    /// is a packed array of the shape that the runtime armed, which has no own
+    /// properties and the realm's `Array.prototype`, and the realm's array
+    /// iteration is unmodified.
+    fn check_packed_array(&mut self, v: Value, slow: Block) {
+        use crate::region_shape::{
+            STRLIT_ARRAY_SHAPE_OFF, STRLIT_GET_ITER_BYTECODE_FUSE_ADDR_OFF, STRLIT_GET_ITER_FUSE_ADDR_OFF,
+        };
+        let tag = self.tag_of(v);
+        let is_obj = self.tag_is(tag, TAG_OBJECT as u32);
+        self.check(is_obj, slow);
+        let obj = self.un(Operator::I32WrapI64, v, Type::I32);
+        let shape = self.load_i32(obj, SHAPE_OFFSET);
+        let words = self.i32c(self.h.strlit_slot);
+        let armed = self.load_i32(words, STRLIT_ARRAY_SHAPE_OFF);
+        let same = self.bin(Operator::I32Eq, shape, armed, Type::I32);
+        self.check(same, slow);
+        let f1 = self.load_i32(words, STRLIT_GET_ITER_FUSE_ADDR_OFF);
+        let f1 = self.load_i32(f1, 0);
+        let f2 = self.load_i32(words, STRLIT_GET_ITER_BYTECODE_FUSE_ADDR_OFF);
+        let f2 = self.load_i32(f2, 0);
+        let elements = self.load_i32(obj, OBJ_ELEMENTS_OFFSET);
+        let flags = self.elem_header(elements, ELEMENTS_FLAGS_BACK);
+        let bit = self.i32c(ELEMENTS_NON_PACKED_FLAG);
+        let holes = self.bin(Operator::I32And, flags, bit, Type::I32);
+        let initlen = self.elem_header(elements, ELEMENTS_INITLEN_BACK);
+        let len = self.elem_header(elements, ELEMENTS_LENGTH_BACK);
+        let missing = self.bin(Operator::I32Xor, initlen, len, Type::I32);
+        let popped = self.bin(Operator::I32Or, f1, f2, Type::I32);
+        let not_packed = self.bin(Operator::I32Or, holes, missing, Type::I32);
+        let any = self.bin(Operator::I32Or, popped, not_packed, Type::I32);
+        let ok = self.un(Operator::I32Eqz, any, Type::I32);
+        self.check(ok, slow);
+    }
+
+    /// `slow` if an interrupt is pending.
+    fn check_no_interrupt(&mut self, slow: Block) {
+        let bits = self.host_addr(|h| h.interrupt_bits, self.h.strlit_slot + region_shape::STRLIT_INTERRUPT_ADDR_OFF);
+        let bits = self.load_i32(bits, 0);
+        let ready = self.body.add_block();
+        self.cond_br(bits, Self::to(slow), Self::to(ready));
+        self.cur = ready;
+    }
+
+    /// The next element from Array iterator `iter`, or the array of its index and
+    /// it, advancing the iterator, if it iterates over the values or entries of
+    /// an array, the element is dense and not a hole, no interrupt is
+    /// pending, and `next` is the engine's
+    /// (`ArmIterStep` in `NightRuntime.cpp`). Else `slow`, with the iterator
+    /// unchanged.
+    fn array_iter_step(&mut self, next: Value, iter: Value, slow: Block) -> Value {
+        use crate::region_shape::{STRLIT_ARRAY_ITER_NEXT_OFF, STRLIT_ARRAY_ITER_SHAPE_OFF};
+        // The reserved slots, as `SelfHostingDefines.h` numbers them, and
+        // `ITEM_KIND_VALUE`.
+        const TARGET: u32 = FIXED_SLOTS_BASE;
+        const NEXT_INDEX: u32 = FIXED_SLOTS_BASE + 8;
+        const ITEM_KIND: u32 = FIXED_SLOTS_BASE + 16;
+        const KIND_VALUE: u32 = 1;
+        let (nt, it) = (self.tag_of(next), self.tag_of(iter));
+        let n_obj = self.tag_is(nt, TAG_OBJECT as u32);
+        let i_obj = self.tag_is(it, TAG_OBJECT as u32);
+        let both = self.bin(Operator::I32And, n_obj, i_obj, Type::I32);
+        self.check(both, slow);
+        let next = self.un(Operator::I32WrapI64, next, Type::I32);
+        let iter = self.un(Operator::I32WrapI64, iter, Type::I32);
+        let shape = self.load_i32(iter, SHAPE_OFFSET);
+        let words = self.i32c(self.h.strlit_slot);
+        let want_shape = self.load_i32(words, STRLIT_ARRAY_ITER_SHAPE_OFF);
+        let want_next = self.load_i32(words, STRLIT_ARRAY_ITER_NEXT_OFF);
+        let same_shape = self.bin(Operator::I32Eq, shape, want_shape, Type::I32);
+        let same_next = self.bin(Operator::I32Eq, next, want_next, Type::I32);
+        let armed = self.bin(Operator::I32And, same_shape, same_next, Type::I32);
+        self.check(armed, slow);
+        self.check_no_interrupt(slow);
+        let target = self.load_i64(iter, TARGET);
+        let index = self.load_i64(iter, NEXT_INDEX);
+        self.check_obj_int(None, target, index, slow);
+        let obj = self.un(Operator::I32WrapI64, target, Type::I32);
+        let idx = self.un(Operator::I32WrapI64, index, Type::I32);
+        // Another object's length needn't cover its dense elements.
+        let shape = self.load_i32(obj, SHAPE_OFFSET);
+        let base = self.load_i32(shape, SHAPE_BASESHAPE_OFFSET);
+        let clasp = self.load_i32(base, BASESHAPE_CLASP_OFFSET);
+        let array_class = self.host_addr(|h| h.array_class, self.h.array_class_slot);
+        let is_array = self.bin(Operator::I32Eq, clasp, array_class, Type::I32);
+        self.check(is_array, slow);
+        let v = self.elem_addr(obj, idx, slow, true).1.unwrap();
+        let (pair, done) = (self.body.add_block(), self.body.add_block());
+        let result = self.body.add_blockparam(done, Type::I64);
+        let kind = self.load_i32(iter, ITEM_KIND);
+        let vk = self.i32c(KIND_VALUE);
+        let is_value = self.bin(Operator::I32Eq, kind, vk, Type::I32);
+        self.cond_br(is_value, BlockTarget { block: done, args: vec![v] }, Self::to(pair));
+        self.cur = pair;
+        let ek = self.i32c(ITEM_KIND_KEY_AND_VALUE);
+        let is_entry = self.bin(Operator::I32Eq, kind, ek, Type::I32);
+        self.check(is_entry, slow);
+        let p = self.new_pair(index, v, slow);
+        self.terminate(Terminator::Br { target: BlockTarget { block: done, args: vec![p] } });
+        self.cur = done;
+        let one = self.i32c(1);
+        let n = self.bin(Operator::I32Add, idx, one, Type::I32);
+        let n = self.box_tagged(TAG_INT32, n);
+        self.store_i64(iter, NEXT_INDEX, n);
+        result
+    }
+
+    /// The array `[a, b]` of boxed values, or `slow` without a filled cell for it
+    /// or room in the nursery.
+    fn new_pair(&mut self, a: Value, b: Value, slow: Block) -> Value {
+        let cell = self.i32c(self.h.strlit_slot + crate::region_shape::STRLIT_PAIR_CELL_OFF);
+        let (obj, elems) = self.bump_array(cell, slow);
+        let ehdr = self.elem_header_addr(elems, ELEMENTS_INITLEN_BACK);
+        let two = self.i32c(2);
+        self.store_i32(ehdr, 0, two);
+        // The array is in the nursery, so the stores need no barrier.
+        self.store_i64(elems, 0, a);
+        self.store_i64(elems, 8, b);
+        self.box_tagged(TAG_OBJECT, obj)
+    }
+
+    /// As `array_iter_step`, for an iterator of a Map or Set: `slow` at the end
+    /// or if the entry after the next one is deleted, which the runtime skips.
+    fn table_iter_step(&mut self, next: Value, iter: Value, slow: Block) -> Value {
+        use crate::region_shape::{
+            STRLIT_MAP_ITER_NEXT_OFF, STRLIT_MAP_ITER_SHAPE_OFF, STRLIT_SET_ITER_NEXT_OFF, STRLIT_SET_ITER_SHAPE_OFF,
+        };
+        const ITEM_KIND_KEY: u32 = 0;
+        let (nt, it) = (self.tag_of(next), self.tag_of(iter));
+        let n_obj = self.tag_is(nt, TAG_OBJECT as u32);
+        let i_obj = self.tag_is(it, TAG_OBJECT as u32);
+        let both = self.bin(Operator::I32And, n_obj, i_obj, Type::I32);
+        self.check(both, slow);
+        let next = self.un(Operator::I32WrapI64, next, Type::I32);
+        let iter = self.un(Operator::I32WrapI64, iter, Type::I32);
+        let shape = self.load_i32(iter, SHAPE_OFFSET);
+        let words = self.i32c(self.h.strlit_slot);
+        // An unarmed word is 0, which is no object's shape.
+        let map_shape = self.load_i32(words, STRLIT_MAP_ITER_SHAPE_OFF);
+        let set_shape = self.load_i32(words, STRLIT_SET_ITER_SHAPE_OFF);
+        let is_map = self.bin(Operator::I32Eq, shape, map_shape, Type::I32);
+        let is_set = self.bin(Operator::I32Eq, shape, set_shape, Type::I32);
+        let either = self.bin(Operator::I32Or, is_map, is_set, Type::I32);
+        self.check(either, slow);
+        let map_next = self.load_i32(words, STRLIT_MAP_ITER_NEXT_OFF);
+        let set_next = self.load_i32(words, STRLIT_SET_ITER_NEXT_OFF);
+        let want_next = self.select(Type::I32, map_next, set_next, is_map);
+        let same_next = self.bin(Operator::I32Eq, next, want_next, Type::I32);
+        self.check(same_next, slow);
+        self.check_no_interrupt(slow);
+        let (key, value, index) = self.table_entry(iter, is_map, slow);
+        let kind = self.load_i32(iter, TABLE_ITER_KIND);
+        let (pair, single, done) = (self.body.add_block(), self.body.add_block(), self.body.add_block());
+        let result = self.body.add_blockparam(done, Type::I64);
+        let ek = self.i32c(ITEM_KIND_KEY_AND_VALUE);
+        let is_entry = self.bin(Operator::I32Eq, kind, ek, Type::I32);
+        self.cond_br(is_entry, Self::to(pair), Self::to(single));
+        self.cur = single;
+        let kk = self.i32c(ITEM_KIND_KEY);
+        let is_key = self.bin(Operator::I32Eq, kind, kk, Type::I32);
+        let v = self.select(Type::I64, key, value, is_key);
+        self.terminate(Terminator::Br { target: BlockTarget { block: done, args: vec![v] } });
+        self.cur = pair;
+        let v = self.new_pair(key, value, slow);
+        self.terminate(Terminator::Br { target: BlockTarget { block: done, args: vec![v] } });
+        self.cur = done;
+        self.table_advance(iter, index);
+        result
+    }
+
+    /// The key and value of the entry at which the Map (`is_map`) or Set iterator
+    /// `iter` is, and the index after it: `slow` if there is none, or if the
+    /// entry there is deleted. A set's entry has its key as the value.
+    fn table_entry(&mut self, iter: Value, is_map: Value, slow: Block) -> (Value, Value, Value) {
+        use crate::wasm::mir::abi::{
+            MAP_ENTRY_BYTES, MAP_ENTRY_VALUE_OFFSET, SET_ENTRY_BYTES, TABLE_DATA_LENGTH_OFFSET, TABLE_DATA_OFFSET,
+        };
+        let target = self.load_i64(iter, TABLE_ITER_TARGET);
+        let tt = self.tag_of(target);
+        let active = self.tag_is(tt, TAG_OBJECT as u32);
+        self.check(active, slow);
+        let table = self.un(Operator::I32WrapI64, target, Type::I32);
+        let index = self.load_i32(iter, TABLE_ITER_INDEX);
+        let len = self.load_i32(table, TABLE_DATA_LENGTH_OFFSET);
+        let more = self.bin(Operator::I32LtU, index, len, Type::I32);
+        self.check(more, slow);
+        let (mb, sb) = (self.i32c(MAP_ENTRY_BYTES), self.i32c(SET_ENTRY_BYTES));
+        let bytes = self.select(Type::I32, mb, sb, is_map);
+        let data = self.load_i32(table, TABLE_DATA_OFFSET);
+        let off = self.bin(Operator::I32Mul, index, bytes, Type::I32);
+        let entry = self.bin(Operator::I32Add, data, off, Type::I32);
+        let one = self.i32c(1);
+        let index = self.bin(Operator::I32Add, index, one, Type::I32);
+        // The entry after this one, or this one if it is the last.
+        let has_next = self.bin(Operator::I32LtU, index, len, Type::I32);
+        let after = self.bin(Operator::I32Add, entry, bytes, Type::I32);
+        let after = self.select(Type::I32, after, entry, has_next);
+        let k = self.load_i64(after, 0);
+        let kt = self.tag_of(k);
+        let deleted = self.tag_is(kt, TAG_MAGIC as u32);
+        let kept = self.un(Operator::I32Eqz, deleted, Type::I32);
+        self.check(kept, slow);
+        let key = self.load_i64(entry, 0);
+        let (vo, z) = (self.i32c(MAP_ENTRY_VALUE_OFFSET), self.i32c(0));
+        let voff = self.select(Type::I32, vo, z, is_map);
+        let vaddr = self.bin(Operator::I32Add, entry, voff, Type::I32);
+        let value = self.load_i64(vaddr, 0);
+        (key, value, index)
+    }
+
+    /// Advance the Map or Set iterator `iter` by an entry, to `index`.
+    fn table_advance(&mut self, iter: Value, index: Value) {
+        // The two are int32 values, whose tags stay.
+        self.store_i32(iter, TABLE_ITER_INDEX, index);
+        let count = self.load_i32(iter, TABLE_ITER_COUNT);
+        let one = self.i32c(1);
+        let count = self.bin(Operator::I32Add, count, one, Type::I32);
+        self.store_i32(iter, TABLE_ITER_COUNT, count);
+    }
+
+    /// A may-GC helper that returns 1 with a value in the out-slot, 0 if the op
+    /// fails, or 2 on an engine error, for an op with the edges ok, fail and
+    /// err.
+    fn fallible_call(&mut self, inst: mir::Inst, f: Func, args: &[Value]) -> R<()> {
+        let live = self.live_across(inst);
+        let (r, v) = self.gc_call(f, args, &live)?;
+        self.epoch_same = None;
+        let one = self.i32c(1);
+        let ok = self.bin(Operator::I32Eq, r, one, Type::I32);
+        let t = self.edge(inst, 0, &[v])?;
+        let other = self.body.add_block();
+        self.cond_br(ok, t, Self::to(other));
+        self.cur = other;
+        let none = self.un(Operator::I32Eqz, r, Type::I32);
+        let f = self.edge(inst, 1, &[])?;
+        let e = self.edge(inst, 2, &[])?;
+        self.cond_br(none, f, e);
         Ok(())
     }
 

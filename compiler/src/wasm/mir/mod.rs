@@ -195,6 +195,7 @@ pub fn translate_script(
             value_census: ctx.opts.instrument.values,
             viz: ctx.opts.diagnostics.viz.is_some(),
             strict: script.strict,
+            typed_arrays: ctx.facts.typed_arrays,
             plain_env: baseline::needs_env(script) && baseline::env_is_plain(ctx.source, script),
             own_env: baseline::needs_env(script) && !baseline::env_is_plain(ctx.source, script),
             forward_resume: inline_eligible(ctx, script),

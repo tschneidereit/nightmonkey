@@ -258,6 +258,12 @@ A callee's frame is built in place at the operand slots
 - **Construct, iterator and spread calls** go through
   `night_runtime_construct`, `night_runtime_call_iter` and
   `night_runtime_spread_call`.
+- **Steps of `for-of` loops and spreads** (`layout::iter_steps`) first
+  try `night_runtime_iter_step`, which advances the engine's own
+  iterators. With a value, the code continues after the read of `value`;
+  otherwise it calls `next`. `iterable[Symbol.iterator]()`
+  (`layout::iter_starts`) first tries `night_runtime_iter_start`, in the
+  same way.
 
 ### 3.5 Generators and async
 

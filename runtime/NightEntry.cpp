@@ -26,6 +26,7 @@
 
 #include "vm/ArgumentsObject-inl.h"    // js::ArgumentsObject::element
 #include "vm/EnvironmentObject-inl.h"  // lexicalEnvironment().thisObject()
+#include "vm/JSContext-inl.h"          // js::CheckForInterrupt
 #include "vm/JSScript-inl.h"
 #include "vm/NativeObject-inl.h"  // js::ArrayObject::getDenseElement
 #include "vm/Stack-inl.h"
@@ -359,16 +360,15 @@ bool IsNightResumable(AbstractGeneratorObject* gen) {
          callee.nonLazyScript()->externalTierWord() != 0;
 }
 
-// The interpreter Resume hook: re-enter a compiled generator body at its
-// saved resume index. The body's entry dispatcher restores the saved frame
-// state via NightGenRestore, so this only stages callee/this and calls. After
-// the call the generator is either suspended again (the body yielded) or
-// done (returned/threw): a still-running generator is closed here, exactly
-// as the interpreter's frame teardown would.
-EnterNightStatus EnterNightResume(JSContext* cx,
-                                  Handle<AbstractGeneratorObject*> genObj,
-                                  HandleValue arg, HandleValue kindVal,
-                                  MutableHandleValue rvalOut) {
+// Re-enter a compiled generator body at its saved resume index. The body's
+// entry dispatcher restores the saved frame state via NightGenRestore, so this
+// only stages callee/this and calls. After the call the generator is either
+// suspended again (the body yielded) or done (returned/threw): a still-running
+// generator is closed here, exactly as the interpreter's frame teardown would.
+static EnterNightStatus ResumeBody(JSContext* cx,
+                                   Handle<AbstractGeneratorObject*> genObj,
+                                   HandleValue arg, HandleValue kindVal,
+                                   MutableHandleValue rvalOut) {
   JSFunction* callee = &genObj->callee();
   JSScript* script = callee->nonLazyScript();
   uint32_t index = script->externalTierWord();
@@ -427,6 +427,20 @@ EnterNightStatus EnterNightResume(JSContext* cx,
   }
   rvalOut.set(JS::Value::fromRawBits(retval));
   return EnterNightStatus::Ok;
+}
+
+// The interpreter Resume hook. Compiled bodies don't handle interrupts, so do
+// that here. It has to follow the resume: the callback can run script, which
+// could resume or close the generator.
+EnterNightStatus EnterNightResume(JSContext* cx,
+                                  Handle<AbstractGeneratorObject*> genObj,
+                                  HandleValue arg, HandleValue kindVal,
+                                  MutableHandleValue rvalOut) {
+  EnterNightStatus status = ResumeBody(cx, genObj, arg, kindVal, rvalOut);
+  if (status == EnterNightStatus::Ok && !CheckForInterrupt(cx)) {
+    return EnterNightStatus::Error;
+  }
+  return status;
 }
 
 }  // namespace night

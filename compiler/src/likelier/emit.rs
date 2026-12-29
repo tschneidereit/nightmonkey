@@ -867,7 +867,7 @@ impl LayoutPlan {
             if sv.heap.site_is_proto.contains(&site) {
                 continue;
             }
-            if sv.heap.dyn_named_writes.contains(&site) {
+            if sv.heap.dyn_named_writes.contains(&site) || sv.tables.spread_literals.contains(&site) {
                 continue;
             }
             let Some(c) = sv.heap.class_id(ClassKey::Site(site)) else {
@@ -2044,14 +2044,13 @@ impl Solver<'_> {
     /// analysis walks through.
     fn emit_getter_names(&self, facts: &mut LikelyFacts) {
         // The builtins' accessor properties (getters on prototypes and
-        // constructors), by name; not `length` and `byteLength`, whose
-        // engine getters the runtime serves as the pure reads they are.
+        // constructors), by name. `length`, `byteLength`, `byteOffset`,
+        // `size` and the flags of a regexp are left out, since the runtime
+        // serves the engine's getters of these names as pure reads.
         const BUILTIN: &[&str] = &[
-            "__proto__", "buffer", "byteOffset", "callee", "caller", "description", "detached",
-            "dotAll", "flags", "global", "growable", "hasIndices", "ignoreCase", "input",
-            "lastMatch", "lastParen", "leftContext", "maxByteLength", "multiline", "resizable",
-            "rightContext", "size", "source", "species", "stack", "sticky", "unicode",
-            "unicodeSets",
+            "__proto__", "buffer", "callee", "caller", "description", "detached", "flags",
+            "growable", "input", "lastMatch", "lastParen", "leftContext", "maxByteLength",
+            "resizable", "rightContext", "source", "species", "stack",
         ];
         facts.getter_names.extend(facts.accessor_names.iter().copied());
         facts.getter_names.extend(self.tables.accessor_defs.iter().copied());
@@ -2125,6 +2124,11 @@ impl Solver<'_> {
             let Some(info) = self.natives.get(id) else {
                 continue;
             };
+            // A self-hosted builtin is called like any other scripted function.
+            if let Some(k) = info.script {
+                facts.call_sites.entry(site).or_insert_with(|| CallResolution::Scripted(vec![k]));
+                continue;
+            }
             if info.kind != super::builtins::NativeKind::Bare {
                 continue;
             }
@@ -2549,8 +2553,12 @@ impl Solver<'_> {
                 facts.typed_sites.insert(w.site, w.row);
             }
         }
+        facts.typed_arrays = self.tables.saw_ta_ctor;
         if !self.tables.saw_ta_ctor {
             facts.elem_poly_sites.clear();
+        }
+        for (&site, map) in &self.coll_callback_sites {
+            facts.coll_callback_sites.extend(map.value().map(|m| (site, m)));
         }
         // Fenced-claim subsumption: a site served by a prop_sites fact with
         // a value claim rides the store fence, so the unfenced per-read

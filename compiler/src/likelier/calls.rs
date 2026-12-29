@@ -65,7 +65,7 @@ impl Ctxs {
 
     /// Mint (or reuse) the context for entering `callee` from `site` at
     /// `ctx`. Returns CTX0 (with a census tick) on any degradation.
-    fn push(&mut self, ctx: CtxId, site: Site, callee: ScriptId, stats: &mut Stats) -> CtxId {
+    pub(super) fn push(&mut self, ctx: CtxId, site: Site, callee: ScriptId, stats: &mut Stats) -> CtxId {
         // Recursion collapse: if the callee already appears in the chain,
         // reuse the context it was entered at (SCCs context-insensitive
         // internally).
@@ -306,6 +306,54 @@ impl Solver<'_> {
         let v = self.engine.read(ret_src, at.user);
         let ret_dst = self.engine.resolve(at.script, at.ctx, at.ret);
         self.engine.raise(ret_dst, &v, at.user);
+    }
+
+    /// An array builtin's calls of `f` (`ElemBuiltinKind::Callback` or
+    /// `Reduce`) at a call site: bind the arguments it passes. `accumulates`:
+    /// the first argument may also be the result of an earlier call.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn bind_array_callback(
+        &mut self,
+        script: ScriptId,
+        ctx: CtxId,
+        user: (ConId, CtxId),
+        pc: Pc,
+        f: &TypeSet,
+        args: &[TypeSet],
+        this_arg: bool,
+        accumulates: bool,
+    ) {
+        if f.fns.is_multi() {
+            return;
+        }
+        for k in f.fns.ids().iter().filter_map(|f| f.as_script()).collect::<Vec<_>>() {
+            let cx = self.enter(ctx, script, pc, k, false);
+            for (i, v) in args.iter().enumerate() {
+                let arg = FormalIndex::new(u32::try_from(i).unwrap());
+                self.note_arg_fn(k, arg, v);
+                let dst = self.engine.cell(CellKey::Arg { script: k, arg, ctx: cx });
+                self.engine.raise(dst, v, user);
+            }
+            if accumulates {
+                let ret = self.engine.cell(CellKey::Ret { script: k, ctx: cx });
+                let v = self.engine.read(ret, user);
+                let dst = self.engine.cell(CellKey::Arg { script: k, arg: FormalIndex::new(0), ctx: cx });
+                self.engine.raise(dst, &v, user);
+            }
+            let passed = u32::try_from(args.len()).unwrap();
+            let m = self.min_actuals.entry((k, cx)).or_insert(passed);
+            *m = (*m).min(passed);
+            for i in passed..self.nargs_of(k) {
+                self.omitted_formals.insert((k, i));
+            }
+            let this_ = if this_arg {
+                TypeSet::unresolved()
+            } else {
+                TypeSet::prim(crate::opsem::PRIM_UNDEFINED)
+            };
+            let dst = self.engine.cell(CellKey::This { script: k, ctx: cx });
+            self.engine.raise(dst, &this_, user);
+        }
     }
 
     /// Raise the result of calling a callee that is not a script: a modeled

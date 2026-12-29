@@ -21,6 +21,7 @@
 //! `String.prototype.trim` simply misses its fast path.
 
 use super::types::{FnId, NameId};
+use crate::ids::ScriptId;
 use crate::opsem::{
     Prims, TaKind, PRIM_BOOLEAN, PRIM_DOUBLE, PRIM_INT32, PRIM_STRING, PRIM_SYMBOL, PRIM_UNDEFINED,
 };
@@ -491,6 +492,8 @@ pub struct NativeInfo {
     /// The spec result mask, or `None` for a native this module does not
     /// model (whose calls raise unresolved evidence).
     pub result: Option<Prims>,
+    /// The script of a self-hosted builtin.
+    pub script: Option<ScriptId>,
 }
 
 /// The reserved function ids minted for named natives.
@@ -498,14 +501,27 @@ pub struct NativeInfo {
 pub struct Natives {
     /// Indexed by [`FnId::native_index`].
     by_index: Vec<NativeInfo>,
-    ids: HashMap<(NativeKind, NameId), FnId>,
+    ids: HashMap<(NativeKind, NameId, Option<ScriptId>), FnId>,
 }
 
 impl Natives {
     /// Get-or-mint the reserved id for a `(kind, name)` native, resolving
     /// its spec result mask once.
     pub fn intern(&mut self, kind: NativeKind, name: NameId, chars: &[u16]) -> FnId {
-        if let Some(&id) = self.ids.get(&(kind, name)) {
+        self.intern_scripted(kind, name, chars, None)
+    }
+
+    /// Like [`Natives::intern`], but for a builtin that is the self-hosted `script`, if
+    /// there is one. Builtins with the same name (`isNaN` and `Number.isNaN`) are distinct
+    /// if their scripts are.
+    pub fn intern_scripted(
+        &mut self,
+        kind: NativeKind,
+        name: NameId,
+        chars: &[u16],
+        script: Option<ScriptId>,
+    ) -> FnId {
+        if let Some(&id) = self.ids.get(&(kind, name, script)) {
             return id;
         }
         let id = FnId::native(u32::try_from(self.by_index.len()).unwrap());
@@ -513,8 +529,9 @@ impl Natives {
             kind,
             name,
             result: native_result_for(kind, chars),
+            script,
         });
-        self.ids.insert((kind, name), id);
+        self.ids.insert((kind, name, script), id);
         id
     }
 

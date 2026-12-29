@@ -79,6 +79,9 @@ pub struct Helpers {
     /// recursion check + AutoRealm + `fun->native()`, no classify/apply/rope
     /// machinery. Used by the String.prototype direct-dispatch arms (Part B).
     pub native_dispatch: Func,
+    /// `night_runtime_call_intrinsic(cx, top, sp, argc) -> ok`: a call of a
+    /// native self-hosting intrinsic.
+    pub call_intrinsic: Func,
     /// `night_runtime_apply_fwd(cx, top, applyFn, target, this, callerSp, callerArgc)
     /// -> ok`: compile-time apply-forward for `T.apply(this,arguments)`.
     pub apply_fwd: Func,
@@ -646,6 +649,10 @@ pub struct Helpers {
     /// -- build the rest array from the actuals beyond the formal count. Boxed
     /// array to the out-slot. May GC.
     pub rest: Func,
+    /// `night_runtime_array_append(cx, top, a i64, n i64, src i64) -> ok`: add the
+    /// elements of packed array `src` to array literal `a` of `n` elements. The new
+    /// number of elements to the out-slot. May GC.
+    pub array_append: Func,
     /// `night_runtime_implicit_this(cx, top, env i64) -> ok`: `JSOp::ImplicitThis` --
     /// the implicit `this` for an unqualified name call from the env object.
     pub implicit_this: Func,
@@ -706,6 +713,14 @@ pub struct Helpers {
     /// 0 a read that would run code | 2 error`, the value to the out-slot:
     /// MIR's `getelem.data` miss. May GC; runs no JS.
     pub get_elem_pure: Func,
+    /// `night_runtime_iter_start(cx, top, iterable i64) -> 1 the iterator |
+    /// 0 get it by calling the method | 2 error`: a new iterator over an Array,
+    /// Map, Set or arguments object, in the out-slot. May GC, but runs no JS.
+    pub iter_start: Func,
+    /// `night_runtime_iter_step(cx, top, next i64, iter i64) -> 1 a value |
+    /// 0 call `next` | 2 error | 3 the iterator is finished`: a step of a built-in
+    /// iterator, with its value in the out-slot. May GC, but runs no JS.
+    pub iter_step: Func,
     /// `night_runtime_set_elem_pure(cx, top, recv i64, key i64, val i64)
     /// -> 1 stored | 2 stored, demoting a claim | 0 a set that would run
     /// code | 3 error`: MIR's `setelem.data` miss. May GC; runs no JS.
@@ -2964,6 +2979,7 @@ mod tests {
         let call = stub(&mut m, call_sig, true, "night_runtime_call");
         let call_iter = stub(&mut m, call_sig, true, "night_runtime_call_iter");
         let native_dispatch = stub(&mut m, call_sig, true, "night_runtime_native_dispatch");
+        let call_intrinsic = stub(&mut m, call_sig, true, "night_runtime_call_intrinsic");
         // apply_fwd: (cx i32, top i32, applyFn i64, target i64, this i64,
         // callerSp i32, callerArgc i32) -> i32.
         let apply_fwd_sig = m.signatures.push(SignatureData {
@@ -3562,6 +3578,7 @@ mod tests {
             stub(&mut m, s, true, "night_runtime_non_syntactic_global_this");
         let take_dispose_capability =
             stub(&mut m, s, true, "night_runtime_take_dispose_capability");
+        let iter_start = stub(&mut m, s, true, "night_runtime_iter_start");
         let s = sig(&mut m, &[W, W, W, W, J], W);
         let set_intrinsic = stub(&mut m, s, true, "night_runtime_set_intrinsic");
         let s = sig(&mut m, &[W, J, W], J);
@@ -3668,11 +3685,13 @@ mod tests {
             returns: vec![Type::I32],
         });
         let get_elem_pure = stub(&mut m, gep_sig, true, "night_runtime_get_elem_pure");
+        let iter_step = stub(&mut m, gep_sig, true, "night_runtime_iter_step");
         let sep_sig = m.signatures.push(SignatureData {
             params: vec![Type::I32, Type::I32, Type::I64, Type::I64, Type::I64],
             returns: vec![Type::I32],
         });
         let set_elem_pure = stub(&mut m, sep_sig, true, "night_runtime_set_elem_pure");
+        let array_append = stub(&mut m, sep_sig, true, "night_runtime_array_append");
         let nt_sig = m.signatures.push(SignatureData {
             params: vec![Type::I32, Type::I32, Type::I64, Type::I64, Type::I32, Type::I32, Type::I32],
             returns: vec![Type::I32],
@@ -3848,6 +3867,7 @@ mod tests {
                 call,
                 call_iter,
                 native_dispatch,
+                call_intrinsic,
                 apply_fwd,
                 construct,
                 set_property,
@@ -3996,6 +4016,7 @@ mod tests {
                 global_vals_base: 0,
                 create_this,
                 rest,
+                array_append,
                 implicit_this,
                 check_this_reinit,
                 check_return,
@@ -4026,6 +4047,8 @@ mod tests {
                 set_prop_pure,
                 to_primitive_pure,
                 get_elem_pure,
+                iter_start,
+                iter_step,
                 set_elem_pure,
                 new_this,
                 new_this_init,

@@ -115,6 +115,8 @@ pub struct Abstraction {
     /// Collection`), whose `add`/`set`/`get` move values through its
     /// `ELEMS` cell.
     pub is_coll: bool,
+    /// Of a collection, whether it is keyed: a map.
+    pub is_map: bool,
     /// Whether the transcribed snapshot object's properties have been
     /// copied into this abstraction's field cells yet (`ensure_seeded`).
     /// Seeding is lazy -- a bundle has far more snapshot objects than the
@@ -148,6 +150,8 @@ pub struct ClassInfo {
     pub is_array: bool,
     /// Site classes only: [`Abstraction::is_coll`].
     pub is_coll: bool,
+    /// Site classes only: [`Abstraction::is_map`].
+    pub is_map: bool,
 }
 
 #[derive(Default)]
@@ -545,7 +549,7 @@ impl Solver<'_> {
             self.heap[abs].seeded = true;
             for m in ns.methods {
                 let mname = self.names.intern_str(m);
-                let id = self.native_id(NativeKind::Bare, mname);
+                let id = self.scripted_native_id(NativeKind::Bare, mname, &format!("{}.{m}", ns.global));
                 let cell = self.field_cell(abs, mname);
                 self.engine.raise(cell, &TypeSet::fn_one(id), (SEED, CTX0));
             }
@@ -569,6 +573,15 @@ impl Solver<'_> {
     fn native_id(&mut self, kind: NativeKind, name: NameId) -> FnId {
         let chars = self.names.get(name).to_vec();
         self.natives.intern(kind, name, &chars)
+    }
+
+    /// Like [`Self::native_id`], but for a builtin at the global path `path`, which can be
+    /// self-hosted.
+    fn scripted_native_id(&mut self, kind: NativeKind, name: NameId, path: &str) -> FnId {
+        let script = self.source.selfhosted.iter().find(|(_, p)| p == path);
+        let script = script.map(|(id, _)| ScriptId::new(id.id()));
+        let chars = self.names.get(name).to_vec();
+        self.natives.intern_scripted(kind, name, &chars, script)
     }
 
     /// The modeled call result for a named-native id: the spec table's
@@ -602,6 +615,7 @@ impl Solver<'_> {
             ta_kind: None,
             is_array: false,
             is_coll: false,
+            is_map: false,
             seeded: false,
         });
         // The engine's parallel join-metadata vec (consulted by every
@@ -726,6 +740,7 @@ impl Solver<'_> {
             ta_kind: None,
             is_array: false,
             is_coll: false,
+            is_map: false,
         });
         self.heap.class_ids.insert(key, c);
         let pa = self.new_abs(AbsKey::ProtoOf(c));
@@ -1053,6 +1068,26 @@ impl Solver<'_> {
             ObjType::ClassAny(c) => self.heap[c].is_coll,
             _ => false,
         }
+    }
+
+    /// Of a collection receiver, whether it is a map.
+    fn is_map_recv(&self, rts: &TypeSet) -> Option<bool> {
+        match rts.obj {
+            ObjType::One(a) => Some(self.heap[a].is_map),
+            ObjType::ClassAny(c) => Some(self.heap[c].is_map),
+            _ => None,
+        }
+    }
+
+    /// Whether a receiver's object part is an array, and nothing else reaches
+    /// it.
+    fn is_array_recv(&self, rts: &TypeSet) -> bool {
+        let array = match rts.obj {
+            ObjType::One(a) => self.heap[a].is_array,
+            ObjType::ClassAny(c) | ObjType::AnyOf(c) => self.heap[c].is_array,
+            _ => false,
+        };
+        array && rts.fns.is_empty() && !rts.unknown
     }
 
     /// The bundle-wide union of every array abstraction's elements.
@@ -1759,11 +1794,13 @@ impl Solver<'_> {
                     AllocKind::TypedArray(k) => {
                         self.intern_alloc(sid, pc, ctx, None, false, Some(k))
                     }
-                    AllocKind::Collection { .. } => {
+                    AllocKind::Collection { map } => {
                         let a = self.intern_alloc(sid, pc, ctx, None, false, None);
                         self.heap[a].is_coll = true;
+                        self.heap[a].is_map = map;
                         if let Some(c) = self.heap[a].class {
                             self.heap[c].is_coll = true;
+                            self.heap[c].is_map = map;
                         }
                         a
                     }
@@ -1776,13 +1813,54 @@ impl Solver<'_> {
                 recv,
                 arg,
                 ret,
-                pc: _,
+                pc,
                 kind,
             } => {
                 let r = self.engine.resolve(sid, ctx, recv);
                 let rts = self.engine.read(r, user);
                 let d = self.engine.resolve(sid, ctx, ret);
                 let elems = self.names_of.elems;
+                if kind == ElemBuiltinKind::IterValue {
+                    if self.is_array_recv(&rts) {
+                        let mut out = TypeSet::default();
+                        let _ = self.read_into(&rts, elems, false, user, &mut out);
+                        self.engine.raise(d, &out, user);
+                    }
+                    return true;
+                }
+                if let ElemBuiltinKind::Callback { this_arg } = kind {
+                    let coll = self.is_coll_recv(&rts) && rts.fns.is_empty() && !rts.unknown;
+                    if let (true, Some(map)) = (coll, self.is_map_recv(&rts)) {
+                        observe(&mut self.coll_callback_sites, Site::new(sid, pc), map);
+                    }
+                    if let (Some(f), true) = (arg, coll || self.is_array_recv(&rts)) {
+                        let f = self.engine.resolve(sid, ctx, f);
+                        let f = self.engine.read(f, user);
+                        let mut elem = TypeSet::default();
+                        let _ = self.read_into(&rts, elems, false, user, &mut elem);
+                        // The keys of a map aren't modeled.
+                        let key = if coll { TypeSet::unresolved() } else { TypeSet::prim(PRIM_INT32) };
+                        self.bind_array_callback(sid, ctx, user, pc, &f, &[elem, key, rts], this_arg, false);
+                    }
+                    return true;
+                }
+                if let ElemBuiltinKind::Reduce { initial } = kind {
+                    if let (Some(f), true) = (arg, self.is_array_recv(&rts)) {
+                        let f = self.engine.resolve(sid, ctx, f);
+                        let f = self.engine.read(f, user);
+                        let mut elem = TypeSet::default();
+                        let _ = self.read_into(&rts, elems, false, user, &mut elem);
+                        let acc = match initial {
+                            Some(i) => {
+                                let i = self.engine.resolve(sid, ctx, i);
+                                self.engine.read(i, user)
+                            }
+                            None => elem.clone(),
+                        };
+                        self.bind_array_callback(sid, ctx, user, pc, &f, &[acc, elem, TypeSet::prim(PRIM_INT32), rts], false, true);
+                    }
+                    return true;
+                }
                 if matches!(
                     kind,
                     ElemBuiltinKind::CollAdd | ElemBuiltinKind::CollSet | ElemBuiltinKind::CollGet
@@ -1846,13 +1924,15 @@ impl Solver<'_> {
             if rts.prims.intersects(PRIM_STRING)
                 && builtins::prim_method(NativeKind::StringMethod, &chars)
             {
-                let id = self.native_id(NativeKind::StringMethod, name);
+                let path = format!("String.prototype.{}", String::from_utf16_lossy(&chars));
+                let id = self.scripted_native_id(NativeKind::StringMethod, name, &path);
                 out.fns.insert(id, &mut self.engine.sink.dropped_fns);
             }
             if rts.prims.intersects(PRIM_INT32 | PRIM_DOUBLE)
                 && builtins::prim_method(NativeKind::NumberMethod, &chars)
             {
-                let id = self.native_id(NativeKind::NumberMethod, name);
+                let path = format!("Number.prototype.{}", String::from_utf16_lossy(&chars));
+                let id = self.scripted_native_id(NativeKind::NumberMethod, name, &path);
                 out.fns.insert(id, &mut self.engine.sink.dropped_fns);
             }
         }
@@ -3006,6 +3086,45 @@ mod tests {
         assert_eq!(read.prims, PRIM_INT32);
         assert!(read.unknown);
         assert!(read.prims.subset_of(PRIM_INT32 | PRIM_DOUBLE));
+    }
+
+    /// `reduce` calls its callback with the initial value or an earlier result,
+    /// and an element.
+    #[test]
+    fn reduce_binds_its_callback() {
+        let source = empty_source();
+        let gn = HashMap::default();
+        let opts = crate::options::Options::default();
+        let mut sv = Solver::new(&source, &gn, &opts, crate::ids::Names::default());
+        let (caller, callback, pc) = (ScriptId::new(1), ScriptId::new(500), Pc::new(20));
+        let arr = sv.intern_alloc(caller, Pc::new(10), CTX0, None, true, None);
+        let elems = sv.names_of.elems;
+        let var = |i| CKey::Var(VarId::new(i));
+        for (dst, ts) in [
+            (0, TypeSet::obj_one(arr)),
+            (1, TypeSet::prim(PRIM_STRING)),
+            (2, TypeSet::fn_one(FnId::script(callback))),
+            (3, TypeSet::prim(PRIM_INT32)),
+        ] {
+            sv.engine.add_con(caller, Constraint::Const { dst: var(dst), ts });
+        }
+        let write = Constraint::Write { key: None, recv: var(0), name: elems, src: var(1), pc: Pc::new(12) };
+        sv.engine.add_con(caller, write);
+        let kind = ElemBuiltinKind::Reduce { initial: Some(var(3)) };
+        let reduce = Constraint::ElemBuiltin { recv: var(0), arg: Some(var(2)), ret: var(4), pc, kind };
+        sv.engine.add_con(caller, reduce);
+        let ts = TypeSet::prim(PRIM_DOUBLE);
+        sv.engine.add_con(callback, Constraint::Const { dst: CKey::Ret, ts });
+        run(&mut sv);
+        let ctx = sv.ctxs.push(CTX0, Site::new(caller, pc), callback, &mut sv.stats);
+        let formal = |i| {
+            let arg = FormalIndex::new(i);
+            let c = sv.engine.lookup(CellKey::Arg { script: callback, arg, ctx });
+            sv.engine.ts(c.expect("a bound argument")).prims
+        };
+        assert_eq!(formal(0), PRIM_INT32 | PRIM_DOUBLE);
+        assert_eq!(formal(1), PRIM_STRING);
+        assert_eq!(formal(2), PRIM_INT32);
     }
 
     /// The heap-interval channel end to end: quantized store-side joins,

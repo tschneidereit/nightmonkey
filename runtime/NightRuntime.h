@@ -306,6 +306,11 @@ bool night_runtime_arguments_env(JSContext* cx, uint32_t top, uint32_t sp,
 // formal count. `nformal` = callee.nargs() - 1 (the rest binding counts in
 // nargs); the actuals live in the frame at `sp`. May GC (allocates). Boxed
 // array to the out-slot.
+// Add the elements of packed array `src` to array literal `arr` of `n` elements.
+// The new number of elements to the out-slot. May GC.
+NIGHT_RUNTIME_EXPORT(night_runtime_array_append)
+bool night_runtime_array_append(JSContext* cx, uint32_t top, uint64_t arr,
+                                uint64_t n, uint64_t src);
 NIGHT_RUNTIME_EXPORT(night_runtime_rest)
 bool night_runtime_rest(JSContext* cx, uint32_t top, uint32_t sp, uint32_t argc,
                         uint32_t nformal);
@@ -410,6 +415,18 @@ int32_t night_runtime_to_primitive_pure(JSContext* cx, uint64_t v);
 NIGHT_RUNTIME_EXPORT(night_runtime_get_elem_pure)
 uint32_t night_runtime_get_elem_pure(JSContext* cx, uint32_t top,
                                      uint64_t recv, uint64_t key);
+// `iterable[Symbol.iterator]()` for an Array, Map, Set or arguments object whose
+// method is the engine's. 1 with the iterator in the out-slot, 0 for any other
+// value (nothing done), 2 on an engine error. May GC.
+NIGHT_RUNTIME_EXPORT(night_runtime_iter_start)
+uint32_t night_runtime_iter_start(JSContext* cx, uint32_t top,
+                                  uint64_t iterable);
+// One step of a built-in iterator (`BuiltinIteratorStep`). 1 with the step's
+// value in the out-slot, 0 if `next` must be called (nothing done), 2 on an engine
+// error, 3 if the iterator is finished. May GC.
+NIGHT_RUNTIME_EXPORT(night_runtime_iter_step)
+uint32_t night_runtime_iter_step(JSContext* cx, uint32_t top, uint64_t next,
+                                 uint64_t iter);
 // MIR's `setelem.data` miss: `recv[key] = val` for an int32 key where the
 // set runs no code (an element of a native object or array, writable or
 // added with nothing on the chain to refuse or run; a number to a typed
@@ -933,6 +950,11 @@ bool night_runtime_call_iter(JSContext* cx, uint32_t top, uint32_t sp,
 NIGHT_RUNTIME_EXPORT(night_runtime_native_dispatch)
 bool night_runtime_native_dispatch(JSContext* cx, uint32_t top, uint32_t sp,
                                    uint32_t argc);
+// A call of a self-hosting intrinsic, for those that are natives without
+// special handling in `night_runtime_native_dispatch`.
+NIGHT_RUNTIME_EXPORT(night_runtime_call_intrinsic)
+bool night_runtime_call_intrinsic(JSContext* cx, uint32_t top, uint32_t sp,
+                                  uint32_t argc);
 
 // Compile-time apply-forward: a recognized
 // `T.apply(thisArg, arguments)` super-call whose `arguments` is only forwarded.

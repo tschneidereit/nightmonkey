@@ -133,6 +133,7 @@ set(NIGHT_RUNTIME_SOURCES
     runtime/NightHooks.cpp
     runtime/NightInlineCaches.cpp
     runtime/NightInlineHeap.cpp
+    runtime/NightIterators.cpp
     runtime/NightOps.cpp
     runtime/NightOpsInterp.cpp
     runtime/NightRegExp.cpp

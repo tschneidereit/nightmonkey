@@ -183,6 +183,10 @@ pub(super) struct Gen<'a> {
     /// Property-IC way-address placeholders, with their row offsets
     /// (`Outcome::Compiled::prop_ic_patches`).
     pub(super) prop_ic_patches: Vec<(Value, u32)>,
+    /// The iterator steps (`layout::iter_steps`).
+    iter_steps: BTreeMap<Pc, Pc>,
+    /// The iterator starts (`layout::iter_starts`).
+    iter_starts: BTreeMap<Pc, Pc>,
     fast_paths: FastPathLimits,
     /// The outermost loops, disjoint and in order.
     outer_loops: Vec<(Pc, Pc)>,
@@ -304,6 +308,8 @@ impl<'a> Gen<'a> {
             gen_dispatch_blk: None,
             body_off_patches: vec![],
             prop_ic_patches: vec![],
+            iter_steps: layout::iter_steps(script),
+            iter_starts: layout::iter_starts(script),
             fast_paths,
             outer_loops: vec![],
             self_hosted: script.parser().opcodes().any(|op| op == JSOp::GetIntrinsic),
@@ -1208,6 +1214,12 @@ impl<'a> Gen<'a> {
             };
             (self.pc, self.d) = (pc, d);
             let before = p.remaining();
+            if let Some(&end) = self.iter_starts.get(&pc) {
+                if self.emits(FastPaths::CallsAndElements) {
+                    let iterable = self.slot(self.d - 1);
+                    self.iter_op(self.h.iter_start, &[iterable], end);
+                }
+            }
             self.op(&mut p, op)?;
             if self.live {
                 self.local_restamp(pc);
@@ -1833,8 +1845,15 @@ impl<'a> Gen<'a> {
             CheckThisReinit => self.check(h.check_this_reinit, &[]),
             CheckIsObj => {
                 let kind = p.next_uint8().unwrap();
+                let v = self.slot(d - 1);
+                let is_obj = self.tag_eq(v, TAG_OBJECT);
+                let (join, slow) = (self.body.add_block(), self.body.add_block());
+                self.cond_br(is_obj, Self::goto(join), Self::goto(slow));
+                self.cur = slow;
                 let k = self.i32c(u32::from(kind));
                 self.check(h.check_is_obj, &[k]);
+                self.br(Self::goto(join));
+                (self.cur, self.live) = (join, true);
             }
             CheckLexical | CheckAliasedLexical => {
                 skip(p, op);
@@ -2458,6 +2477,12 @@ impl<'a> Gen<'a> {
             // --- calls ---
             Call | CallContent | CallIgnoresRv | CallIter | CallContentIter => {
                 let argc = u32::from(p.next_uint16().unwrap());
+                if let Some(&end) = self.iter_steps.get(&self.pc) {
+                    if self.emits(FastPaths::CallsAndElements) {
+                        let (next, iter) = (self.slot(self.d - 2), self.slot(self.d - 1));
+                        self.iter_op(self.h.iter_step, &[next, iter], end);
+                    }
+                }
                 if matches!(op, CallIter | CallContentIter) {
                     self.call_op(h.call_iter, argc, argc + 2, &[]);
                 } else {
@@ -2583,7 +2608,22 @@ impl<'a> Gen<'a> {
                 let sv = self.i32c(u32::from(op == StrictDelElem));
                 self.binary(h.del_elem, &[sv], d);
             }
-            In => self.binary(h.in_, &[], d),
+            In if !self.emits(FastPaths::CallsAndElements) => self.binary(h.in_, &[], d),
+            In => {
+                let key = self.slot(d - 2);
+                let obj = self.slot(d - 1);
+                let is_obj = self.tag_eq(obj, TAG_OBJECT);
+                let int = self.tag_eq(key, TAG_INT32);
+                let cond = self.binop(Operator::I32And, is_obj, int, Type::I32);
+                self.fast_path(
+                    cond,
+                    |g, slow| {
+                        g.dense_element(obj, key, slow);
+                        g.push_const(d - 2, (TAG_BOOLEAN << 32) | 1);
+                    },
+                    |g| g.binary(h.in_, &[], d),
+                );
+            }
             HasOwn => self.binary(h.has_own, &[], d),
             Instanceof => {
                 let z = self.i32c(0);
@@ -3460,6 +3500,34 @@ impl<'a> Gen<'a> {
         args.extend_from_slice(extra);
         let r = self.rt_value(f, &args);
         self.set_slot(d - need, r);
+    }
+
+    /// The iterator start or step at the current pc, which ends at `end`
+    /// (`layout::iter_starts`, `layout::iter_steps`), done by `helper` with the
+    /// topmost operands `args`: if it returns a value, go there with the value in
+    /// their place. Otherwise continue with the ops themselves.
+    fn iter_op(&mut self, helper: Func, args: &[Value], end: Pc) {
+        let d = self.d;
+        self.set_site(SiteWord::Leaf { pc: self.pc });
+        let top = self.top_addr(d);
+        let mut full = vec![self.cx, top];
+        full.extend_from_slice(args);
+        let r = self.call(helper, &full, Some(Type::I32)).unwrap();
+        let (none, call, step) = (self.body.add_block(), self.body.add_block(), self.body.add_block());
+        let one = self.i32c(1);
+        let ok = self.binop(Operator::I32Eq, r, one, Type::I32);
+        self.cond_br(ok, Self::goto(step), Self::goto(none));
+        self.cur = none;
+        let two = self.i32c(2);
+        let threw = self.binop(Operator::I32Eq, r, two, Type::I32);
+        let err = self.exc_target(self.pc, d);
+        self.cond_br(threw, err, Self::goto(call));
+        self.cur = step;
+        let v = self.load_i64(top, 0);
+        self.set_slot(d - u32::try_from(args.len()).unwrap(), v);
+        let end = self.block(end);
+        self.br(Self::goto(end));
+        (self.cur, self.live) = (call, true);
     }
 
     /// A call that enters a compiled callee directly when it can: the

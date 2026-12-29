@@ -701,6 +701,20 @@ pub enum Opcode {
     /// fails before anything happened; an engine error (OOM, interning the
     /// key) takes `err`. Reads anything, writes nothing.
     GetElemData,
+    /// `iterable[Symbol.iterator]()` for an Array, Map, Set or arguments object
+    /// whose method is the engine's: ok with the new iterator. Fails before
+    /// anything happened for any other value. An engine error takes `err`.
+    IterStart,
+    /// One step of a built-in iterator, given its `next` and the iterator: ok
+    /// with the step's value. Fails, with the iterator unchanged, if it isn't
+    /// one or `next` isn't the engine's, and if it is finished or the step
+    /// could run code. An engine error takes `err`.
+    IterStep,
+    /// The step of the engine's Map (true) or Set iterator `args[0]` (boxed),
+    /// whose kind is ignored: ok with the entry's key and value (a set's, its
+    /// key twice). Fails, with the iterator unchanged, if it is finished or
+    /// the entry after this one is deleted.
+    TableNext(bool),
     /// `recv[key] = v` where the set runs no code: an element of a native object or array (an
     /// overwrite of a writable one; an add with no setter or read-only
     /// element on the chain; a writable length), or a typed array's of a
@@ -837,6 +851,9 @@ pub enum Opcode {
     /// A call of an iterator method (`CallIter`): `call`, whose uncallable
     /// callee throws the iterator protocol's error.
     CallIter,
+    /// A call of a self-hosting intrinsic, which is a constant of the realm:
+    /// `call`'s operands.
+    CallIntrinsic,
     /// A direct `eval` (`Eval`/`StrictEval` at pc): `call`'s operands; the
     /// code runs in the frame's environment.
     CallEval(u32),
@@ -872,6 +889,9 @@ pub enum Opcode {
     /// Whether function `f` is a constructor (its flags): an arrow
     /// function or a method is not.
     FnIsCtor,
+    /// Add the elements of packed array `src` to array literal `a`, which has `n`
+    /// elements: `a, n, src` -> the new number of elements.
+    ArrayAppend,
     /// Whether object `o` emulates `undefined` (`document.all`): what
     /// loose equality with null or undefined asks of an object.
     ObjEmulatesUndef,
@@ -909,6 +929,8 @@ pub enum SuccRole {
     OkClean,
     OkDirty,
     Err,
+    /// The end of an iteration.
+    Done,
 }
 
 impl SuccRole {
@@ -924,6 +946,7 @@ impl SuccRole {
             SuccRole::OkClean => "ok_clean".into(),
             SuccRole::OkDirty => "ok_dirty".into(),
             SuccRole::Err => "err".into(),
+            SuccRole::Done => "done".into(),
         }
     }
 
@@ -980,7 +1003,7 @@ impl Opcode {
             | InitField(_) => OK_FAIL.to_vec(),
             JsAdd | JsBinop(_) | JsUnop(_) | JsCompare(_) | JsToNumeric | JsGetProp(_)
             | JsSetProp(..) | JsGetElem | JsSetElem(..) | JsBindGName(_)
-            | JsSetName(..) | LoadField(_) | StoreField(_) | Call | CallIter | CallEval(_) | CallDirect | Construct(..)
+            | JsSetName(..) | LoadField(_) | StoreField(_) | Call | CallIter | CallIntrinsic | CallEval(_) | CallDirect | Construct(..)
             | CallNative(_) | JsGetName(_) | CreateThis(..) => CLEAN_DIRTY_ERR.to_vec(),
             // Clean if the callee's baseline rest demoted nothing.
             ExitInline { .. } => CLEAN_DIRTY_ERR.to_vec(),
@@ -990,9 +1013,11 @@ impl Opcode {
             JsBoxThis | NewThis(..) => OK_ERR.to_vec(),
             NewThisInit { .. } => OK_FAIL_ERR.to_vec(),
             JsRt(_) | ApplyFwd => CLEAN_DIRTY_ERR.to_vec(),
-            ArgsObject | RestArray(_) => OK_ERR.to_vec(),
+            ArgsObject | RestArray(_) | ArrayAppend => OK_ERR.to_vec(),
             JsThrow => vec![SuccRole::Err],
-            Prim(_) | GetElemData => OK_FAIL_ERR.to_vec(),
+            Prim(_) | GetElemData | IterStart => OK_FAIL_ERR.to_vec(),
+            IterStep => vec![SuccRole::Ok, SuccRole::Fail, SuccRole::Err, SuccRole::Done],
+            TableNext(_) => vec![SuccRole::Ok, SuccRole::Fail],
             SetPropData(_) | SetElemData => {
                 vec![SuccRole::OkClean, SuccRole::OkDirty, SuccRole::Fail, SuccRole::Err]
             }
@@ -1831,6 +1856,25 @@ pub fn signature(op: &Opcode, args: &[Type], m: &Module) -> SigResult {
             val(&args[1], "getelem.data key")?;
             Sig::output(Type::VAL_TOP)
         }
+        IterStart => {
+            arity(args, 1)?;
+            val(&args[0], "iter.start iterable")?;
+            Sig::output(Type::val(TagSet::OBJECT))
+        }
+        IterStep => {
+            arity(args, 2)?;
+            val(&args[0], "iter.step next")?;
+            val(&args[1], "iter.step iterator")?;
+            Sig::output(Type::VAL_TOP)
+        }
+        TableNext(_) => {
+            arity(args, 1)?;
+            val(&args[0], "table.next iterator")?;
+            Sig {
+                outputs: vec![Type::VAL_TOP, Type::VAL_TOP],
+                ..Sig::none()
+            }
+        }
         SetElemData => {
             arity(args, 3)?;
             for t in args {
@@ -2091,6 +2135,13 @@ pub fn signature(op: &Opcode, args: &[Type], m: &Module) -> SigResult {
                 }),
                 ..ObjInfo::TOP
             }))
+        }
+        ArrayAppend => {
+            arity(args, 3)?;
+            for a in args {
+                val(a, "array.append operand")?;
+            }
+            Sig::output(Type::val(TagSet::INT32))
         }
         FnIsCtor => {
             arity(args, 1)?;
@@ -2431,7 +2482,7 @@ pub fn signature(op: &Opcode, args: &[Type], m: &Module) -> SigResult {
             Sig::none()
         }
 
-        Call | CallIter | CallEval(_) | Construct(..) => {
+        Call | CallIter | CallIntrinsic | CallEval(_) | Construct(..) => {
             want(args.len() >= 2, || "call: expected callee and this".into())?;
             for t in args {
                 val(t, "call operand")?;
@@ -2669,6 +2720,12 @@ pub fn effects(op: &Opcode, args: &[Type], m: &Module) -> Effects {
             fx.reads = vec![Region::Unknown];
             fx.may_gc = true;
         }
+        // They write only an iterator's reserved slots, which no region has.
+        IterStart | IterStep => {
+            fx.reads = vec![Region::Unknown];
+            fx.may_gc = true;
+        }
+        TableNext(_) => fx.reads = vec![Region::Unknown],
         // An int32 key names an element: the elements, an array's length,
         // a typed array's data; any other key may name a field.
         SetElemData => {
@@ -2711,7 +2768,7 @@ pub fn effects(op: &Opcode, args: &[Type], m: &Module) -> Effects {
         }
         // The rest of the callee, in baseline: anything.
         ExitInline { .. } => return Effects::generic(FlagsEffect::Dynamic),
-        Call | CallIter | CallEval(_) | CallDirect | Construct(..) | CallNative(_) => {
+        Call | CallIter | CallIntrinsic | CallEval(_) | CallDirect | Construct(..) | CallNative(_) => {
             return Effects::generic(FlagsEffect::Callee)
         }
         // The atom's string: its lowering calls a may-GC helper.
@@ -2813,6 +2870,15 @@ pub fn effects(op: &Opcode, args: &[Type], m: &Module) -> Effects {
         // The value's shape and the realm's iteration fuses.
         IterOptimizable => fx.reads = vec![Region::Unknown],
         LengthTa => fx.reads = vec![Region::TypedArrayLength],
+        // It clears what the array's class word claims about its elements.
+        ArrayAppend => {
+            fx.reads = vec![Region::Elements(None)];
+            fx.writes = vec![Region::Elements(None), Region::ArrayLength(None)];
+            fx.may_gc = true;
+            fx.may_throw = true;
+            fx.kill = KillPattern::ALL;
+            fx.flags = FlagsEffect::Bits(FlagBits::MUT_OTHER);
+        }
         ElementsPtr => fx.reads = vec![Region::Elements(elements_root(recv, m))],
         // Reading a rope's chars flattens it, which allocates.
         StrCharCodeAt => fx.may_gc = true,

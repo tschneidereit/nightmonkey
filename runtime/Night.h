@@ -17,9 +17,9 @@
 namespace js {
 
 #ifdef ENABLE_JS_NIGHTMONKEY
-// Snapshot-registration extras (external transform flow): resolve the
-// self-hosted allowlist against the live global and force-compile regex
-// bytecode for `root`'s tree, recording both in the registration block so
+// Snapshot-registration extras (external transform flow): find the self-hosted
+// functions to compile and force-compile regex bytecode for `root`'s tree,
+// recording both in the registration block so
 // the external tool compiles them like every other lane. Call right after
 // JS::NightRegisterRoot, before the wizer snapshot.
 bool NightSnapshotCaptureExtras(JSContext* cx, JS::Handle<JSScript*> root);

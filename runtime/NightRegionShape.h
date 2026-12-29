@@ -168,6 +168,29 @@ namespace night {
   /* then the key; filled where night_runtime_set_element learns or replays */  \
   /* an add, zeroed with the movable caches.                                */  \
   _(strlitElemAddOff, 52)                                                      \
+  /* MIR's inline step of an Array iterator: the shape of the engine's       */ \
+  /* Array iterators and the address of their `next`, armed by               */ \
+  /* night_runtime_iter_step and zeroed with the movable caches.             */ \
+  _(strlitArrayIterShapeOff, 56)                                               \
+  _(strlitArrayIterNextOff, 60)                                                \
+  /* MIR's inline `iter.optimizable`: the shape of the realm's plain arrays, */ \
+  /* armed by night_runtime_optimize_get_iterator and zeroed with the        */ \
+  /* movable caches, and the addresses of the realm's                        */ \
+  /* optimizeGetIteratorFuse and optimizeGetIteratorBytecodeFuse words.      */ \
+  _(strlitArrayShapeOff, 64)                                                   \
+  _(strlitGetIterFuseAddrOff, 68)                                              \
+  _(strlitGetIterBytecodeFuseAddrOff, 72)                                      \
+  /* As the Array iterator's words, for Map and Set iterators, and the       */ \
+  /* allocation cell (NightArrayAllocCell) for the arrays `[key, value]`,    */ \
+  /* filled where the runtime makes one.                                     */ \
+  _(strlitMapIterShapeOff, 76)                                                 \
+  _(strlitMapIterNextOff, 80)                                                  \
+  _(strlitSetIterShapeOff, 84)                                                 \
+  _(strlitSetIterNextOff, 88)                                                  \
+  /* The address of the context's interrupt bits.                            */ \
+  _(strlitInterruptAddrOff, 92)                                                \
+  _(strlitPairCellOff, 96)                                                     \
+  _(strlitPairCellBytes, 32)                                                   \
   _(elemAddRows, 1024)                                                         \
   _(elemAddRowBytes, 64)                                                       \
   _(elemAddKeyOff, 48)                                                         \
@@ -258,6 +281,11 @@ static_assert(Night_strlitRegexLeafOff + 4 <= Night_strlitBlockBytes &&
               "the regexp words must fit the (8-aligned) strlit block");
 static_assert(Night_strlitElemAddOff + 4 <= Night_strlitBlockBytes,
               "the element-add table's address must fit the strlit block");
+static_assert(Night_strlitSetIterNextOff + 4 <= Night_strlitInterruptAddrOff &&
+                  Night_strlitInterruptAddrOff + 4 <= Night_strlitPairCellOff &&
+                  Night_strlitPairCellOff + Night_strlitPairCellBytes <=
+                      Night_strlitBlockBytes,
+              "the iteration words must fit the strlit block");
 static_assert(Night_elemAddKeyOff >= Night_inlineIcTransBytes &&
                   Night_elemAddKeyOff + 4 <= Night_elemAddRowBytes &&
                   (Night_elemAddRows & (Night_elemAddRows - 1)) == 0,

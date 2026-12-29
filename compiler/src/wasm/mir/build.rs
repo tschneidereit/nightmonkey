@@ -280,6 +280,11 @@ fn num_claim_ty(claim: crate::facts::Claim, int_first: bool) -> Option<Ty> {
 }
 
 impl<'a> Shape<'a> {
+    /// Whether the script is a self-hosted builtin (not a function in one).
+    fn self_hosted(&self) -> bool {
+        self.ctx.source.selfhosted.iter().any(|(id, _)| id.id() == self.sid.get())
+    }
+
     /// Whether callee `k` is small enough to inline at `pc` among
     /// `ntargets` targets: 150 bytes of bytecode for one
     /// target (200 in a loop), 500 each for several.
@@ -683,6 +688,32 @@ const MAX_INLINE_DEPTH: u32 = 4;
 /// The most sites one function splices, its callees' own included,
 /// counted depth-first.
 const MAX_INLINE_SITES: u32 = crate::constants::MAX_INLINE_SITES;
+/// Self-hosting intrinsics that are natives, without a faster way to call them,
+/// and functions for which the runtime has a faster version.
+const NATIVE_INTRINSICS: &[&str] = &[
+    "CanOptimizeArraySpecies",
+    "CopyDataProperties",
+    "CopyDataPropertiesUnfiltered",
+    "GetNextMapEntryForIterator",
+    "GetNextSetEntryForIterator",
+    "GuardToMapObject",
+    "GuardToSetObject",
+    "IsOptimizableRegExpObject",
+    "IsRegExpPrototypeOptimizable",
+    "NewArrayIterator",
+    "RegExpGetSubstitution",
+    "RegExpHasCaptureGroups",
+    "RegExpSearcherLastLimit",
+    "StringSplitString",
+    "SubstringKernel",
+    "UnsafeGetInt32FromReservedSlot",
+    "UnsafeGetReservedSlot",
+    "UnsafeGetStringFromReservedSlot",
+    "UnsafeSetReservedSlot",
+    "std_Array",
+];
+/// The deepest loop nest in which a self-hosted array function is inlined.
+const MAX_BUILTIN_NEST: u32 = 1;
 /// The most targets a call site inlines (a guard chain on the script).
 const MAX_INLINE_TARGETS: usize = crate::constants::MAX_INLINE_TARGETS;
 /// Splice fuel (100000 waffle values, at the
@@ -985,6 +1016,15 @@ struct Shape<'a> {
     depths: StackDepths,
     ops: Vec<Op>,
     leaders: std::collections::BTreeSet<Pc>,
+    /// The iterator steps (`layout::iter_steps`).
+    iter_steps: BTreeMap<Pc, Pc>,
+    iter_dones: BTreeMap<Pc, Pc>,
+    destructuring_steps: BTreeMap<Pc, layout::DestructuringStep>,
+    spreads: BTreeMap<Pc, layout::Spread>,
+    /// The iterator starts (`layout::iter_starts`).
+    iter_starts: BTreeMap<Pc, Pc>,
+    /// The tests of elements that are read next (`layout::in_elems`).
+    in_elems: BTreeMap<Pc, Pc>,
     /// The element reads whose value is tested (`layout::tested_elems`).
     tested_elems: BTreeSet<Pc>,
     /// Loop intervals `[header, end)`.
@@ -1078,6 +1118,12 @@ impl<'a> Shape<'a> {
             depths,
             ops,
             leaders: layout::leaders(script),
+            iter_steps: layout::iter_steps(script),
+            iter_dones: layout::iter_dones(script),
+            destructuring_steps: layout::destructuring_steps(script),
+            spreads: layout::spreads(script),
+            iter_starts: layout::iter_starts(script),
+            in_elems: layout::in_elems(script),
             tested_elems: layout::tested_elems(script),
             loops,
             live,
@@ -1155,6 +1201,9 @@ struct Run<'s, 'a> {
     hoist_req: BTreeMap<(Pc, usize), Ty>,
     /// Slots of `hoist` for which a back edge brings a value of another type.
     hoist_miss: BTreeSet<(Pc, usize)>,
+    /// By the pc of a `GetElem`, the element that `in_elem` or `table_next` read
+    /// for it, or a hole.
+    in_read: BTreeMap<Pc, mir::Value>,
     /// The types flowing into each block this run (joined).
     out: BTreeMap<Pc, Vec<Ty>>,
     f: mir::Func,
@@ -1215,6 +1264,10 @@ struct Run<'s, 'a> {
     /// and the names.
     path_vals: BTreeMap<mir::Value, (u32, Vec<mir::entity::AtomId>)>,
     math_fns: BTreeMap<mir::Value, MathFn>,
+    /// The names of properties whose reads gave a value.
+    prop_vals: BTreeMap<mir::Value, mir::entity::AtomId>,
+    /// The self-hosting intrinsics that `GetIntrinsic` ops pushed.
+    intrinsic_vals: BTreeMap<mir::Value, mir::entity::AtomId>,
     /// The element op being built is at an `elem_poly_sites` site.
     ta_poly_site: bool,
     /// The predicted type of the field the property store being built
@@ -1269,6 +1322,7 @@ impl<'s, 'a> Run<'s, 'a> {
             hoist,
             hoist_req: BTreeMap::new(),
             hoist_miss: BTreeSet::new(),
+            in_read: BTreeMap::new(),
             out: BTreeMap::new(),
             f,
             mm: mir::Module {
@@ -1298,6 +1352,8 @@ impl<'s, 'a> Run<'s, 'a> {
             ta_poly_site: false,
             store_mask: None,
             val_cls: BTreeMap::new(),
+            prop_vals: BTreeMap::new(),
+            intrinsic_vals: BTreeMap::new(),
             lit_rows: BTreeMap::new(),
             ctor_hint: BTreeMap::new(),
             boxed_as: BTreeMap::new(),
@@ -1548,10 +1604,15 @@ impl<'s, 'a> Run<'s, 'a> {
     /// each built by `build` where the site puts it, in order; `None` for
     /// none. Counts the site, and the sites its callees splice, against
     /// this function's budget.
+    ///
+    /// `builtin`: the target is a self-hosted array function
+    /// (`array_builtin`). These are larger than the cap for other callees, and
+    /// all have a loop.
     fn admit(
         &mut self,
         sids: &[ScriptId],
         construct: bool,
+        builtin: bool,
         build: &dyn Fn(&Shape<'a>, ScriptId, InlineCtx) -> Option<std::rc::Rc<super::inline::Callee>>,
     ) -> Option<Vec<(ScriptId, std::rc::Rc<super::inline::Callee>)>> {
         use crate::bytecode::TryNoteKind;
@@ -1574,7 +1635,8 @@ impl<'s, 'a> Run<'s, 'a> {
         // the frame's actuals are read in place, whatever is spliced.
         let needs_args_obj = (crate::wasm::translate::uses_arguments(script) && s.apply_fwd.is_none())
             || (script.has_mapped_args && script.nargs > 0)
-            || crate::wasm::translate::uses_actual_args(script);
+            // A self-hosted function only reads single actuals, in place too.
+            || (crate::wasm::translate::uses_actual_args(script) && !s.self_hosted());
         if needs_args_obj || self.inline_sites >= ictx.budget {
             return None;
         }
@@ -1600,12 +1662,13 @@ impl<'s, 'a> Run<'s, 'a> {
             return None;
         }
         let cap = match (sids.len(), root_in_loop) {
+            _ if builtin => super::INLINE_MAX_BYTECODE,
             (1, true) => 200,
             (1, false) => 150,
             _ => crate::constants::MAX_INLINE_POLY_BYTES,
         };
         let nest = ictx.outer_nest + local_nest;
-        let allow_callee_loops = nest == 0;
+        let allow_callee_loops = nest == 0 || (builtin && nest <= MAX_BUILTIN_NEST);
         let picked: Vec<ScriptId> = sids
             .iter()
             .copied()
@@ -1661,6 +1724,90 @@ impl<'s, 'a> Run<'s, 'a> {
         self.admitted = admitted.unwrap();
         self.inline_sites = used;
         Some(out)
+    }
+
+    /// A call of a self-hosting intrinsic that needs no call for the usual
+    /// operands. For others it exits. An intrinsic is a constant of the realm that
+    /// user code can't replace, so the callee needs no guard.
+    fn intrinsic_call(&mut self, argc: usize) -> bool {
+        let n = self.st.len();
+        let Some(&a) = self.intrinsic_vals.get(&self.st[n - argc - 2].v) else {
+            return false;
+        };
+        let is = |s: &str| self.mm.atoms[a].chars().iter().copied().eq(s.encode_utf16());
+        if argc == 2 && (is("GetNextMapEntryForIterator") || is("GetNextSetEntryForIterator")) {
+            if let Some(reads) = layout::entry_reads(self.s.script, self.pc) {
+                let map = is("GetNextMapEntryForIterator");
+                self.table_next(map, reads);
+                return true;
+            }
+        }
+        if NATIVE_INTRINSICS.iter().any(|s| is(s)) {
+            let vals = self.st.split_off(n - argc - 2);
+            let vals = vals.into_iter().map(|x| self.boxed(x)).collect();
+            let r = self.js(Opcode::CallIntrinsic, vals, MType::VAL_TOP);
+            self.push(r, Ty::Val(TagSet::ALL));
+            return true;
+        }
+        if argc != 1 {
+            return false;
+        }
+        let x = self.st[n - 1];
+        let out = if is("IsCallable") && matches!(x.ty, Ty::Fn(_)) {
+            Slot {
+                v: self.inst(Opcode::ConstBool(true), vec![], Some(MType::Bool)),
+                ty: Ty::Bool,
+            }
+        } else if is("ToObject") {
+            // Not a proxy, so that loops can address the elements.
+            if matches!(x.ty, Ty::Val(_)) {
+                let v = self.boxed(x);
+                let o = self.guard(Opcode::GuardUnbox(UnboxKind::Obj), vec![v], MType::OBJ_TOP);
+                Slot {
+                    v: self.guard(Opcode::GuardKind(ObjKind::Native), vec![o], Ty::Native.mir()),
+                    ty: Ty::Native,
+                }
+            } else if x.ty.tags().is_nonempty_subset_of(TagSet::OBJECT) {
+                x
+            } else {
+                return false;
+            }
+        } else if is("ToLength") {
+            // A non-negative int32 is its own length.
+            let v = if x.ty == Ty::I32 {
+                x.v
+            } else {
+                let b = self.boxed(x);
+                self.guard(Opcode::GuardUnbox(UnboxKind::I32), vec![b], MType::I32_TOP)
+            };
+            let zero = self.const_i32(0);
+            let ok = self.inst(Opcode::Cmp(NumRepr::I32, Cc::Ge), vec![v, zero], Some(MType::Bool));
+            let (cont, exit) = (self.new_block(), self.exit_block(false));
+            self.term(Opcode::Br, vec![ok], vec![Self::goto(cont), Self::goto(exit)]);
+            self.at(cont);
+            Slot { v, ty: Ty::I32 }
+        } else {
+            return false;
+        };
+        self.st.truncate(n - 3);
+        self.st.push(out);
+        true
+    }
+
+    /// The self-hosted `Array.prototype` function that `callee`, read from a
+    /// property, is if the property's object is an array, or that of `Map` or
+    /// `Set` if the analysis saw one here. It is only a prediction: an inlined
+    /// callee is guarded.
+    fn array_builtin(&self, callee: mir::Value) -> Option<ScriptId> {
+        let name = String::from_utf16(self.mm.atoms[*self.prop_vals.get(&callee)?].chars()).ok()?;
+        let class = match self.s.ctx.facts.coll_callback_sites.get(&self.site(self.pc)) {
+            Some(true) => "Map.prototype.",
+            Some(false) => "Set.prototype.",
+            None => "Array.prototype.",
+        };
+        let of = |path: &str| path.strip_prefix(class) == Some(name.as_str());
+        let (id, _) = self.s.ctx.source.selfhosted.iter().find(|(_, path)| of(path))?;
+        Some(ScriptId::new(id.id()))
     }
 
     /// At a layout constructor's return, the first stamp of its completed
@@ -3381,6 +3528,235 @@ impl<'s, 'a> Run<'s, 'a> {
         r
     }
 
+    /// The evaluation of `iterable[Symbol.iterator]()` at the current pc, which
+    /// ends at `end` (`layout::iter_starts`): for an Array, Map or Set, go there
+    /// with the new iterator. The builder continues with the ops themselves, for
+    /// other iterables.
+    fn iter_start(&mut self, end: Pc) {
+        let x = self.top();
+        if self.args_placeholder == Some(x.v) || self.args_copies.contains(&x.v) {
+            return;
+        }
+        let iterable = self.boxed(x);
+        self.iter_op(Opcode::IterStart, vec![iterable], TagSet::OBJECT, end);
+    }
+
+    /// `key in recv`, whose operands are popped, before the read of that element
+    /// at `read` (`layout::in_elems`). An element of a native object that isn't a
+    /// hole is loaded here, for `read` to use. Returns the result.
+    fn in_elem(&mut self, read: Pc, key: Slot, recv: Slot) -> Slot {
+        let i = self.as_i32(key);
+        self.demote_for_generic_arm(1);
+        let (ok, generic, join) = (self.new_block(), self.new_block(), self.new_block());
+        let v = self.f.add_param(ok, MType::VAL_TOP);
+        let found = self.f.add_param(join, MType::Bool);
+        let elem = self.f.add_param(join, MType::VAL_TOP);
+        let to_join = |found, elem| Edge {
+            block: join,
+            args: vec![EdgeArg::Value(found), EdgeArg::Value(elem)],
+        };
+        self.term(
+            Opcode::LoadElem,
+            vec![recv.v, i],
+            vec![
+                Edge {
+                    block: ok,
+                    args: vec![EdgeArg::Out(0)],
+                },
+                Self::goto(generic),
+            ],
+        );
+        self.at(ok);
+        let yes = self.inst(Opcode::ConstBool(true), vec![], Some(MType::Bool));
+        self.term(Opcode::Jump, vec![], vec![to_join(yes, v)]);
+        self.at(generic);
+        let (x, y) = (self.boxed(key), self.boxed(recv));
+        let r = self.js(Opcode::JsRt(RtOp::In), vec![x, y], MType::val(TagSet::BOOLEAN));
+        let r = self.inst(Opcode::Unbox(UnboxKind::Bool), vec![r], Some(MType::Bool));
+        let hole = self.const_val(ConstVal::Hole);
+        self.term(Opcode::Jump, vec![], vec![to_join(r, hole)]);
+        self.at(join);
+        self.in_read.insert(read, elem);
+        Slot { v: found, ty: Ty::Bool }
+    }
+
+    /// The call of `GetNextMapEntryForIterator` (`map`) or
+    /// `GetNextSetEntryForIterator` whose operands are on the stack, which
+    /// stores the entry in an array. Here `reads`, the reads of the array's two
+    /// elements (`layout::entry_reads`), get the key and value directly, and
+    /// the array isn't written, unless the step takes the call.
+    fn table_next(&mut self, map: bool, reads: [Vec<Pc>; 2]) {
+        self.demote_for_generic_arm(1);
+        let vals = self.st.split_off(self.st.len() - 4);
+        let vals: Vec<_> = vals.into_iter().map(|x| self.boxed(x)).collect();
+        let (ok, generic, join) = (self.new_block(), self.new_block(), self.new_block());
+        let entry = [self.f.add_param(ok, MType::VAL_TOP), self.f.add_param(ok, MType::VAL_TOP)];
+        let done = self.f.add_param(join, MType::VAL_TOP);
+        let known = [self.f.add_param(join, MType::VAL_TOP), self.f.add_param(join, MType::VAL_TOP)];
+        let to_join = |done, [k, v]: [mir::Value; 2]| Edge {
+            block: join,
+            args: [done, k, v].map(EdgeArg::Value).to_vec(),
+        };
+        self.term(
+            Opcode::TableNext(map),
+            vec![vals[2]],
+            vec![
+                Edge {
+                    block: ok,
+                    args: vec![EdgeArg::Out(0), EdgeArg::Out(1)],
+                },
+                Self::goto(generic),
+            ],
+        );
+        self.at(ok);
+        let no = self.const_val(ConstVal::Bool(false));
+        self.term(Opcode::Jump, vec![], vec![to_join(no, entry)]);
+        self.at(generic);
+        let r = self.js(Opcode::CallIntrinsic, vals, MType::VAL_TOP);
+        let hole = self.const_val(ConstVal::Hole);
+        self.term(Opcode::Jump, vec![], vec![to_join(r, [hole, hole])]);
+        self.at(join);
+        for (pcs, v) in reads.into_iter().zip(known) {
+            self.in_read.extend(pcs.into_iter().map(|pc| (pc, v)));
+        }
+        self.push(done, Ty::Val(TagSet::ALL));
+    }
+
+    /// `x[k]` where `elem` is that element or a hole, which reads it with
+    /// `get_elem`.
+    fn elem_or_get(&mut self, elem: mir::Value, x: mir::Value, k: mir::Value) -> mir::Value {
+        let (ok, generic, join) = (self.new_block(), self.new_block(), self.new_block());
+        let v = self.f.add_param(ok, MType::val(TagSet::JS));
+        let result = self.f.add_param(join, MType::VAL_TOP);
+        let to_join = |v| Edge {
+            block: join,
+            args: vec![EdgeArg::Value(v)],
+        };
+        self.term(
+            Opcode::GuardTags(TagSet::JS),
+            vec![elem],
+            vec![
+                Edge {
+                    block: ok,
+                    args: vec![EdgeArg::Out(0)],
+                },
+                Self::goto(generic),
+            ],
+        );
+        self.at(ok);
+        self.term(Opcode::Jump, vec![], vec![to_join(v)]);
+        self.at(generic);
+        let r = self.get_elem(x, k);
+        self.term(Opcode::Jump, vec![], vec![to_join(r)]);
+        self.at(join);
+        result
+    }
+
+    /// Before the call at this pc of `next`, whose operands are on top of the stack
+    /// (`layout::iter_steps`, `layout::destructuring_steps`): for a built-in
+    /// iterator, `then` continues with the next value instead, and at the end of the
+    /// iteration with none if `done` is given. The operands are popped for it.
+    /// Otherwise go on to the call.
+    fn iter_step(&mut self, done: Option<Pc>, then: impl Fn(&mut Self, Option<mir::Value>)) {
+        let site = self.site(self.pc);
+        let n = self.st.len();
+        let (next, iter) = (self.st[n - 2], self.st[n - 1]);
+        if matches!(next.ty, Ty::Fn(_)) || !self.s.ctx.facts.scripted_targets(site).is_empty() {
+            return;
+        }
+        let vals = vec![self.boxed(next), self.boxed(iter)];
+        let (ok, end, fail) = (self.new_block(), self.new_block(), self.new_block());
+        let r = self.f.add_param(ok, MType::VAL_TOP);
+        let err = self.exit_block(true);
+        let value = Edge {
+            block: ok,
+            args: vec![EdgeArg::Out(0)],
+        };
+        let edges = vec![value, Self::goto(fail), Self::goto(err), Self::goto(end)];
+        self.term(Opcode::IterStep, vals, edges);
+        let saved = self.st.clone();
+        self.at(ok);
+        self.st.truncate(n - 2);
+        then(self, Some(r));
+        self.st = saved.clone();
+        self.at(end);
+        if done.is_some() {
+            self.st.truncate(n - 2);
+            then(self, None);
+            self.st = saved;
+        } else {
+            self.term(Opcode::Jump, vec![], vec![Self::goto(fail)]);
+        }
+        self.at(fail);
+    }
+
+    /// At the start of a spread, with the iterable on top of the stack: the elements
+    /// of an array whose iteration is unmodified are added without an iterator. The
+    /// builder continues with the iteration, for other values.
+    fn spread(&mut self, s: layout::Spread) {
+        let x = self.top();
+        if self.args_placeholder == Some(x.v) || self.args_copies.contains(&x.v) {
+            return;
+        }
+        // Adding the elements is a fence on one of two arms.
+        self.demote_objs();
+        let x = self.boxed(self.top());
+        let packed = self.inst(Opcode::IterOptimizable, vec![x], Some(MType::Bool));
+        let (bulk, iterate) = (self.new_block(), self.new_block());
+        self.term(Opcode::Br, vec![packed], vec![Self::goto(bulk), Self::goto(iterate)]);
+        let saved = self.st.clone();
+        self.at(bulk);
+        self.pop();
+        let (array, index) = if s.new_array {
+            let v = self.js_fence(Opcode::JsRt(RtOp::NewArray(0)), vec![], MType::val(TagSet::OBJECT));
+            (v, self.const_val(ConstVal::Int32(0)))
+        } else {
+            let index = self.pop();
+            let array = self.pop();
+            (self.boxed(array), self.boxed(index))
+        };
+        let n = self.js_static(Opcode::ArrayAppend, vec![array, index, x], MType::val(TagSet::INT32));
+        let n = self.inst(Opcode::Unbox(UnboxKind::I32), vec![n], Some(MType::I32_TOP));
+        self.push(array, Ty::Val(TagSet::OBJECT));
+        self.push(n, Ty::I32);
+        self.jump_to(s.end, Some(self.pc));
+        self.st = saved;
+        self.at(iterate);
+    }
+
+    fn push_undefined(&mut self) {
+        let v = self.const_val(ConstVal::Undefined);
+        self.push(v, Ty::Val(TagSet::prims(PRIM_UNDEFINED)));
+    }
+
+    /// Do `op` with the topmost operands `vals`, and go to `end` with its result
+    /// in their place. The builder continues where it fails, with the operands.
+    fn iter_op(&mut self, op: Opcode, vals: Vec<mir::Value>, tags: TagSet, end: Pc) {
+        let base = self.st.len() - vals.len();
+        let (ok, fail) = (self.new_block(), self.new_block());
+        let r = self.f.add_param(ok, MType::val(tags));
+        let err = self.exit_block(true);
+        self.term(
+            op,
+            vals,
+            vec![
+                Edge {
+                    block: ok,
+                    args: vec![EdgeArg::Out(0)],
+                },
+                Self::goto(fail),
+                Self::goto(err),
+            ],
+        );
+        self.at(ok);
+        let saved = self.st.clone();
+        self.st.truncate(base);
+        self.push(r, Ty::Val(tags));
+        self.jump_to(end, Some(self.pc));
+        self.st = saved;
+        self.at(fail);
+    }
+
     /// Whether a by-name read of `a` can be `getprop.data`: no getter the
     /// analysis knows of has its name (`getter_names`), so a lookup that
     /// would run code is rare, and exits.
@@ -4215,6 +4591,54 @@ impl<'s, 'a> Run<'s, 'a> {
         self.at(ok);
     }
 
+    /// The type of a boxed function of script `k` (`direct_ok`) that is known to
+    /// be compiled: a call of it needs no guard. Records the script's address.
+    fn checked_fn(&mut self, k: ScriptId) -> MType {
+        if let crate::source::SourceObject::Script(ks) =
+            self.s.ctx.source.object(crate::source::SourceObjectId::new(k.get()))
+        {
+            self.mm.script_addrs.insert(k, ks.addr);
+        }
+        let f = MType::Obj(ObjInfo::kind(ObjKind::Function(Some(k))));
+        mir::ops::box_type(&f).expect("an object boxes")
+    }
+
+    /// Check the closures among the call operands `operands` (callee, `this`,
+    /// arguments) for which `callee` has a formal of a `checked_fn` type, and
+    /// replace them with values of that type. Branches to `miss` if a check
+    /// fails.
+    ///
+    /// A callee with a loop usually calls its closure in the loop, where a
+    /// guard would run on every iteration.
+    fn check_closures(&mut self, callee: &super::inline::Callee, operands: &mut [mir::Value], miss: mir::Block) {
+        let Some(root) = callee.f.roots.iter().find(|r| matches!(r.kind, RootKind::Entry)) else {
+            return;
+        };
+        let formals = callee.f.frame.formals as usize;
+        for i in 2..2 + formals {
+            let t = callee.f.values[callee.f.blocks[root.block].params[i]].ty;
+            let MType::Val(mir::types::VSet { obj: ObjInfo { kind: ObjKind::Function(Some(k)), .. }, .. }) = t else {
+                continue;
+            };
+            if mir::types::is_subtype(&self.f.values[operands[i]].ty, &t) {
+                continue;
+            }
+            let ft = self.checked_fn(k);
+            let (unboxed, checked) = (self.new_block(), self.new_block());
+            let o = self.f.add_param(unboxed, MType::OBJ_TOP);
+            let ok = |block| Edge {
+                block,
+                args: vec![EdgeArg::Out(0)],
+            };
+            self.term(Opcode::GuardUnbox(UnboxKind::Obj), vec![operands[i]], vec![ok(unboxed), Self::goto(miss)]);
+            self.at(unboxed);
+            let f = self.f.add_param(checked, MType::Obj(ObjInfo::kind(ObjKind::Function(Some(k)))));
+            self.term(Opcode::GuardScript(k), vec![o], vec![ok(checked), Self::goto(miss)]);
+            self.at(checked);
+            operands[i] = self.inst(Opcode::Box, vec![f], Some(ft));
+        }
+    }
+
     /// A call whose predicted targets are inlined (§5.5): the callee
     /// guarded to each target's script in turn, each target's MIR spliced
     /// in on its hit; the ordinary call when none matches. Returns the
@@ -4290,11 +4714,13 @@ impl<'s, 'a> Run<'s, 'a> {
             for i in 0..n {
                 operands.push(vals.get(2 + i).copied().unwrap_or(undef));
             }
+            self.check_closures(callee, &mut operands, generic);
+            let here = self.cur;
             let saved_mm = self.mm.clone();
             let saved_frames = self.f.inline_frames.len();
             self.retain_all();
             let frame_this = this_raw.map(|_| vals[1]);
-            match super::inline::splice(&mut self.mm, &mut self.f, callee, 0, hit, &operands, None, frame_this, argc, join, dirty.clone(), err) {
+            match super::inline::splice(&mut self.mm, &mut self.f, callee, 0, here, &operands, None, frame_this, argc, join, dirty.clone(), err) {
                 Ok(()) => {
                     self.mm.script_addrs.insert(*k, callee.mm.script_addrs[k]);
                 }
@@ -4636,7 +5062,7 @@ impl<'s, 'a> Run<'s, 'a> {
         // `initialize`): targets built for it, as `call_forward`'s.
         let tc = this_ctor.map(|(c, _)| c);
         let build = |s: &Shape<'a>, k, ictx| s.callee_ctx(k, &[], tc, None, ictx).filter(|c| !c.reads_actuals);
-        let Some(targets) = self.admit(&sids, false, &build) else {
+        let Some(targets) = self.admit(&sids, false, false, &build) else {
             return self.js(helper.0, helper.1, MType::VAL_TOP);
         };
         let raw = this_ctor.map(|(_, x)| self.ctor_pass(x, vals[2]));
@@ -4763,7 +5189,7 @@ impl<'s, 'a> Run<'s, 'a> {
             None => facts.apply_target_sets.get(&site).cloned().unwrap_or_default(),
         };
         let tc = this_ctor.map(|(c, ..)| c);
-        let targets = self.admit(&sids, false, &|s, k, ictx| s.callee_ctx(k, fns, tc, None, ictx))?;
+        let targets = self.admit(&sids, false, false, &|s, k, ictx| s.callee_ctx(k, fns, tc, None, ictx))?;
         let raw = this_ctor.map(|(_, x, boxed)| self.ctor_pass(x, boxed));
         let generic = (Opcode::Call, vals.to_vec());
         // Arms with fences meet at `join`: `Obj` slots go in as `ObjHint`.
@@ -5156,6 +5582,11 @@ impl<'s, 'a> Run<'s, 'a> {
     /// Branch on raw bool `c` to leaders `then` and `els`.
     fn branch(&mut self, c: mir::Value, then: Pc, els: Pc) {
         let from = Some(self.pc);
+        if let mir::func::ValueDef::Result(i, _) = self.f.values[c].def {
+            if let Opcode::ConstBool(b) = self.f.insts[i].op {
+                return self.jump_to(if b { then } else { els }, from);
+            }
+        }
         match (self.edge_to(then, from), self.edge_to(els, from)) {
             (Some(t), Some(e)) => self.term(Opcode::Br, vec![c], vec![t, e]),
             _ => self.term(Opcode::Unreachable, vec![], vec![]),
@@ -5404,6 +5835,12 @@ impl<'s, 'a> Run<'s, 'a> {
                 self.renames.clear();
                 self.exit_blk = None;
                 self.throw_blk = None;
+                if let Some(&spread) = self.s.spreads.get(&pc) {
+                    self.spread(spread);
+                }
+                if let Some(&end) = self.s.iter_starts.get(&pc) {
+                    self.iter_start(end);
+                }
                 let built = if op == JSOp::GetGName { self.gname_path(&ops[i..])? } else { 0 };
                 i += built;
                 if built == 0 {
@@ -5421,6 +5858,12 @@ impl<'s, 'a> Run<'s, 'a> {
                         let v = self.top().v;
                         self.this_vals.insert(v);
                     }
+                    if op == JSOp::GetProp {
+                        let name = self.atom(self.s.imms(pc).next_uint32().unwrap())?;
+                        let v = self.top().v;
+                        self.prop_vals.insert(v, name);
+                    }
+                    // A property read's value class, hinted.
                     if matches!(op, JSOp::GetProp | JSOp::GetElem) {
                         self.hint_class(pc);
                     }
@@ -5913,7 +6356,11 @@ impl<'s, 'a> Run<'s, 'a> {
                 Some(&Some(k)) => Ty::Fn(k),
                 _ => all,
             };
-            let v = self.f.add_param(b0, ty.mir());
+            let t = match ty {
+                Ty::Fn(k) if !self.s.loops.is_empty() && self.s.direct_ok(k) => self.checked_fn(k),
+                _ => ty.mir(),
+            };
+            let v = self.f.add_param(b0, t);
             self.st.push(Slot { v, ty });
             // The formal's advisory class (unguarded
             // until a typed access checks it).
@@ -6084,6 +6531,7 @@ impl<'s, 'a> Run<'s, 'a> {
                 // A realm constant, from its cell once armed.
                 let a = self.atom(p.next_uint32().unwrap())?;
                 let r = self.js(Opcode::JsRt(RtOp::Intrinsic(a)), vec![], MType::VAL_TOP);
+                self.intrinsic_vals.insert(r, a);
                 self.push(r, Ty::Val(TagSet::ALL));
             }
             RegExp if RT_OPS => {
@@ -7046,8 +7494,16 @@ impl<'s, 'a> Run<'s, 'a> {
                 let r = if let Some(r) = r {
                     r
                 } else {
-                match self.native_elem(pc, recv, key) {
-                    Some((o, i)) if ELEM_LOAD_EXITS && !self.ta_poly_site => {
+                let known = self.in_read.get(&pc).copied();
+                match self.native_elem(pc, recv, key).filter(|_| known.is_none()) {
+                    // A self-hosted function may be called on `arguments` or a
+                    // typed array, whose elements aren't dense.
+                    Some((o, i))
+                        if ELEM_LOAD_EXITS
+                            && !self.ta_poly_site
+                            && !self.s.self_hosted()
+                            && !self.s.tested_elems.contains(&pc) =>
+                    {
                         // A dense element inline; out of bounds or a
                         // hole, an exit (nothing has happened yet): no
                         // generic op rejoins, so what the code after it
@@ -7100,7 +7556,10 @@ impl<'s, 'a> Run<'s, 'a> {
                     }
                     None => {
                         let (x, k) = (self.boxed(recv), self.boxed(key));
-                        self.get_elem(x, k)
+                        match known {
+                            Some(e) => self.elem_or_get(e, x, k),
+                            None => self.get_elem(x, k),
+                        }
                     }
                 }
                 };
@@ -7253,6 +7712,16 @@ impl<'s, 'a> Run<'s, 'a> {
                 }
             }
             // Generic operations through their runtime helpers.
+            In if NATIVE_ELEMS
+                && self.s.in_elems.contains_key(&pc)
+                && self.st[self.st.len() - 1].ty == Ty::Native
+                && self.st[self.st.len() - 2].ty.num() == Some(Num::I32) =>
+            {
+                let recv = self.pop();
+                let key = self.pop();
+                let r = self.in_elem(self.s.in_elems[&pc], key, recv);
+                self.st.push(r);
+            }
             Instanceof | In | HasOwn if RT_OPS => {
                 let b = self.pop();
                 let a = self.pop();
@@ -7545,7 +8014,7 @@ impl<'s, 'a> Run<'s, 'a> {
                 let word = self.s.alloc_word(mono, site);
                 let callee = match mono {
                     Some(k) if INLINE_CONSTRUCT => {
-                        self.admit(&[k], true, &|s, k, ictx| s.callee(k, ictx)).map(|mut t| t.remove(0))
+                        self.admit(&[k], true, false, &|s, k, ictx| s.callee(k, ictx)).map(|mut t| t.remove(0))
                     }
                     _ => None,
                 };
@@ -7999,6 +8468,34 @@ impl<'s, 'a> Run<'s, 'a> {
                 if self.math_call(argc) {
                     return Ok(());
                 }
+                if self.intrinsic_call(argc) {
+                    return Ok(());
+                }
+                if let Some(&end) = self.s.iter_steps.get(&pc) {
+                    let done = self.s.iter_dones.get(&pc).copied();
+                    self.iter_step(done, |r, v| {
+                        if let Some(v) = v {
+                            r.push(v, Ty::Val(TagSet::ALL));
+                            r.jump_to(end, Some(pc));
+                        } else {
+                            // In place of the result object, which is popped.
+                            r.push_undefined();
+                            r.jump_to(done.unwrap(), Some(pc));
+                        }
+                    });
+                }
+                if let Some(&layout::DestructuringStep { end, refs }) = self.s.destructuring_steps.get(&pc) {
+                    self.iter_step(Some(end), |r, v| {
+                        let done = r.inst(Opcode::ConstBool(v.is_none()), vec![], Some(MType::Bool));
+                        let at = r.st.len() - refs;
+                        r.st.insert(at, Slot { v: done, ty: Ty::Bool });
+                        match v {
+                            Some(v) => r.push(v, Ty::Val(TagSet::ALL)),
+                            None => r.push_undefined(),
+                        }
+                        r.jump_to(end, Some(pc));
+                    });
+                }
                 self.publish_this();
                 let n = self.st.len();
                 let mut operands: Vec<Slot> = self.st.drain(n - argc - 2..).collect();
@@ -8055,7 +8552,12 @@ impl<'s, 'a> Run<'s, 'a> {
                 let facts_sids = self.s.ctx.facts.scripted_targets(self.site(pc));
                 let known_sids: Vec<ScriptId> = known.into_iter().collect();
                 let sids: &[ScriptId] = if known.is_some() { &known_sids } else { facts_sids };
-                let sids: Vec<ScriptId> = sids.to_vec();
+                let mut sids: Vec<ScriptId> = sids.to_vec();
+                // A callee that the analysis doesn't know, passed a closure.
+                let builtin = self
+                    .array_builtin(vals[0])
+                    .filter(|_| sids.is_empty() && fns.iter().any(Option::is_some));
+                sids.extend(builtin);
                 let forward = if argc == 2 && self.hasown_site() {
                     Some(self.hasown_call(&vals))
                 } else if argc >= 1 {
@@ -8071,7 +8573,7 @@ impl<'s, 'a> Run<'s, 'a> {
                     let rc = recv_ctor.map(|(c, _)| c);
                     let ro = recv_obj.map(|(o, _)| o);
                     let fns = &fns;
-                    self.admit(&sids, false, &|s, k, ictx| s.callee_ctx(k, fns, rc, ro, ictx))
+                    self.admit(&sids, false, builtin.is_some(), &|s, k, ictx| s.callee_ctx(k, fns, rc, ro, ictx))
                 } {
                     let raw = recv_ctor.map(|(_, x)| self.ctor_pass(x, vals[1]));
                     let r = if let Some((_, o)) = recv_obj {

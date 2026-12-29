@@ -2,19 +2,21 @@
  * vim: set ts=8 sts=2 et sw=2 tw=80: */
 
 // Snapshot-registration extras, shared with the in-process batch: the
-// self-hosted allowlist resolution and the regexp program capture (forced
+// self-hosted functions to compile and the regexp program capture (forced
 // irregexp bytecode compilation), plus their serialization into the
 // registration block for the external `nightmonkey` transform.
 
-#include "runtime/NightSnapshotExtras.h"
 #include "runtime/NightHooks.h"
 
 #include "mozilla/Assertions.h"
 
 #include <algorithm>
+#include <array>
+#include <functional>
 #include <set>
 #include <stdio.h>
 #include <string>
+#include <string_view>
 #include <string.h>
 #include <unordered_map>
 #include <utility>
@@ -43,27 +45,161 @@
 
 #include "gc/GC-inl.h"
 #include "vm/JSObject-inl.h"
+#include "vm/BytecodeIterator-inl.h"
+#include "vm/BytecodeLocation-inl.h"
 #include "vm/JSScript-inl.h"
 #include "vm/NativeObject-inl.h"
 
 using namespace js;
 
-// Hot self-hosted builtins compiled into the batch beyond the user tree.
-static const char* const kSelfHosted[] = {
-    "Array.prototype.forEach",         "Array.prototype.map",
-    "Array.prototype.filter",          "String.prototype.split",
-    "String.prototype.slice",          "Map.prototype.forEach",
-    "Set.prototype.forEach",           "String.prototype.replace",
-    "RegExp.prototype.@@replace",      "%RegExpGlobalReplaceOptFunc%",
-    // Compiled with its caller: it skips itself when it reports a receiver
-    // that isn't a regexp, and the interpreter doesn't know the caller's frame.
-    "%RegExpReplaceSlowPath%",
-    "%RegExpLocalReplaceOptSimple%",   "%RegExpGlobalReplaceOptSubst%",
-    "Object.prototype.hasOwnProperty", "%Substring%",
-    "%RegExpGlobalReplaceOptSimple%",  "RegExp.prototype.@@split",
-    "String.prototype.substring",      "String.prototype.match",
-    "Object.prototype.valueOf",        "isNaN",
-    "String.prototype.substr",         "Number.isNaN",
+// Self-hosted builtins that are compiled, with the self-hosted functions that
+// they use, if the program contains all of `names`. A builtin that the program
+// reaches without its name is interpreted. Besides property and variable names,
+// a program can contain these:
+//   <regexp>      a regexp literal, or the name `RegExp`
+//   <generator>   a generator
+//   <async>       an async function or generator
+//   <iterator>    something that makes an iterator, or the name `Iterator`
+//   <typed array> the name of a typed array constructor
+// All property and variable names count as present if the program may evaluate
+// source at run time: that code is interpreted, but the builtins it calls need
+// not be.
+// The `next` methods of the engine's Array, Map, Set and String iterators must
+// stay out: their calls handle interrupts (`CallIteratorBuiltin`), which compiled
+// code doesn't. The runtime calls the matchers of regexps for `exec` and `test`
+// itself.
+struct SelfHostedBuiltin {
+  const char* path;
+  std::array<const char*, 2> names;
+};
+static constexpr SelfHostedBuiltin kSelfHosted[] = {
+    {"%IteratorIdentity%", {}},
+    {"Object.prototype.valueOf", {}},
+    {"String.prototype.@@iterator", {}},
+    {"Array.from", {"from", "Array"}},
+    {"Array.prototype.at", {"at"}},
+    {"Array.prototype.copyWithin", {"copyWithin"}},
+    {"Array.prototype.entries", {"entries"}},
+    {"Array.prototype.every", {"every"}},
+    {"Array.prototype.fill", {"fill"}},
+    {"Array.prototype.filter", {"filter"}},
+    {"Array.prototype.find", {"find"}},
+    {"Array.prototype.findIndex", {"findIndex"}},
+    {"Array.prototype.findLast", {"findLast"}},
+    {"Array.prototype.findLastIndex", {"findLastIndex"}},
+    {"Array.prototype.flat", {"flat"}},
+    {"Array.prototype.flatMap", {"flatMap"}},
+    {"Array.prototype.forEach", {"forEach"}},
+    {"Array.prototype.keys", {"keys"}},
+    {"Array.prototype.map", {"map"}},
+    {"Array.prototype.reduce", {"reduce"}},
+    {"Array.prototype.reduceRight", {"reduceRight"}},
+    {"Array.prototype.some", {"some"}},
+    {"Array.prototype.toReversed", {"toReversed"}},
+    {"Array.prototype.toSorted", {"toSorted"}},
+    {"Array.prototype.toString", {"toString"}},
+    {"Error.prototype.toString", {"toString"}},
+    {"Map.groupBy", {"groupBy", "Map"}},
+    {"Map.prototype.forEach", {"forEach", "Map"}},
+    {"Map.prototype.getOrInsertComputed", {"getOrInsertComputed"}},
+    {"Number.isFinite", {"isFinite", "Number"}},
+    {"Number.isInteger", {"isInteger"}},
+    {"Number.isNaN", {"isNaN", "Number"}},
+    {"Number.isSafeInteger", {"isSafeInteger"}},
+    {"Object.defineProperty", {"defineProperty"}},
+    {"Object.fromEntries", {"fromEntries"}},
+    {"Object.getOwnPropertyDescriptor", {"getOwnPropertyDescriptor"}},
+    {"Object.getOwnPropertyDescriptors", {"getOwnPropertyDescriptors"}},
+    {"Object.getPrototypeOf", {"getPrototypeOf"}},
+    {"Object.groupBy", {"groupBy"}},
+    {"Object.hasOwn", {"hasOwn"}},
+    {"Object.isExtensible", {"isExtensible"}},
+    {"Object.prototype.hasOwnProperty", {"hasOwnProperty"}},
+    {"Promise.prototype.finally", {"finally"}},
+    {"Reflect.apply", {"apply", "Reflect"}},
+    {"Reflect.construct", {"construct", "Reflect"}},
+    {"Reflect.defineProperty", {"defineProperty", "Reflect"}},
+    {"Reflect.get", {"get", "Reflect"}},
+    {"Reflect.getOwnPropertyDescriptor",
+     {"getOwnPropertyDescriptor", "Reflect"}},
+    {"Reflect.has", {"has", "Reflect"}},
+    {"RegExp.prototype.@@match", {"match", "<regexp>"}},
+    {"RegExp.prototype.@@matchAll", {"matchAll", "<regexp>"}},
+    {"RegExp.prototype.@@replace", {"replace", "<regexp>"}},
+    {"RegExp.prototype.@@replace", {"replaceAll", "<regexp>"}},
+    {"RegExp.prototype.@@search", {"search", "<regexp>"}},
+    {"RegExp.prototype.@@split", {"split", "<regexp>"}},
+    {"RegExp.prototype.toString", {"toString", "<regexp>"}},
+    {"Set.prototype.difference", {"difference", "Set"}},
+    {"Set.prototype.forEach", {"forEach", "Set"}},
+    {"Set.prototype.intersection", {"intersection", "Set"}},
+    {"Set.prototype.isDisjointFrom", {"isDisjointFrom"}},
+    {"Set.prototype.isSubsetOf", {"isSubsetOf"}},
+    {"Set.prototype.isSupersetOf", {"isSupersetOf"}},
+    {"Set.prototype.symmetricDifference", {"symmetricDifference"}},
+    {"Set.prototype.union", {"union", "Set"}},
+    {"String.prototype.concat", {"concat"}},
+    {"String.prototype.match", {"match"}},
+    {"String.prototype.matchAll", {"matchAll"}},
+    {"String.prototype.padEnd", {"padEnd"}},
+    {"String.prototype.padStart", {"padStart"}},
+    {"String.prototype.repeat", {"repeat"}},
+    {"String.prototype.replace", {"replace"}},
+    {"String.prototype.replaceAll", {"replaceAll"}},
+    {"String.prototype.search", {"search"}},
+    {"String.prototype.slice", {"slice"}},
+    {"String.prototype.split", {"split"}},
+    {"String.prototype.substr", {"substr"}},
+    {"String.prototype.substring", {"substring"}},
+    {"String.raw", {"raw"}},
+    {"WeakMap.prototype.getOrInsertComputed",
+     {"getOrInsertComputed", "WeakMap"}},
+    {"isFinite", {"isFinite"}},
+    {"isNaN", {"isNaN"}},
+    {"%MapConstructorInit%", {"Map"}},
+    {"%SetConstructorInit%", {"Set"}},
+    {"%WeakMapConstructorInit%", {"WeakMap"}},
+    {"%RegExpStringIteratorNext%", {"matchAll"}},
+    {"%GeneratorNext%", {"<generator>"}},
+    {"%GeneratorReturn%", {"<generator>"}},
+    {"%GeneratorThrow%", {"<generator>"}},
+    {"%AsyncFunctionNext%", {"<async>"}},
+    {"%AsyncFunctionThrow%", {"<async>"}},
+    {"%AsyncGeneratorNext%", {"<async>", "<generator>"}},
+    {"%AsyncGeneratorReturn%", {"<async>", "<generator>"}},
+    {"%AsyncGeneratorThrow%", {"<async>", "<generator>"}},
+    {"%AsyncIteratorIdentity%", {"<async>", "<generator>"}},
+    {"Iterator.concat", {"concat", "Iterator"}},
+    {"Iterator.from", {"from", "Iterator"}},
+    {"Iterator.prototype.drop", {"drop", "<iterator>"}},
+    {"Iterator.prototype.every", {"every", "<iterator>"}},
+    {"Iterator.prototype.filter", {"filter", "<iterator>"}},
+    {"Iterator.prototype.find", {"find", "<iterator>"}},
+    {"Iterator.prototype.flatMap", {"flatMap", "<iterator>"}},
+    {"Iterator.prototype.forEach", {"forEach", "<iterator>"}},
+    {"Iterator.prototype.map", {"map", "<iterator>"}},
+    {"Iterator.prototype.reduce", {"reduce", "<iterator>"}},
+    {"Iterator.prototype.some", {"some", "<iterator>"}},
+    {"Iterator.prototype.take", {"take", "<iterator>"}},
+    {"Iterator.prototype.toArray", {"toArray", "<iterator>"}},
+    {"Int8Array.from", {"from", "<typed array>"}},
+    {"Int8Array.of", {"of", "<typed array>"}},
+    {"Int8Array.prototype.at", {"at", "<typed array>"}},
+    {"Int8Array.prototype.entries", {"entries", "<typed array>"}},
+    {"Int8Array.prototype.every", {"every", "<typed array>"}},
+    {"Int8Array.prototype.filter", {"filter", "<typed array>"}},
+    {"Int8Array.prototype.find", {"find", "<typed array>"}},
+    {"Int8Array.prototype.findIndex", {"findIndex", "<typed array>"}},
+    {"Int8Array.prototype.findLast", {"findLast", "<typed array>"}},
+    {"Int8Array.prototype.findLastIndex", {"findLastIndex", "<typed array>"}},
+    {"Int8Array.prototype.forEach", {"forEach", "<typed array>"}},
+    {"Int8Array.prototype.keys", {"keys", "<typed array>"}},
+    {"Int8Array.prototype.map", {"map", "<typed array>"}},
+    {"Int8Array.prototype.reduce", {"reduce", "<typed array>"}},
+    {"Int8Array.prototype.reduceRight", {"reduceRight", "<typed array>"}},
+    {"Int8Array.prototype.some", {"some", "<typed array>"}},
+    {"Int8Array.prototype.toSorted", {"toSorted", "<typed array>"}},
+    {"Int8Array.prototype.values", {"values", "<typed array>"}},
 };
 
 // One collected regexp program (both subject encodings).
@@ -299,49 +435,6 @@ static bool CollectRegexPrograms(JSContext* cx,
   return true;
 }
 
-// Resolve the kSelfHosted allowlist against the live global, delazify each
-// tree, and append it to the registration digest. Outputs the resolved
-// scripts and their dotted paths (parallel vectors).
-bool js::night::ResolveSelfHostedRoots(
-    JSContext* cx, JS::MutableHandleVector<JSScript*> shScripts,
-    std::vector<const char*>& shPaths) {
-  size_t missing = 0;
-  for (const char* path : kSelfHosted) {
-    JS::Rooted<JSFunction*> fun(
-        cx, night::ResolveGlobalPath(cx, path, strlen(path)));
-    if (!fun || !fun->isInterpreted()) {
-      fprintf(stderr, "night: selfhosted %s: not found\n", path);
-      missing++;
-      continue;
-    }
-    JS::Rooted<JSScript*> sh(cx, JSFunction::getOrCreateScript(cx, fun));
-    if (!sh) {
-      if (cx->isExceptionPending()) {
-        cx->clearPendingException();
-      }
-      fprintf(stderr, "night: selfhosted %s: delazify failed\n", path);
-      missing++;
-      continue;
-    }
-    if (!night::NightAppendDigestTree(cx, sh)) {
-      return false;
-    }
-    if (!shScripts.append(sh)) {
-      return false;
-    }
-    shPaths.push_back(path);
-  }
-  // A renamed or nativized builtin silently drops out of the batch; make the
-  // degradation loud enough to notice in a build log.
-  if (missing != 0) {
-    fprintf(stderr,
-            "night: WARNING: selfhosted allowlist: %zu of %zu builtins missing "
-            "from the batch\n",
-            missing, std::size(kSelfHosted));
-  }
-  return true;
-}
-
 static void AppendU32(std::vector<uint8_t>& out, uint32_t v) {
   out.push_back(uint8_t(v));
   out.push_back(uint8_t(v >> 8));
@@ -349,18 +442,190 @@ static void AppendU32(std::vector<uint8_t>& out, uint32_t v) {
   out.push_back(uint8_t(v >> 24));
 }
 
-// The self-hosted half of the address mirror. The serialized buffer records
-// each resolved script as a bare u32, which nothing traces; this keeps the
-// scripts themselves rooted (so a moving GC updates them) alongside the
-// buffer and the byte offset each address was written at, so
-// `NightSealSnapshotAddresses` can re-derive the mirror before the snapshot.
-struct NightSelfHostedMirror {
-  PersistentRooted<GCVector<JSScript*, 0, SystemAllocPolicy>>* scripts =
-      nullptr;
-  std::vector<uint8_t>* bytes = nullptr;
-  std::vector<uint32_t>* offsets = nullptr;
+// The self-hosted compilation roots with their names (a path from the global, or
+// "%Name%"), and the registration block's table of them. The table has the
+// scripts as bare addresses, which nothing traces, so this keeps the scripts
+// rooted and the offset at which each address was written, for
+// `NightSealSelfHostedAddresses`.
+struct SelfHostedRoots {
+  explicit SelfHostedRoots(JSContext* cx) : scripts(cx), builtins(cx) {}
+  PersistentRooted<GCVector<JSScript*, 0, SystemAllocPolicy>> scripts;
+  std::vector<std::string> names;
+  std::vector<uint8_t> bytes;
+  std::vector<uint32_t> offsets;
+  // The functions of `kSelfHosted`, or null. They are looked up before the
+  // program can replace them.
+  PersistentRooted<GCVector<JSFunction*, 0, SystemAllocPolicy>> builtins;
+  // How many of the registered scripts have been searched, and what they
+  // contain: names in `kSelfHosted` and intrinsics.
+  size_t searched = 0;
+  std::set<std::string, std::less<>> found;
+  std::set<std::string, std::less<>> intrinsics;
 };
-static NightSelfHostedMirror gShMirror;
+static SelfHostedRoots* gSelfHosted = nullptr;
+
+// Delazify `function`'s tree and add it to the digest and the self-hosted
+// roots, unless it is there already or `function` is not self-hosted.
+static bool AddSelfHosted(JSContext* cx, JSFunction* function,
+                          std::string name) {
+  JS::Rooted<JSFunction*> fun(cx, function);
+  if (!fun || !fun->isSelfHostedBuiltin()) {
+    return true;
+  }
+  JS::Rooted<JSScript*> script(cx, JSFunction::getOrCreateScript(cx, fun));
+  if (!script) {
+    cx->clearPendingException();
+    return true;
+  }
+  auto& scripts = gSelfHosted->scripts.get();
+  if (std::find(scripts.begin(), scripts.end(), script) != scripts.end()) {
+    return true;
+  }
+  if (!night::NightAppendDigestTree(cx, script) || !scripts.append(script)) {
+    return false;
+  }
+  gSelfHosted->names.push_back(std::move(name));
+  return true;
+}
+
+// Add to `found` what `script` contains of the names in `kSelfHosted`, and to
+// `intrinsics` the names of those that it uses.
+static void SearchScript(JSScript* script,
+                         std::set<std::string, std::less<>>* found,
+                         std::set<std::string, std::less<>>* intrinsics) {
+  static const std::set<std::string_view> names = [] {
+    std::set<std::string_view> names;
+    for (const SelfHostedBuiltin& f : kSelfHosted) {
+      for (const char* name : f.names) {
+        if (name) {
+          names.insert(name);
+        }
+      }
+    }
+    return names;
+  }();
+  JS::AutoCheckCannotGC nogc;
+  auto chars = [&](JSAtom* atom) {
+    return atom->hasLatin1Chars()
+               ? std::string_view(reinterpret_cast<const char*>(
+                                      atom->latin1Chars(nogc)),
+                                  atom->length())
+               : std::string_view();
+  };
+  bool selfHosted = script->selfHosted();
+  // The name of the global variable whose property is read, as in
+  // `Object.keys`. The functions of `Object` don't make iterators.
+  std::string_view global;
+  for (const BytecodeLocation& loc : AllBytecodesIterable(script)) {
+    if (loc.is(JSOp::GetIntrinsic)) {
+      intrinsics->emplace(chars(loc.getPropertyName(script)));
+    }
+    if (selfHosted || loc.is(JSOp::Dup)) {
+      continue;
+    }
+    if (loc.is(JSOp::Eval) || loc.is(JSOp::StrictEval) ||
+        loc.is(JSOp::SpreadEval) || loc.is(JSOp::StrictSpreadEval)) {
+      found->emplace("<eval>");
+    } else if (global == "Function" && !loc.is(JSOp::GetProp) &&
+               !loc.is(JSOp::Instanceof)) {
+      found->emplace("<eval>");
+    }
+    if (loc.is(JSOp::GetProp)) {
+      std::string_view name = chars(loc.getPropertyName(script));
+      if (name == "iterator" || name == "matchAll" ||
+          (global != "Object" &&
+           (name == "entries" || name == "keys" || name == "values"))) {
+        found->emplace("<iterator>");
+      }
+    }
+    global = loc.is(JSOp::GetGName) ? chars(loc.getPropertyName(script))
+                                    : std::string_view();
+    if (loc.is(JSOp::RegExp)) {
+      found->emplace("<regexp>");
+    }
+  }
+  if (selfHosted) {
+    return;
+  }
+  if (script->isGenerator()) {
+    found->emplace("<generator>");
+    found->emplace("<iterator>");
+  }
+  if (script->isAsync()) {
+    found->emplace("<async>");
+  }
+  for (JS::GCCellPtr thing : script->gcthings()) {
+    if (!thing || !thing.is<JSString>() || !thing.as<JSString>().isAtom()) {
+      continue;
+    }
+    std::string_view name = chars(&thing.as<JSString>().asAtom());
+    if (names.count(name)) {
+      found->emplace(name);
+    }
+    if (name == "eval" || name == "evaluate") {
+      found->emplace("<eval>");
+    } else if (name == "RegExp") {
+      found->emplace("<regexp>");
+    } else if (name == "Iterator") {
+      found->emplace("<iterator>");
+    } else if (name.size() > 5 && name.substr(name.size() - 5) == "Array") {
+      found->emplace("<typed array>");
+    }
+  }
+}
+
+// Find the self-hosted functions to compile, which are those of `kSelfHosted`
+// that the registered scripts need, and all self-hosted functions that these
+// and the registered scripts use. A later call adds what scripts need that were
+// registered since.
+static bool ResolveSelfHostedRoots(JSContext* cx) {
+  if (!gSelfHosted) {
+    gSelfHosted = js_new<SelfHostedRoots>(cx);
+    if (!gSelfHosted) {
+      return false;
+    }
+    for (const SelfHostedBuiltin& f : kSelfHosted) {
+      JSFunction* fun = night::ResolveGlobalPath(cx, f.path, strlen(f.path));
+      // A builtin that isn't self-hosted anymore drops out of the batch.
+      if (!fun || !fun->isSelfHostedBuiltin()) {
+        fprintf(stderr, "night: WARNING: no self-hosted %s\n", f.path);
+      }
+      if (!gSelfHosted->builtins.get().append(fun)) {
+        return false;
+      }
+    }
+  }
+  SelfHostedRoots& roots = *gSelfHosted;
+  while (roots.searched < night::NightAllScriptsLength()) {
+    std::set<std::string, std::less<>> intrinsics;
+    for (; roots.searched < night::NightAllScriptsLength(); roots.searched++) {
+      SearchScript(night::NightAllScriptAt(roots.searched), &roots.found,
+                   &intrinsics);
+    }
+    auto found = [&](const char* name) {
+      return !name || roots.found.count(name) ||
+             (name[0] != '<' && roots.found.count("<eval>"));
+    };
+    for (size_t i = 0; i < std::size(kSelfHosted); i++) {
+      const SelfHostedBuiltin& f = kSelfHosted[i];
+      bool needed = std::all_of(f.names.begin(), f.names.end(), found);
+      if (needed && !AddSelfHosted(cx, roots.builtins.get()[i], f.path)) {
+        return false;
+      }
+    }
+    for (const std::string& name : intrinsics) {
+      if (!roots.intrinsics.insert(name).second) {
+        continue;
+      }
+      std::string path = "%" + name + "%";
+      JSFunction* fun = night::ResolveGlobalPath(cx, path.c_str(), path.size());
+      if (!AddSelfHosted(cx, fun, std::move(path))) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
 
 static void PadTo4(std::vector<uint8_t>& out) {
   while (out.size() % 4 != 0) {
@@ -418,63 +683,44 @@ static bool CaptureRegexPrograms(JSContext* cx) {
   return true;
 }
 
-// Registration-block self-hosted table (read by the external tool):
+// Record the self-hosted roots in the registration block, replacing those of an
+// earlier call. May GC. Format (read by the external tool):
 //   u32 count, per entry: u32 scriptAddr, u32 nameLen, nameLen UTF-8 bytes
 //   (the dotted global path), padded to 4.
-// The buffer is leaked by design: its address is recorded in the registration
-// block and must survive into the snapshot.
+static bool CaptureSelfHosted(JSContext* cx) {
+  if (!ResolveSelfHostedRoots(cx)) {
+    return false;
+  }
+  std::vector<uint8_t>& bytes = gSelfHosted->bytes;
+  bytes.clear();
+  gSelfHosted->offsets.clear();
+  AppendU32(bytes, uint32_t(gSelfHosted->names.size()));
+  for (const std::string& name : gSelfHosted->names) {
+    gSelfHosted->offsets.push_back(uint32_t(bytes.size()));
+    AppendU32(bytes, 0);
+    AppendU32(bytes, uint32_t(name.size()));
+    bytes.insert(bytes.end(), name.begin(), name.end());
+    PadTo4(bytes);
+  }
+  night::NightRegistration& reg = night::gNightRegistration;
+  reg.selfHosted = uint32_t(reinterpret_cast<uintptr_t>(bytes.data()));
+  reg.selfHostedLen = uint32_t(bytes.size());
+#ifdef NIGHTMONKEY_DEBUG
+  fprintf(stderr, "night: snapshot extras: %zu selfhosted scripts\n",
+          gSelfHosted->names.size());
+#endif
+  return true;
+}
+
 bool js::NightSnapshotCaptureExtras(JSContext* cx, JS::Handle<JSScript*> root) {
   night::NightRegistration& reg = night::gNightRegistration;
   if (reg.numRoots == 0) {
     return false;
   }
 
-  JS::RootedVector<JSScript*> shScripts(cx);
-  std::vector<const char*> shPaths;
-  if (!night::ResolveSelfHostedRoots(cx, &shScripts, shPaths)) {
-    return false;
-  }
-
-  // May GC, so it runs before any address is written down; what is written is
-  // re-derived at seal time anyway (NightSealSelfHostedAddresses).
-  if (!CaptureRegexPrograms(cx)) {
-    return false;
-  }
-
-  auto* shBytes = js_new<std::vector<uint8_t>>();
-  if (!shBytes) {
-    return false;
-  }
-  auto* shOffsets = js_new<std::vector<uint32_t>>();
-  auto* shRoots =
-      js_new<PersistentRooted<GCVector<JSScript*, 0, SystemAllocPolicy>>>(
-          cx, GCVector<JSScript*, 0, SystemAllocPolicy>());
-  if (!shOffsets || !shRoots) {
-    return false;
-  }
-  AppendU32(*shBytes, uint32_t(shScripts.length()));
-  for (size_t i = 0; i < shScripts.length(); i++) {
-    if (!shRoots->get().append(shScripts[i])) {
-      return false;
-    }
-    shOffsets->push_back(uint32_t(shBytes->size()));
-    AppendU32(*shBytes,
-              uint32_t(reinterpret_cast<uintptr_t>(shScripts[i].get())));
-    size_t len = strlen(shPaths[i]);
-    AppendU32(*shBytes, uint32_t(len));
-    shBytes->insert(shBytes->end(),
-                    reinterpret_cast<const uint8_t*>(shPaths[i]),
-                    reinterpret_cast<const uint8_t*>(shPaths[i]) + len);
-    PadTo4(*shBytes);
-  }
-  gShMirror = {shRoots, shBytes, shOffsets};
-  reg.selfHosted = uint32_t(reinterpret_cast<uintptr_t>(shBytes->data()));
-  reg.selfHostedLen = uint32_t(shBytes->size());
-#ifdef NIGHTMONKEY_DEBUG
-  fprintf(stderr, "night: snapshot extras: %zu selfhosted scripts\n",
-          size_t(shScripts.length()));
-#endif
-  return true;
+  // Both may GC. The addresses that are written down are re-derived at seal
+  // time (NightSealSelfHostedAddresses).
+  return CaptureSelfHosted(cx) && CaptureRegexPrograms(cx);
 }
 
 // ---- heap oracle -----------------------------------------------------------
@@ -598,21 +844,19 @@ void AddGlobalLexicalBindings(
 }  // namespace
 
 void js::night::NightReleaseSelfHostedRoots() {
-  js_delete(gShMirror.scripts);
-  gShMirror.scripts = nullptr;
+  js_delete(gSelfHosted);
+  gSelfHosted = nullptr;
 }
 
 bool js::night::NightSealSelfHostedAddresses() {
-  if (!gShMirror.scripts || !gShMirror.bytes || !gShMirror.offsets) {
-    return true;  // no extras captured (the in-process lane serializes none)
+  if (!gSelfHosted) {
+    return true;
   }
-  const auto& scripts = gShMirror.scripts->get();
-  MOZ_RELEASE_ASSERT(scripts.length() == gShMirror.offsets->size());
+  const auto& scripts = gSelfHosted->scripts.get();
+  MOZ_RELEASE_ASSERT(scripts.length() == gSelfHosted->offsets.size());
   for (size_t i = 0; i < scripts.length(); i++) {
-    uint32_t off = (*gShMirror.offsets)[i];
-    MOZ_RELEASE_ASSERT(off + 4 <= gShMirror.bytes->size());
     uint32_t addr = uint32_t(reinterpret_cast<uintptr_t>(scripts[i]));
-    memcpy(gShMirror.bytes->data() + off, &addr, sizeof(addr));
+    memcpy(&gSelfHosted->bytes[gSelfHosted->offsets[i]], &addr, sizeof(addr));
   }
   return true;
 }

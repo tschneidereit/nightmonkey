@@ -664,6 +664,9 @@ binding is not kept alive), saves it into the generator as baseline's
   the frame (`gen_restore`), pushes `[sent value, generator, resume
   kind]` and enters the root. An index with no root (a yield in catch
   code) goes to baseline's dispatch with the descriptor untouched.
+- `EnterNightResume` handles a pending interrupt after the body returns.
+  While one is pending, `night_runtime_gen_next_stage` returns 0 and no await
+  is skipped, so a loop of yields or awaits gets there.
 - A resume's path re-enters its loop at the header past the preheader.
   The validator allows that for blocks a `Resume` root reaches, and the
   loop passes leave such loops alone.
@@ -725,7 +728,10 @@ number of copies can be exponential in the number of loops.
   proves its script (§3, §4.3, a known closure) needs no guard.
 - **Context.** A callee build depends on the closures the call passes
   for its formals, the construction state or proven layout of its
-  `this`, and where it is inlined (`callee_ctx`). A caller keeps its
+  `this`, and where it is inlined (`callee_ctx`). If the callee has a
+  loop, the call checks these closures' scripts once, before
+  `inline.enter` (`check_closures`), and the types of the formals prove
+  them in the loop. A miss runs the ordinary call. A caller keeps its
   `Obj` facts across a splice in which every kill exits; a callee with a
   fence demotes them.
 - **Admission** (`admit`), in order:
@@ -733,15 +739,33 @@ number of copies can be exponential in the number of loops.
   - `MAX_INLINE_SITES` (8) spliced targets per function, nested ones
     included, counted depth-first;
   - no splicing into a function that uses `arguments` (other than
-    forwards that elide it), mapped formals or actuals, nor at a site in
-    a catch or finally range;
+    forwards that elide it), mapped formals or, unless it is a
+    self-hosted builtin, actuals, nor at a site in a catch or finally
+    range;
   - fuel: past 25,000 MIR instructions only callees of at most 160
     bytes, up to 60,000;
   - at most `MAX_INLINE_TARGETS` (4) targets; a target's bytecode at
     most 150 bytes, 200 in a loop, or 500 at a polymorphic site;
   - no loop-bearing callee under a loop;
+  - an array builtin (below) may have up to `INLINE_MAX_BYTECODE` bytes,
+    and a loop under one loop of the caller (`MAX_BUILTIN_NEST`);
   - for a construct, one target whose transitive cost
     (`splice_closure_cost`) is at most `CONSTRUCT_CLOSURE_CAP`.
+- **Array builtins.** The analysis doesn't resolve self-hosted callees.
+  If a call passes a known closure, the name of the property the callee
+  was read from predicts it (`array_builtin`): `a.map(x => …)` inlines
+  `Array.prototype.map`, and the closure into it. For `forEach`, the
+  analysis may have seen a map or a set (`coll_callback_sites`). The
+  script guard covers a wrong prediction. In self-hosted code,
+  `intrinsic_call` folds `ToObject`, `ToLength` and `IsCallable` for the
+  usual operands, and calls native intrinsics without classifying them
+  (`call.intrinsic`).
+- **Elements read early.** `if (k in O)` before a read of `O[k]` loads the
+  element (`in_elem`), and the read uses it (`elem_or_get`). In
+  `Map.prototype.forEach`, `table.next` returns the key and value of an
+  entry, which the function otherwise reads from an array that the
+  intrinsic fills. If they fail, they pass on a hole in place of the
+  value, and the read runs as usual.
 - **Constructs.** `new F(…)` of a site's one constructor checks that the
   callee is that script's function and a constructor (`fn.is_ctor`),
   makes `this` (§2.3) and splices the body. The result is the body's
@@ -845,8 +869,8 @@ anything observable; those that can throw have `err`.
   `global.object`, `global.lexical`, `env.current`, `env.parent`,
   `env.load`, `env.store`, `env.set`, `env.pop`, `env.callee`.
 - **Frames, arguments, iteration:** `frame.store`, `frame.callee`,
-  `frame.new_target`, `inline.enter`, `args.*`, `iter.*`.
-- **Calls (T):** `call`, `call.iter`, `call.eval`, `construct`,
+  `frame.new_target`, `inline.enter`, `args.*`, `iter.*`, `table.next`.
+- **Calls (T):** `call`, `call.iter`, `call.intrinsic`, `call.eval`, `construct`,
   `js.apply_fwd`. A call of a proven script goes to its body with no
   classify (`js_call_proven`); others classify the callee, with direct
   arms for likely targets.
@@ -938,6 +962,13 @@ the helper. Those whose correctness rests on an invariant:
   shared probe (`night_ic_get`), then the miss helper, which fills the
   ways. Rows may hold a proven absence. A primitive receiver is keyed by
   a pseudo shape, and own-property tests have rows of their own.
+- *Builtin getters* of sizes and flags (`map.size`, `view.byteLength`,
+  `regexp.global`) read a word of the receiver. The runtime finds the engine's
+  own getter on a prototype and records the shapes of the receiver and of that
+  prototype in the site (`BuiltinGetRow`). It doesn't record a prototype on which
+  a getter was changed before, because another change might not change its shape.
+  Views of resizable buffers and the `DataView`s of detached ones take the
+  runtime.
 - *Property adds* replay a transition row (`set_ic_trans`): the old
   shape and every recorded prototype hop must match, and the add must
   not falsify a class-word bit. A CLOSED receiver goes to the helper.
@@ -955,6 +986,23 @@ the helper. Those whose correctness rests on an invariant:
   elements on the object or its prototypes, and the recorded prototype
   shapes still hold. The iterator is linked into the compartment's
   active list, and a nursery object gets the whole-cell barrier.
+- *Iterator steps.* `iter.step` replaces the call of `next` in a `for-of`
+  loop or a spread, and the reads of the result's `done` and `value`
+  (`layout::iter_steps`), for the engine's Array, Map, Set and String
+  iterators. An Array iterator over an array's values or entries is
+  advanced inline (`array_iter_step`) if its shape and `next` are the ones
+  the runtime armed. So are Map and Set iterators (`table_iter_step`),
+  unless the entry after the next one is deleted. The arrays `[key,
+  value]` are allocated inline too. Everything else fails to the call:
+  other iterators, a hole, and the end of the iteration. `iter.start`
+  creates the iterator in place of `iterable[Symbol.iterator]()`
+  (`layout::iter_starts`) if the iterable is an Array, Map, Set or
+  arguments object and the method is the engine's. Both fail while an
+  interrupt is pending. Its callback can run script, so only the call that
+  follows can handle it.
+- *Array destructuring* (`iter.optimizable`) tests inline that the value
+  is a packed array of the realm's plain array shape and that the realm's
+  array iteration is unmodified (`check_packed_array`).
 - *Regexps in string methods.* The bodies of the self-hosted
   `String.prototype.replace`, `match` and `split`, in both tiers, first call
   `night_runtime_regexp_builtin`. It runs the whole method if the string is

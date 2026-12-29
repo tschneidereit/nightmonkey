@@ -362,10 +362,12 @@ baseline: running user code is baseline's.
 
 | op | does | `fail` | effects (clean edge) |
 |---|---|---|---|
-| `getprop.data` | own or prototype data property, absence, pure builtin lengths | getter, proxy, resolve hook, null/undefined | reads `Field{name}` of any class, `Global` of that name, for `length`/`byteLength` the array and typed-array lengths |
+| `getprop.data` | own or prototype data property, absence, pure builtin sizes and flags | getter, proxy, resolve hook, null/undefined | reads `Field{name}` of any class, `Global` of that name, for `length`/`byteLength` the array and typed-array lengths |
 | `setprop.data` | overwrite of a writable data property, add with nothing on the chain, writable array length | setter, read-only, non-extensible, the global, an object Watchtower watches | writes `Field{name}` of any class; for `length`, lengths and elements |
 | `getelem.data` | elements (dense, typed arrays, arguments, string chars), names by primitive keys, absence | getter, proxy, resolve hook, object key, null/undefined | reads anything, writes nothing |
 | `setelem.data` | with an int32 key: element overwrite, append, sparse add, a number to a typed array | setter or read-only element, frozen, non-extensible, arguments, a value needing conversion | writes elements, array lengths, typed-array data |
+| `iter.start` | a new iterator over an Array, Map, Set or arguments object (MIR.md §9) | any other iterable, or a modified iteration (the edge goes to the ops themselves) | reads anything |
+| `iter.step` | one step of a built-in iterator (MIR.md §9) | another iterator or `next`, a hole, a detached buffer, the end (the edge goes to the call, not to an exit) | reads anything, writes only the iterator's reserved slots, which no region has |
 | `prim.*` | arithmetic and compares on primitives, and on objects whose conversion is Object.prototype's own (a pure runtime check) | an object with its own conversion | none (may GC) |
 | `js.box_this` | the global `this`, or a primitive's wrapper | (none) | an allocation |
 

@@ -138,6 +138,7 @@ static_assert(ObjectElements::offsetOfCapacity() == -8,
               "ELEMENTS_CAPACITY_BACK");
 static_assert(ObjectElements::offsetOfLength() == -4, "ELEMENTS_LENGTH_BACK");
 static_assert(ObjectElements::FROZEN == 0x40, "ELEMENTS_FROZEN_FLAG");
+static_assert(ObjectElements::NON_PACKED == 0x80, "ELEMENTS_NON_PACKED_FLAG");
 
 // --- Nursery and the write barriers ---------------------------------------
 //
@@ -170,6 +171,24 @@ static_assert(MapObject::offsetOfHashShift() == 56, "MAP_HASH_SHIFT_OFFSET");
 static_assert(MapObject::Table::offsetOfEntryKey() == 0, "MAP_ENTRY_KEY_OFFSET");
 static_assert(MapObject::Table::Entry::offsetOfValue() == 8, "MAP_ENTRY_VALUE_OFFSET");
 static_assert(MapObject::Table::offsetOfImplDataChain() == 16, "MAP_ENTRY_CHAIN_OFFSET");
+// The compiled step of a Map or Set iterator reads the entry at its index, and
+// that the next one isn't deleted (its key isn't a magic value).
+static_assert(MapObject::offsetOfData() == 24 && SetObject::offsetOfData() == 24,
+              "TABLE_DATA_OFFSET");
+static_assert(MapObject::offsetOfDataLength() == 32 &&
+                  SetObject::offsetOfDataLength() == 32,
+              "TABLE_DATA_LENGTH_OFFSET");
+static_assert(MapObject::Table::sizeofImplData() == 24, "MAP_ENTRY_BYTES");
+static_assert(SetObject::Table::sizeofImplData() == 16, "SET_ENTRY_BYTES");
+static_assert(MapObject::Table::offsetOfImplDataElement() == 0 &&
+                  SetObject::Table::offsetOfImplDataElement() == 0 &&
+                  SetObject::Table::offsetOfEntryKey() == 0,
+              "a table entry starts with its key");
+static_assert(TableIteratorObject::TargetSlot == 0 &&
+                  TableIteratorObject::KindSlot == 1 &&
+                  TableIteratorObject::IndexSlot == 2 &&
+                  TableIteratorObject::CountSlot == 3,
+              "table_iter_step's slots");
 static_assert(NormalAtom::offsetOfHash() == 20, "ATOM_HASH_OFFSET");
 static_assert(FatInlineAtom::offsetOfHash() == 28, "FAT_ATOM_HASH_OFFSET");
 static_assert(js::StringFlags::FAT_INLINE_MASK == 0xC0, "STRING_FAT_INLINE_MASK");
@@ -288,6 +307,8 @@ static_assert(JS::shadow::String::LATIN1_CHARS_BIT == (1u << 10),
 // compiler/src/wasm/mir/lower.rs, where the loads are emitted. A construct row opens with an
 // alloc row, so NightFillAllocCellObject fills it unchanged.
 static_assert(sizeof(NightAllocCell) == 20, "ALLOC_CELL fields");
+static_assert(sizeof(NightArrayAllocCell) == js::night::Night_strlitPairCellBytes,
+              "the cell for `[key, value]` arrays is NightArrayAllocCell");
 static_assert(sizeof(NightLiteralCell) == js::night::Night_allocCellBytes,
               "ALLOC_CELL_BYTES");
 static_assert(sizeof(NightConstructCell) <= js::night::Night_constructCellBytes,

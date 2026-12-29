@@ -379,12 +379,17 @@ pub struct LikelyFacts {
     /// read/store arm (clasp guard + kind-specific access); a wrong prediction
     /// just misses to the generic helper, never a correctness issue.
     pub ta_elem_sites: HashMap<Site, TaKind>,
+    /// The calls of a method that passes values to a callback (`forEach`) on a
+    /// collection: whether it is a map, else a set.
+    pub coll_callback_sites: HashMap<Site, bool>,
     /// Elem sites that get the polymorphic TA arm (shared in-module helper):
     /// every elem site in a bundle that references a typed-array constructor
     /// (natives like `subarray()` hand TAs to sites the class analysis tags
     /// non-TA, so per-class gating loses them); Empty for TA-free bundles,
     /// where the arm's cold call would lengthen hot dense-loop live ranges.
     pub elem_poly_sites: HashSet<Site>,
+    /// Whether the program refers to a typed-array constructor.
+    pub typed_arrays: bool,
     /// Per-read-site VALUE class range, in the emitted layout-key space:
     /// the object this site loads is likely of a class in [lo, hi]. The
     /// consumer attaches it as an ADVISORY `likely_cls` on the result --

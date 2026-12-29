@@ -24,6 +24,7 @@
   NIGHT_RUNTIME_HELPER(night_runtime_call)                        \
   NIGHT_RUNTIME_HELPER(night_runtime_call_iter)                   \
   NIGHT_RUNTIME_HELPER(night_runtime_native_dispatch)             \
+  NIGHT_RUNTIME_HELPER(night_runtime_call_intrinsic)              \
   NIGHT_RUNTIME_HELPER(night_runtime_apply_fwd)                   \
   NIGHT_RUNTIME_HELPER(night_runtime_construct)                   \
   NIGHT_RUNTIME_HELPER(night_runtime_set_property)                \
@@ -160,6 +161,7 @@
   NIGHT_RUNTIME_HELPER(night_runtime_fmod)                        \
   NIGHT_RUNTIME_HELPER(night_runtime_create_this)                 \
   NIGHT_RUNTIME_HELPER(night_runtime_rest)                        \
+  NIGHT_RUNTIME_HELPER(night_runtime_array_append)                \
   NIGHT_RUNTIME_HELPER(night_runtime_implicit_this)               \
   NIGHT_RUNTIME_HELPER(night_runtime_check_this_reinit)           \
   NIGHT_RUNTIME_HELPER(night_runtime_check_return)                \
@@ -177,6 +179,8 @@
   NIGHT_RUNTIME_HELPER(night_runtime_set_prop_pure)               \
   NIGHT_RUNTIME_HELPER(night_runtime_to_primitive_pure)           \
   NIGHT_RUNTIME_HELPER(night_runtime_get_elem_pure)               \
+  NIGHT_RUNTIME_HELPER(night_runtime_iter_start)                  \
+  NIGHT_RUNTIME_HELPER(night_runtime_iter_step)                   \
   NIGHT_RUNTIME_HELPER(night_runtime_set_elem_pure)               \
   NIGHT_RUNTIME_HELPER(night_runtime_new_this)                    \
   NIGHT_RUNTIME_HELPER(night_runtime_new_this_init)               \

@@ -61,8 +61,10 @@
 #include "runtime/NightHelperList.h"  // js::night::kNightHelpers (compile check)
 #include "runtime/NightInlineCaches.h"  // js::night::NightPopulate* (IC populate)
 #include "runtime/NightInlineHeap.h"  // js::night::NightAllocCell, the barriers
+#include "runtime/NightIterators.h"  // js::night::CallIteratorBuiltin
 #include "runtime/NightOps.h"  // js::night::Night* (bytecode-op engine half)
 #include "runtime/NightOpsInterp.h"  // js::night::NightDirectEval (baseline)
+#include "builtin/DataViewObject.h"    // js::DataViewObject (builtin getters)
 #include "builtin/MapObject.h"         // MapObject::class_ (the inline map get)
 #include "builtin/WeakMapObject.h"
 #include "runtime/NightRegionShape.h"   // Night_* region shape constants
@@ -236,6 +238,10 @@ struct NightNameTables {
   }
 };
 static NightNameTables& RtNames(JSContext* cx);
+struct CopyRow;
+static CopyRow& CopyRowFor(JSContext* cx, uint32_t target, uint32_t source,
+                           uint32_t excluded, uint32_t word);
+static void PurgeCopyRows(JSContext* cx);
 
 // The pristine engine functions the compiled module's identity cells are
 // armed from. Each is a `PersistentRootedValue` because the cells hold raw
@@ -514,6 +520,20 @@ double night_runtime_math_unary(uint32_t kind, double x) {
 double night_runtime_math_pow(double x, double y) { return js::ecmaPow(x, y); }
 
 double night_runtime_fmod(double x, double y) { return js::NumberMod(x, y); }
+
+// See Night_strlitArrayIterShapeOff and Night_strlitArrayShapeOff.
+static void DisarmArrayIteration(JSContext* cx) {
+  uint32_t base = RtState(cx).strLitBase;
+  *LinMem<uint32_t>(base + js::night::Night_strlitArrayIterShapeOff) = 0;
+  *LinMem<uint32_t>(base + js::night::Night_strlitArrayIterNextOff) = 0;
+  *LinMem<uint32_t>(base + js::night::Night_strlitArrayShapeOff) = 0;
+  *LinMem<uint32_t>(base + js::night::Night_strlitMapIterShapeOff) = 0;
+  *LinMem<uint32_t>(base + js::night::Night_strlitMapIterNextOff) = 0;
+  *LinMem<uint32_t>(base + js::night::Night_strlitSetIterShapeOff) = 0;
+  *LinMem<uint32_t>(base + js::night::Night_strlitSetIterNextOff) = 0;
+  memset(LinMem<uint8_t>(base + js::night::Night_strlitPairCellOff), 0,
+         js::night::Night_strlitPairCellBytes);
+}
 
 static void RearmBuiltinCells() {
   JSContext* cx = CurrentNightContext();
@@ -1147,8 +1167,8 @@ void night_runtime_print(JSContext* cx, uint64_t val) {
 }
 
 #ifdef ENABLE_JS_NIGHTMONKEY
-// "@@name" -> well-known-symbol property key (the few the selfhosted
-// allowlist uses).
+// "@@name" -> well-known-symbol property key (the few that the list of
+// self-hosted builtins uses).
 static bool ResolveWellKnownSymbolId(JSContext* cx, const std::string& name,
                                      JS::MutableHandleId id) {
   static const struct {
@@ -1158,6 +1178,7 @@ static bool ResolveWellKnownSymbolId(JSContext* cx, const std::string& name,
       {"replace", JS::SymbolCode::replace},
       {"split", JS::SymbolCode::split},
       {"match", JS::SymbolCode::match},
+      {"matchAll", JS::SymbolCode::matchAll},
       {"search", JS::SymbolCode::search},
       {"iterator", JS::SymbolCode::iterator},
   };
@@ -1918,6 +1939,10 @@ bool night_runtime_install_env(JSContext* cx,
                         js::night::Night_strlitGchainAddrOff) =
           static_cast<uint32_t>(reinterpret_cast<uintptr_t>(RtGChain(cx)));
       StampEpoch(cx) = RtState(cx).earlyStampEpoch;
+      *LinMem<uint32_t>(RtState(cx).strLitBase +
+                        js::night::Night_strlitInterruptAddrOff) =
+          static_cast<uint32_t>(
+              reinterpret_cast<uintptr_t>(cx->addressOfInterruptBits()));
       // The compartment's active-iterator list, which a for-in started in
       // compiled code joins (as the JIT's registerIterator, whose IC embeds
       // the same address).
@@ -1941,6 +1966,16 @@ bool night_runtime_install_env(JSContext* cx,
             static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&aot.regexLeaf));
         *LinMem<uint32_t>(RtState(cx).strLitBase +
                           js::night::Night_strlitRegExpShapeOff) = 0;
+        DisarmArrayIteration(cx);
+        *LinMem<uint32_t>(RtState(cx).strLitBase +
+                          js::night::Night_strlitGetIterFuseAddrOff) =
+            static_cast<uint32_t>(reinterpret_cast<uintptr_t>(
+                cx->realm()->realmFuses.optimizeGetIteratorFuse.fuseRef()));
+        *LinMem<uint32_t>(RtState(cx).strLitBase +
+                          js::night::Night_strlitGetIterBytecodeFuseAddrOff) =
+            static_cast<uint32_t>(reinterpret_cast<uintptr_t>(
+                cx->realm()
+                    ->realmFuses.optimizeGetIteratorBytecodeFuse.fuseRef()));
         *LinMem<uint32_t>(RtState(cx).strLitBase +
                           js::night::Night_strlitElemAddOff) =
             static_cast<uint32_t>(reinterpret_cast<uintptr_t>(aot.elemAdd));
@@ -2667,6 +2702,168 @@ static bool PristineGetterIs(JSObject* obj, JS::HandleId id,
   }
 }
 
+// A read of a builtin accessor property whose getter only reads a word of the
+// receiver: the receiver's shape, the prototype that has the accessor and its
+// shape, and what to do with the word. Compiled get sites of such names replay it
+// from the place of the add-transition row, which only set sites use. Zeroed with
+// the inline caches. The low word of the receiver's slot at `offset` is a size, to
+// be shifted by `arg`, or flags, of which `arg` is one. The getter's value may
+// differ, and the row doesn't apply, if the word at `check` is 0.
+struct BuiltinGetRow {
+  uint32_t shape;
+  uint32_t holder;
+  uint32_t holderShape;
+  uint32_t offset;
+  uint32_t arg;
+  uint32_t check;
+};
+
+// The accessor property `id` of `obj`, a function of the engine that is known to
+// JIT code, and the object that has it, if a change of what the lookup finds
+// changes the shape of one of the two. A getter changed before may change again
+// without a change of the shape.
+static mozilla::Maybe<js::jit::InlinableNative> FindBuiltinGetter(
+    js::NativeObject* obj, JS::PropertyKey id, js::NativeObject** holder) {
+  js::NativeObject* nobj = obj;
+  mozilla::Maybe<js::PropertyInfo> prop;
+  while ((prop = nobj->lookupPure(id)).isNothing()) {
+    JSObject* proto =
+        nobj->hasStaticPrototype() ? nobj->staticPrototype() : nullptr;
+    if (!proto || !proto->is<js::NativeObject>() ||
+        proto->hasInvalidatedTeleporting()) {
+      return mozilla::Nothing();
+    }
+    nobj = &proto->as<js::NativeObject>();
+  }
+  if (nobj == obj || !prop->isAccessorProperty() ||
+      nobj->hadGetterSetterChange() || js::gc::IsInsideNursery(nobj)) {
+    return mozilla::Nothing();
+  }
+  JSObject* getter = nobj->getGetter(*prop);
+  if (!getter || !getter->is<JSFunction>()) {
+    return mozilla::Nothing();
+  }
+  JSFunction* fun = &getter->as<JSFunction>();
+  if (!fun->isNativeFun() || !fun->hasJitInfo() ||
+      fun->jitInfo()->type() != JSJitInfo::InlinableNative) {
+    return mozilla::Nothing();
+  }
+  *holder = nobj;
+  return mozilla::Some(fun->jitInfo()->inlinableNative);
+}
+
+// The flag that `native`, the getter of a property of RegExp.prototype, reads.
+static uint32_t RegExpFlagOf(js::jit::InlinableNative native) {
+  using js::jit::InlinableNative;
+  switch (native) {
+    case InlinableNative::RegExpDotAll:
+      return JS::RegExpFlag::DotAll;
+    case InlinableNative::RegExpGlobal:
+      return JS::RegExpFlag::Global;
+    case InlinableNative::RegExpHasIndices:
+      return JS::RegExpFlag::HasIndices;
+    case InlinableNative::RegExpIgnoreCase:
+      return JS::RegExpFlag::IgnoreCase;
+    case InlinableNative::RegExpMultiline:
+      return JS::RegExpFlag::Multiline;
+    case InlinableNative::RegExpSticky:
+      return JS::RegExpFlag::Sticky;
+    case InlinableNative::RegExpUnicode:
+      return JS::RegExpFlag::Unicode;
+    case InlinableNative::RegExpUnicodeSets:
+      return JS::RegExpFlag::UnicodeSets;
+    default:
+      return 0;
+  }
+}
+
+// `v.id`, if it is a builtin accessor property as `BuiltinGetRow` describes, with
+// the engine's getter. Fills the row of the site `cacheIdx`. Leaf.
+static bool BuiltinGetterRead(JSContext* cx, JS::Value v, JS::HandleId id,
+                              uint32_t cacheIdx, JS::Value* out) {
+  using js::jit::InlinableNative;
+  if (!v.isObject() || !id.isAtom()) {
+    return false;
+  }
+  JSObject* obj = &v.toObject();
+  const bool isMap = obj->is<js::MapObject>();
+  const bool isSet = obj->is<js::SetObject>();
+  const bool isView = obj->is<js::TypedArrayObject>();
+  const bool isDataView = obj->is<js::DataViewObject>();
+  const bool isBuffer = obj->is<js::FixedLengthArrayBufferObject>();
+  const bool isRegExp = obj->is<js::RegExpObject>();
+  if (!isMap && !isSet && !isView && !isDataView && !isBuffer && !isRegExp) {
+    return false;
+  }
+  js::NativeObject* nobj = &obj->as<js::NativeObject>();
+  js::NativeObject* holder;
+  auto native = FindBuiltinGetter(nobj, id, &holder);
+  if (native.isNothing()) {
+    return false;
+  }
+  BuiltinGetRow row{js::night::NightObjectShape(obj),
+                    uint32_t(reinterpret_cast<uintptr_t>(holder)),
+                    js::night::NightObjectShape(holder),
+                    0,
+                    0,
+                    // The shape, which is never 0.
+                    0};
+  if (isRegExp) {
+    row.arg = RegExpFlagOf(*native);
+    row.offset = js::RegExpObject::offsetOfFlags();
+    if (!row.arg) {
+      return false;
+    }
+    *out = JS::BooleanValue(*LinMem<uint32_t>(uint32_t(v.asRawBits()) +
+                                              row.offset) &
+                            row.arg);
+  } else {
+    if ((isMap && *native == InlinableNative::MapSize) ||
+        (isSet && *native == InlinableNative::SetSize)) {
+      row.offset = js::OrderedHashMapObject::offsetOfLiveCount();
+    } else if (isView && *native == InlinableNative::TypedArrayLength) {
+      row.offset = js::ArrayBufferViewObject::lengthOffset();
+    } else if (isView && *native == InlinableNative::TypedArrayByteLength) {
+      row.offset = js::ArrayBufferViewObject::lengthOffset();
+      row.arg = std::countr_zero(
+          uint32_t(obj->as<js::TypedArrayObject>().bytesPerElement()));
+    } else if (isView && *native == InlinableNative::TypedArrayByteOffset) {
+      row.offset = js::ArrayBufferViewObject::byteOffsetOffset();
+    } else if (isDataView && *native == InlinableNative::DataViewByteLength) {
+      row.offset = js::ArrayBufferViewObject::lengthOffset();
+      row.check = js::ArrayBufferViewObject::dataOffset();
+    } else if (isDataView && *native == InlinableNative::DataViewByteOffset) {
+      row.offset = js::ArrayBufferViewObject::byteOffsetOffset();
+      row.check = js::ArrayBufferViewObject::dataOffset();
+    } else if (isBuffer && *native == InlinableNative::ArrayBufferByteLength) {
+      row.offset = js::ArrayBufferObject::offsetOfByteLengthSlot();
+    } else {
+      return false;
+    }
+    // Views of resizable buffers compute their size, and the getters of a
+    // DataView throw if its buffer is detached: these take the getter.
+    uint32_t base = uint32_t(v.asRawBits());
+    if ((isView && !obj->is<js::FixedLengthTypedArrayObject>()) ||
+        (isDataView && !obj->is<js::FixedLengthDataViewObject>()) ||
+        !*LinMem<uint32_t>(base + row.check)) {
+      return false;
+    }
+    uint64_t size = uint64_t(*LinMem<uint32_t>(base + row.offset)) << row.arg;
+    *out = size <= uint64_t(INT32_MAX) ? JS::Int32Value(int32_t(size))
+                                       : JS::DoubleValue(double(size));
+  }
+  if (cacheIdx != kNoCacheIdx) {
+    static_assert(sizeof(BuiltinGetRow) <= js::night::Night_inlineIcTransBytes);
+    auto* site = reinterpret_cast<BuiltinGetRow*>(InlineTransRow(cx, cacheIdx));
+    // The shape arms the row.
+    site->shape = 0;
+    row.shape = 0;
+    *site = row;
+    site->shape = js::night::NightObjectShape(obj);
+  }
+  return true;
+}
+
 // The `length`/`byteLength` reads the IC cannot cache, as the pure reads
 // they are: a string value's, an array's (a custom data property), an
 // unmodified arguments object's (reified on demand), and the typed-array
@@ -2819,7 +3016,8 @@ uint64_t night_runtime_get_prop_pure(JSContext* cx, uint64_t recv,
   }
   JS::Value rv = JS::Value::fromRawBits(recv);
   JS::Value out;
-  if (PureLengthRead(cx, rv, id, &out)) {
+  if (BuiltinGetterRead(cx, rv, id, cacheIdx, &out) ||
+      PureLengthRead(cx, rv, id, &out)) {
     return out.asRawBits();
   }
   if (rv.isObject()) {
@@ -2924,7 +3122,9 @@ uint32_t night_runtime_get_prop_ic_miss(JSContext* cx, uint32_t top,
   JS::HandleId id = AtomIdChecked(cx, atomId);
   {
     JS::Value out;
-    if (PureLengthRead(cx, JS::Value::fromRawBits(recv), id, &out)) {
+    if (BuiltinGetterRead(cx, JS::Value::fromRawBits(recv), id, cacheIdx,
+                          &out) ||
+        PureLengthRead(cx, JS::Value::fromRawBits(recv), id, &out)) {
       WriteNightOut(top, out.asRawBits());
       return kMissClean;
     }
@@ -3102,6 +3302,99 @@ static bool DemotedForMir(uint32_t before, uint32_t after) {
           ((before & 0xFFFF) != 0 && (after & 0xFFFF) == 0));
 }
 
+// Let compiled code advance Array, Map and Set iterators like `iter`, whose
+// `next` is the engine's (Night_strlitArrayIterShapeOff).
+static void ArmIterStep(JSContext* cx, JSObject* next, JSObject* iter) {
+  uint32_t base = RtState(cx).strLitBase;
+  if (!base || js::gc::IsInsideNursery(next)) {
+    return;
+  }
+  uint32_t shapeOff;
+  uint32_t nextOff;
+  // The compiled step finds the reserved slots in the object. An Array
+  // iterator has a target, a next index and an item kind.
+  uint32_t slots = js::TableIteratorObject::SlotCount;
+  if (iter->is<js::ArrayIteratorObject>()) {
+    shapeOff = js::night::Night_strlitArrayIterShapeOff;
+    nextOff = js::night::Night_strlitArrayIterNextOff;
+    slots = 3;
+  } else if (iter->is<js::MapIteratorObject>()) {
+    shapeOff = js::night::Night_strlitMapIterShapeOff;
+    nextOff = js::night::Night_strlitMapIterNextOff;
+  } else if (iter->is<js::SetIteratorObject>()) {
+    shapeOff = js::night::Night_strlitSetIterShapeOff;
+    nextOff = js::night::Night_strlitSetIterNextOff;
+  } else {
+    return;
+  }
+  if (iter->as<js::NativeObject>().numFixedSlots() < slots) {
+    return;
+  }
+  *LinMem<uint32_t>(base + shapeOff) =
+      uint32_t(reinterpret_cast<uintptr_t>(iter->shape()));
+  *LinMem<uint32_t>(base + nextOff) =
+      uint32_t(reinterpret_cast<uintptr_t>(next));
+}
+
+uint32_t night_runtime_iter_start(JSContext* cx, uint32_t top,
+                                  uint64_t iterable) {
+  JS::Value v = JS::Value::fromRawBits(iterable);
+  if (!v.isObject() || cx->hasAnyPendingInterrupt()) {
+    return 0;
+  }
+  SetNightTop(cx, top);
+  JS::RootedObject obj(cx, &v.toObject());
+  JS::RootedObject iter(cx);
+  if (!js::night::NewBuiltinIterator(cx, obj, &iter)) {
+    return 2;
+  }
+  if (!iter) {
+    return 0;
+  }
+  WriteNightOut(top, JS::ObjectValue(*iter).asRawBits());
+  return 1;
+}
+
+// The cell through which compiled code allocates the arrays `[key, value]` of
+// iterators, if it isn't filled yet.
+static js::night::NightArrayAllocCell* EmptyPairCell(JSContext* cx) {
+  uint32_t base = RtState(cx).strLitBase;
+  if (!base || !RtState(cx).nurseryInlineOK) {
+    return nullptr;
+  }
+  auto* cell = LinMem<js::night::NightArrayAllocCell>(
+      base + js::night::Night_strlitPairCellOff);
+  return cell->alloc.shape ? nullptr : cell;
+}
+
+uint32_t night_runtime_iter_step(JSContext* cx, uint32_t top, uint64_t next,
+                                 uint64_t iter) {
+  // The callback of an interrupt can run script, so only the call of `next` can
+  // handle one.
+  if (cx->hasAnyPendingInterrupt()) {
+    return 0;
+  }
+  SetNightTop(cx, top);
+  JS::RootedValue value(cx);
+  JS::RootedValue nextv(cx, JS::Value::fromRawBits(next));
+  JS::RootedValue iterv(cx, JS::Value::fromRawBits(iter));
+  switch (js::night::BuiltinIteratorStep(cx, nextv, iterv, &value,
+                                         EmptyPairCell(cx))) {
+    case js::night::IterStep::Value:
+      ArmIterStep(cx, &nextv.toObject(), &iterv.toObject());
+      WriteNightOut(top, value.get().asRawBits());
+      return 1;
+    case js::night::IterStep::Error:
+      return 2;
+    // Calling `next` on a finished iterator returns the result object.
+    case js::night::IterStep::Done:
+      return 3;
+    case js::night::IterStep::Miss:
+      break;
+  }
+  return 0;
+}
+
 uint32_t night_runtime_get_elem_pure(JSContext* cx, uint32_t top,
                                      uint64_t recv, uint64_t key) {
   SetNightTop(cx, top);
@@ -3221,6 +3514,7 @@ uint32_t night_runtime_set_elem_pure(JSContext* cx, uint32_t top,
       js::Watchtower::watchesPropertyValueChange(nobj)) {
     return 0;
   }
+  bool add = false;
   if (nobj->is<js::TypedArrayObject>()) {
     // A number to a number array (an out-of-range index is ignored).
     if (!v.isNumber() ||
@@ -3244,6 +3538,7 @@ uint32_t night_runtime_set_elem_pure(JSContext* cx, uint32_t top,
     } else if (prop.isFound()) {
       return 0;
     } else {
+      add = true;
       // An add: nothing on the chain to run or refuse it (an array's
       // addProperty hook is the engine's own length bookkeeping).
       if (!nobj->isExtensible() ||
@@ -3282,6 +3577,15 @@ uint32_t night_runtime_set_elem_pure(JSContext* cx, uint32_t top,
   if (!result.ok()) {
     // Nothing the checks above let through refuses; be exact anyway.
     return 0;
+  }
+  // Without a row for the shape, compiled code calls this for every append.
+  js::NativeObject* no = &obj->as<js::NativeObject>();
+  bool plainAppend = no->is<js::ArrayObject>()
+                         ? no->as<js::ArrayObject>().lengthIsWritable()
+                         : !no->getClass()->cOps;
+  if (add && plainAppend && RtEnv(cx).appendCachePtr &&
+      no->containsDenseElement(kv.toInt32()) && NoExtraIndexedFast(cx, no)) {
+    PrimeAppendRow(cx, no);
   }
   return DemotedForMir(before, obj->externalWord()) ? 2 : 1;
 }
@@ -3588,6 +3892,12 @@ uint32_t night_runtime_elem_grow(JSContext* cx, uint32_t top, uint64_t recv,
   obj->initDenseElement(idx, v);
   if (isArray && idx >= obj->as<js::ArrayObject>().length()) {
     obj->as<js::ArrayObject>().setLength(cx, idx + 1);
+  }
+  // Without a row for the shape, compiled code calls this for every append.
+  bool plainAppend = isArray ? obj->as<js::ArrayObject>().lengthIsWritable()
+                             : !obj->getClass()->cOps;
+  if (plainAppend && RtEnv(cx).appendCachePtr) {
+    PrimeAppendRow(cx, obj);
   }
   WriteNightOut(top, JS::ObjectValue(*obj).asRawBits());
   return 1;
@@ -4046,6 +4356,7 @@ static void NightPurgeMovableCaches() {
     ZeroRegion(RtEnv(cx).intrinsicCellsPtr, RtEnv(cx).intrinsicCellsLen);
   }
   js::night::NightPurgeAddMemo();
+  PurgeCopyRows(cx);
   // MIR's element-add arm's rows hold shape and prototype pointers.
   memset(js::night::NightData(cx).elemAdd, 0,
          sizeof(js::night::NightData(cx).elemAdd));
@@ -4054,6 +4365,7 @@ static void NightPurgeMovableCaches() {
   if (RtState(cx).strLitBase) {
     *LinMem<uint32_t>(RtState(cx).strLitBase +
                       js::night::Night_strlitRegExpShapeOff) = 0;
+    DisarmArrayIteration(cx);
     memset(js::night::NightData(cx).regexLeaf.rows, 0,
            sizeof(js::night::NightData(cx).regexLeaf.rows));
   }
@@ -4965,10 +5277,9 @@ bool night_runtime_init_elem(JSContext* cx, uint32_t top, uint64_t obj,
                         "night_runtime_init_elem: receiver is not an object");
     return false;
   }
-  // Dense fast arm (the InitElemArray/InitElemInc shape: int key appended to
-  // a preallocated array literal): mirror InitElemArrayOperation. The
-  // capacity/initlen/length guards route anything unusual (holes handled,
-  // sparse/overflow/frozen not) to the generic define. An array with sparse
+  // Dense fast arm: int key appended to an array (an array literal, or the
+  // result of a self-hosted `map` or `filter`). The guards route anything
+  // unusual (holes handled, sparse/frozen not) to the generic define. An array with sparse
   // indexed properties may already own this index as a shape property (a
   // species-constructed array with a non-writable element, redefined by
   // `DefineDataProperty`): appending a dense element beside it would leave
@@ -4980,15 +5291,28 @@ bool night_runtime_init_elem(JSContext* cx, uint32_t top, uint64_t obj,
     if (attrs == 0 && keyRaw.isInt32() && ro->is<js::ArrayObject>()) {
       js::ArrayObject* arr = &ro->as<js::ArrayObject>();
       int32_t i = keyRaw.toInt32();
-      if (i >= 0 && uint32_t(i) < arr->getDenseCapacity() &&
+      if (i >= 0 && i < INT32_MAX &&
           uint32_t(i) == arr->getDenseInitializedLength() &&
-          uint32_t(i) < arr->length() && arr->isExtensible() &&
-          !arr->isIndexed() && !arr->denseElementsAreFrozen()) {
+          (uint32_t(i) < arr->length() || arr->lengthIsWritable()) &&
+          arr->isExtensible() && !arr->isIndexed() &&
+          !arr->denseElementsAreFrozen()) {
+        // Growing the elements can't move `arr` or `val`.
+        if (!arr->ensureElements(cx, uint32_t(i) + 1)) {
+          return false;
+        }
         arr->setDenseInitializedLength(uint32_t(i) + 1);
         if (valRaw.isMagic(JS_ELEMENTS_HOLE)) {
           arr->initDenseElementHole(uint32_t(i));
         } else {
           arr->initDenseElement(uint32_t(i), valRaw);
+        }
+        if (uint32_t(i) >= arr->length()) {
+          arr->setLength(cx, uint32_t(i) + 1);
+        }
+        // The compiled append arm also serves sets, which consult the
+        // prototype chain.
+        if (RtEnv(cx).appendCachePtr && NoExtraIndexedFast(cx, arr)) {
+          PrimeAppendRow(cx, arr);
         }
         return true;
       }
@@ -6465,7 +6789,18 @@ uint64_t night_runtime_symbol(JSContext* cx, uint32_t code) {
 // the iterator-object dance. Reads realm fuses/shapes only (no GC, no throw),
 // hence a leaf returning the boolean directly.
 uint32_t night_runtime_optimize_get_iterator(JSContext* cx, uint64_t v) {
-  return js::OptimizeGetIterator(JS::Value::fromRawBits(v), cx) ? 1 : 0;
+  JS::Value val = JS::Value::fromRawBits(v);
+  if (!js::OptimizeGetIterator(val, cx)) {
+    return 0;
+  }
+  // Let compiled code answer for arrays of this shape.
+  js::Shape* shape = val.toObject().shape();
+  uint32_t base = RtState(cx).strLitBase;
+  if (base && shape == cx->global()->maybeArrayShapeWithDefaultProto()) {
+    *LinMem<uint32_t>(base + js::night::Night_strlitArrayShapeOff) =
+        uint32_t(reinterpret_cast<uintptr_t>(shape));
+  }
+  return 1;
 }
 
 // `CloseIter kind`: run IteratorClose on `iter` with the given `CompletionKind`
@@ -6557,6 +6892,36 @@ bool night_runtime_arguments_env(JSContext* cx, uint32_t top, uint32_t sp,
   return js::night::NightArgumentsEnv(
       cx, frame[0], reinterpret_cast<const JS::Value*>(frame + 2), argc, env,
       LinMem<uint64_t>(top));
+}
+
+bool night_runtime_array_append(JSContext* cx, uint32_t top, uint64_t arrBits,
+                                uint64_t nBits, uint64_t srcBits) {
+  SetNightTop(cx, top);
+  JS::Rooted<js::ArrayObject*> arr(
+      cx, &JS::Value::fromRawBits(arrBits).toObject().as<js::ArrayObject>());
+  JS::Rooted<js::ArrayObject*> src(
+      cx, &JS::Value::fromRawBits(srcBits).toObject().as<js::ArrayObject>());
+  uint32_t n = uint32_t(JS::Value::fromRawBits(nBits).toInt32());
+  uint32_t count = src->getDenseInitializedLength();
+  uint32_t end = n + count;
+  // The next spread or element stores its index as an int32.
+  if (end > uint32_t(INT32_MAX) || end < n) {
+    js::ReportAllocationOverflow(cx);
+    return false;
+  }
+  MOZ_RELEASE_ASSERT(arr->getDenseInitializedLength() == n && arr != src);
+  if (count) {
+    if (!arr->ensureElements(cx, end)) {
+      return false;
+    }
+    arr->setDenseInitializedLength(end);
+    arr->initDenseElementRange(n, src, count);
+    if (end > arr->length()) {
+      arr->setLength(cx, end);
+    }
+  }
+  WriteNightOut(top, JS::Int32Value(int32_t(end)).asRawBits());
+  return true;
 }
 
 // `Rest`: build the rest array from the actuals beyond the formal count.
@@ -7521,6 +7886,18 @@ bool night_runtime_call(JSContext* cx, uint32_t top, uint32_t sp,
         return true;
       }
     }
+    if (fun->isSelfHostedBuiltin() && argc == 0) {
+      JS::RootedValue rval(cx);
+      bool handled;
+      if (!js::night::CallIteratorBuiltin(cx, frame[0], frame[1], &rval,
+                                          &handled)) {
+        return false;
+      }
+      if (handled) {
+        WriteNightOut(top, rval.get().asRawBits());
+        return true;
+      }
+    }
     if (fun->isNativeFun()) {
       js::AutoCheckRecursionLimit recursion(cx);
       if (!recursion.check(cx)) {
@@ -7701,6 +8078,189 @@ bool night_runtime_native_dispatch(JSContext* cx, uint32_t top, uint32_t sp,
     if (!CallNative(cx, fun, native, argc, frame)) {
       return false;
     }
+  }
+  WriteNightOut(top, frame[0].asRawBits());
+  return true;
+}
+
+extern "C++" {
+
+// Where the properties of a plain object with the shape `source` go if they are
+// copied to one with the shape `target` and the class word `word`. The copy
+// depends on nothing else but the values, if `excluded` is the shape of the
+// object with the names to leave out, or 0. Rows hold raw shapes, so
+// `NightPurgeMovableCaches` clears them.
+struct CopyRow {
+  static constexpr uint32_t kMaxProps = 32;
+  uint32_t target;
+  uint32_t source;
+  uint32_t excluded;
+  uint32_t word;
+  uint32_t newShape;
+  uint32_t newWord;
+  uint32_t count;
+  struct {
+    uint8_t from;
+    uint8_t to;
+  } slots[kMaxProps];
+};
+static constexpr uint32_t kCopyRows = 256;
+
+// Whether all own properties of `obj` are in its shape, which is shared.
+static bool HasSharedNamedProps(const JS::Value& v) {
+  if (!v.isObject() || !v.toObject().is<js::PlainObject>()) {
+    return false;
+  }
+  js::PlainObject& obj = v.toObject().as<js::PlainObject>();
+  return !obj.inDictionaryMode() && obj.getDenseInitializedLength() == 0 &&
+         !obj.isIndexed();
+}
+
+// Copies the properties of `source` to `target` according to `row`. Doesn't GC.
+static bool CopyByRow(JSContext* cx, const CopyRow& row,
+                      js::PlainObject* target, js::PlainObject* source) {
+  uint32_t oldSpan = target->slotSpan();
+  if (row.newShape != row.target) {
+    auto* newShape = LinMem<js::SharedShape>(row.newShape);
+    // A shape with slots in another order than its properties can put a new
+    // property in an unused slot below the span.
+    if (newShape->slotSpan() == oldSpan) {
+      target->setShape(newShape);
+    } else if (!target->setShapeAndAddNewSlots(cx, newShape, oldSpan,
+                                               newShape->slotSpan())) {
+      return false;
+    }
+  }
+  for (uint32_t i = 0; i < row.count; i++) {
+    uint32_t slot = row.slots[i].to;
+    const JS::Value& v = source->getSlot(row.slots[i].from);
+    if (slot < oldSpan) {
+      target->setSlot(slot, v);
+    } else {
+      target->initSlot(slot, v);
+    }
+  }
+  target->setExternalWord(row.newWord);
+  return true;
+}
+
+// Fills `row` if copying `source` to `target` added or overwrote only plain data
+// properties. `target` had the shape `before`.
+static void FillCopyRow(JSContext* cx, CopyRow& row, js::PlainObject* target,
+                        js::PlainObject* source, js::PlainObject* excluded,
+                        js::SharedShape* before, uint32_t word) {
+  JS::AutoCheckCannotGC nogc;
+  if (target->inDictionaryMode()) {
+    return;
+  }
+  uint32_t count = 0;
+  for (js::ShapePropertyIter<js::NoGC> iter(source->shape()); !iter.done();
+       iter++) {
+    if (!iter->enumerable()) {
+      continue;
+    }
+    if (excluded && excluded->containsPure(iter->key())) {
+      continue;
+    }
+    mozilla::Maybe<js::PropertyInfo> to = target->lookupPure(iter->key());
+    if (!iter->isDataProperty() || count == CopyRow::kMaxProps || !to ||
+        to->flags() != js::PropertyFlags::defaultDataPropFlags ||
+        iter->slot() > UINT8_MAX || to->slot() > UINT8_MAX) {
+      return;
+    }
+    row.slots[count].from = uint8_t(iter->slot());
+    row.slots[count].to = uint8_t(to->slot());
+    count++;
+  }
+  // A property that `target` had keeps its slot, unless the copy redefined it.
+  js::NativeShape* shape = before;
+  for (js::ShapePropertyIter<js::NoGC> iter(shape); !iter.done(); iter++) {
+    mozilla::Maybe<js::PropertyInfo> now = target->lookupPure(iter->key());
+    if (!now || *now != *iter) {
+      return;
+    }
+  }
+  row.count = count;
+  row.word = word;
+  // The next values may not conform to the predicted types.
+  row.newWord = target->externalWord() & ~js::night::kWordTypes;
+  row.newShape = uint32_t(reinterpret_cast<uintptr_t>(target->shape()));
+  row.excluded =
+      excluded ? uint32_t(reinterpret_cast<uintptr_t>(excluded->shape())) : 0;
+  row.source = uint32_t(reinterpret_cast<uintptr_t>(source->shape()));
+  row.target = uint32_t(reinterpret_cast<uintptr_t>(before));
+}
+
+// Calls the self-hosted `CopyDataProperties` or `CopyDataPropertiesUnfiltered`
+// of `frame`, which defines the enumerable own properties of an object on
+// another, for `{...o}` and for rest properties.
+static bool CallCopyDataProperties(JSContext* cx, uint32_t top, uint32_t sp,
+                                   uint32_t argc) {
+  JS::Value* frame = LinMem<JS::Value>(sp);
+  JS::Value undefined = JS::UndefinedValue();
+  if (frame[3].isNullOrUndefined()) {
+    WriteNightOut(top, undefined.asRawBits());
+    return true;
+  }
+  bool filtered = argc == 3;
+  if (!HasSharedNamedProps(frame[2]) || !HasSharedNamedProps(frame[3]) ||
+      (filtered && !HasSharedNamedProps(frame[4]))) {
+    return night_runtime_call(cx, top, sp, argc);
+  }
+  auto plain = [&](uint32_t i) {
+    return &frame[i].toObject().as<js::PlainObject>();
+  };
+  auto shapeOf = [](js::PlainObject* obj) {
+    return uint32_t(reinterpret_cast<uintptr_t>(obj->shape()));
+  };
+  uint32_t word = plain(2)->externalWord();
+  uint32_t excluded = filtered ? shapeOf(plain(4)) : 0;
+  CopyRow& row =
+      CopyRowFor(cx, shapeOf(plain(2)), shapeOf(plain(3)), excluded, word);
+  if (row.target == shapeOf(plain(2)) && row.source == shapeOf(plain(3)) &&
+      row.excluded == excluded && row.word == word) {
+    WriteNightOut(top, undefined.asRawBits());
+    return CopyByRow(cx, row, plain(2), plain(3));
+  }
+  JS::Rooted<js::PlainObject*> target(cx, plain(2));
+  JS::Rooted<js::PlainObject*> source(cx, plain(3));
+  JS::Rooted<js::PlainObject*> names(cx, filtered ? plain(4) : nullptr);
+  JS::Rooted<js::SharedShape*> before(cx, target->sharedShape());
+  JS::Rooted<js::Shape*> sourceShape(cx, source->shape());
+  if (!night_runtime_call(cx, top, sp, argc)) {
+    return false;
+  }
+  // A demotion of a published object moves the epoch, which a row doesn't do.
+  if ((word == 0 || (word & js::night::kWordConstructing)) &&
+      source->shape() == sourceShape) {
+    CopyRow& fill = CopyRowFor(
+        cx, uint32_t(reinterpret_cast<uintptr_t>(before.get())),
+        shapeOf(source), names ? shapeOf(names) : 0, word);
+    fill.target = 0;
+    FillCopyRow(cx, fill, target, source, names, before, word);
+  }
+  return true;
+}
+
+}  // extern "C++"
+
+bool night_runtime_call_intrinsic(JSContext* cx, uint32_t top, uint32_t sp,
+                                  uint32_t argc) {
+  JS::Value* frame = LinMem<JS::Value>(sp);
+  JSFunction* fun = &frame[0].toObject().as<JSFunction>();
+  if (!fun->isNativeFun()) {
+    SetNightTop(cx, top);
+    js::PropertyName* name = js::GetClonedSelfHostedFunctionName(fun);
+    if (name == cx->names().CopyDataPropertiesUnfiltered ||
+        name == cx->names().CopyDataProperties) {
+      return CallCopyDataProperties(cx, top, sp, argc);
+    }
+    return night_runtime_call(cx, top, sp, argc);
+  }
+  SetNightTop(cx, top);
+  MOZ_ASSERT(fun->realm() == cx->realm());
+  if (!CallNative(cx, fun, fun->native(), argc, frame)) {
+    return false;
   }
   WriteNightOut(top, frame[0].asRawBits());
   return true;
@@ -8715,6 +9275,7 @@ struct js::night::NightRuntimeState {
   std::unordered_map<uint32_t, mozilla::HashNumber> pathHashes;
   std::vector<NightSlotTable> slotTables;
   NightAddMemo addMemo;
+  CopyRow copyRows[kCopyRows] = {};
   NightCensusState census;
   js::night::NightRuntimeData regex;
 };
@@ -8755,6 +9316,15 @@ static std::vector<NightSlotTable>& RtSlotTables(JSContext* cx) {
 }
 static NightAddMemo& RtAddMemo(JSContext* cx) { return Rt(cx).addMemo; }
 static NightCensusState& RtCensus(JSContext* cx) { return Rt(cx).census; }
+static CopyRow& CopyRowFor(JSContext* cx, uint32_t target, uint32_t source,
+                           uint32_t excluded, uint32_t word) {
+  uint32_t h = (target >> 3) ^ ((source >> 3) * 31) ^ ((excluded >> 3) * 131) ^
+               ((word >> 16) * 17);
+  return Rt(cx).copyRows[(h ^ (h >> 8)) % kCopyRows];
+}
+static void PurgeCopyRows(JSContext* cx) {
+  memset(Rt(cx).copyRows, 0, sizeof(Rt(cx).copyRows));
+}
 static js::night::NightRuntimeData& RtRegex(JSContext* cx) {
   return Rt(cx).regex;
 }

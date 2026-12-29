@@ -418,6 +418,214 @@ pub fn successors(script: &Script) -> BTreeMap<Pc, (JSOp, Vec<Pc>)> {
         .collect()
 }
 
+/// The calls of an iterator's `next` in `for-of` loops and spreads, each with
+/// the pc after the read of the result's `value`:
+/// `Call 0; CheckIsObj; Dup; GetProp done; JumpIfTrue; JumpTarget; GetProp
+/// value`. The frontend emits `CheckIsObj` after a call with no arguments only
+/// for the iteration protocol.
+pub fn iter_steps(script: &Script) -> BTreeMap<Pc, Pc> {
+    use JSOp::*;
+    let ops = script.parser().visit(Collect { ops: vec![] }).ops;
+    ops.windows(7)
+        .filter(|w| {
+            // `Call`'s and `CallContent`'s only input besides the callee and
+            // `this` are the arguments.
+            matches!(w[0].op, Call | CallContent)
+                && w[0].nuses == 2
+                && w[1..].iter().map(|o| o.op).eq([CheckIsObj, Dup, GetProp, JumpIfTrue, JumpTarget, GetProp])
+        })
+        .map(|w| (w[0].pc, w[6].pc + w[6].len))
+        .collect()
+}
+
+/// Of the calls in `iter_steps`, those after whose last step the result object is
+/// popped without being used, each with the pc where control goes then.
+pub fn iter_dones(script: &Script) -> BTreeMap<Pc, Pc> {
+    use JSOp::*;
+    let ops = script.parser().visit(Collect { ops: vec![] }).ops;
+    let at: BTreeMap<Pc, usize> = ops.iter().enumerate().map(|(i, o)| (o.pc, i)).collect();
+    let imm = |o: &OpInfo| script.bytecode[usize::try_from(o.pc.get()).unwrap() + 1];
+    let pops = |target: Pc| {
+        let Some(&i) = at.get(&target) else { return false };
+        match &ops[i..] {
+            [j, p, ..] if j.op == JumpTarget && matches!(p.op, Pop | PopN) => true,
+            // A spread's array and index are under the result, and `next` and the
+            // iterator under these.
+            [j, a, b, p, ..] => {
+                [j.op, a.op, b.op, p.op] == [JumpTarget, Pick, Pick, PopN] && [imm(a), imm(b), imm(p)] == [4, 4, 3]
+            }
+            _ => false,
+        }
+    };
+    iter_steps(script)
+        .into_keys()
+        .filter_map(|pc| {
+            let target = *ops[at[&pc] + 4].targets.first()?;
+            pops(target).then_some((pc, target))
+        })
+        .collect()
+}
+
+/// A spread into an array, `[...x]`, `f(...x, y)` or the rest of an array pattern.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Spread {
+    /// Whether the spread begins a new array. Otherwise the array and the index of
+    /// its next element are under the iterable.
+    pub new_array: bool,
+    /// The pc after it, with the array and the index on top of the stack.
+    pub end: Pc,
+}
+
+/// The spreads that start with one of `iter_starts`, by the pc of that:
+/// `<start>; Dup; GetProp next; Swap; NewArray 0; Zero` or `Pick 3; Pick 3` in place
+/// of the last two, then the loop, whose exit pops all but the array and the index.
+pub fn spreads(script: &Script) -> BTreeMap<Pc, Spread> {
+    use JSOp::*;
+    let ops = script.parser().visit(Collect { ops: vec![] }).ops;
+    let at: BTreeMap<Pc, usize> = ops.iter().enumerate().map(|(i, o)| (o.pc, i)).collect();
+    let imm = |o: &OpInfo| script.bytecode[usize::try_from(o.pc.get()).unwrap() + 1];
+    let dones = iter_dones(script);
+    iter_starts(script)
+        .into_iter()
+        .filter_map(|(start, end)| {
+            let i = at[&end];
+            let new_array = match ops.get(i..i + 5)? {
+                [a, b, c, d, e] if [a.op, b.op, c.op, d.op, e.op] == [Dup, GetProp, Swap, NewArray, Zero] => true,
+                [a, b, c, d, e] if [a.op, b.op, c.op, d.op, e.op] == [Dup, GetProp, Swap, Pick, Pick] => {
+                    (imm(d) == 3 && imm(e) == 3).then_some(())?;
+                    false
+                }
+                _ => return None,
+            };
+            let step = ops[i + 5..].iter().position(|o| !matches!(o.op, LoopHead | DupAt))?;
+            let exit = at[dones.get(&ops[i + 5 + step].pc)?];
+            let pop = &ops[exit + 3];
+            (ops[exit + 1].op == Pick && pop.op == PopN).then_some((start, Spread { new_array, end: pop.pc + pop.len }))
+        })
+        .collect()
+}
+
+/// A call of an iterator's `next` in the destructuring of an array pattern.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DestructuringStep {
+    /// Where both the value and, at the end of the iteration, `undefined` go.
+    pub end: Pc,
+    /// How many operands of the assignment are above the iterator. At `end`, whether
+    /// the iterator is done is under them.
+    pub refs: usize,
+}
+
+/// The calls of `next` in array patterns, which are compiled to these ops:
+/// ```text
+/// Call 0, CheckIsObj, Dup, GetProp done, Dup, Unpick refs+2, JumpIfFalse else,
+/// JumpTarget, Pop, Undefined, NopDestructuring, Goto end,
+/// else: JumpTarget, GetProp value, end: JumpTarget
+/// ```
+pub fn destructuring_steps(script: &Script) -> BTreeMap<Pc, DestructuringStep> {
+    use JSOp::*;
+    let ops = script.parser().visit(Collect { ops: vec![] }).ops;
+    let imm = |o: &OpInfo| usize::from(script.bytecode[usize::try_from(o.pc.get()).unwrap() + 1]);
+    let shape = [
+        CheckIsObj, Dup, GetProp, Dup, Unpick, JumpIfFalse, JumpTarget, Pop, Undefined, NopDestructuring, Goto,
+        JumpTarget, GetProp, JumpTarget,
+    ];
+    ops.windows(shape.len() + 1)
+        .filter(|w| {
+            matches!(w[0].op, Call | CallContent)
+                && w[0].nuses == 2
+                && w[1..].iter().map(|o| o.op).eq(shape)
+                && w[6].targets == [w[12].pc]
+                && w[11].targets == [w[14].pc]
+                && imm(&w[5]) >= 2
+        })
+        .map(|w| (w[0].pc, DestructuringStep { end: w[14].pc, refs: imm(&w[5]) - 2 }))
+        .collect()
+}
+
+/// Where `for-of` loops and spreads start to evaluate `iterable[Symbol.iterator]()`,
+/// with the iterable on top of the stack, each with the pc after it, where the
+/// iterator is there instead: `Dup; Symbol; GetElem; Swap; CallIter 0; CheckIsObj`.
+pub fn iter_starts(script: &Script) -> BTreeMap<Pc, Pc> {
+    use JSOp::*;
+    /// `JS::SymbolCode::iterator`.
+    const SYMBOL_ITERATOR: u8 = 1;
+    let symbol_at = |pc: Pc| script.bytecode[usize::try_from(pc.get()).unwrap() + 1];
+    let ops = script.parser().visit(Collect { ops: vec![] }).ops;
+    ops.windows(6)
+        .filter(|w| {
+            matches!(w[4].op, CallIter | CallContentIter)
+                && w[4].nuses == 2
+                && w.iter().map(|o| o.op).eq([Dup, Symbol, GetElem, Swap, w[4].op, CheckIsObj])
+                && symbol_at(w[1].pc) == SYMBOL_ITERATOR
+        })
+        .map(|w| (w[0].pc, w[5].pc + w[5].len))
+        .collect()
+}
+
+/// The `In` ops of `if (k in O)` whose block next reads `O[k]`, each with the pc
+/// of that read. `k` and `O` are locals or formals, and only reads of others and
+/// constants are in between, so nothing can change them or the element.
+pub fn in_elems(script: &Script) -> BTreeMap<Pc, Pc> {
+    use JSOp::*;
+    let ops = script.parser().visit(Collect { ops: vec![] }).ops;
+    let bytes = |o: &OpInfo| {
+        let pc = usize::try_from(o.pc.get()).unwrap();
+        &script.bytecode[pc..pc + usize::try_from(o.len).unwrap()]
+    };
+    let slot = |o: &OpInfo| matches!(o.op, GetLocal | GetArg | GetFrameArg);
+    let read = |w: &[OpInfo]| {
+        let [k, o, i, jump, body, rest @ ..] = w else { return None };
+        if !slot(k) || !slot(o) || i.op != In || jump.op != JumpIfFalse || body.op != JumpTarget {
+            return None;
+        }
+        if ops.iter().any(|x| x.targets.contains(&body.pc)) {
+            return None;
+        }
+        let e = rest.iter().position(|x| !slot(x) && !matches!(x.op, Undefined | Null | Zero | One | Int8))?;
+        let same = |n: usize, x: &OpInfo| e >= n && bytes(&rest[e - n]) == bytes(x);
+        (rest[e].op == GetElem && same(2, o) && same(1, k)).then_some((i.pc, rest[e].pc))
+    };
+    (0..ops.len()).filter_map(|i| read(&ops[i..])).collect()
+}
+
+/// The reads of `pair[0]` and `pair[1]` after `done = f(iter, pair)`, the call at
+/// `call`, for a local `pair`: the pcs of the `GetElem`s with each index. Only
+/// branches on `done` and other reads are in between, so the elements are as the
+/// call left them, and control reaches the reads only from the call.
+pub fn entry_reads(script: &Script, call: Pc) -> Option<[Vec<Pc>; 2]> {
+    use JSOp::*;
+    let ops = script.parser().visit(Collect { ops: vec![] }).ops;
+    let bytes = |o: &OpInfo| {
+        let pc = usize::try_from(o.pc.get()).unwrap();
+        &script.bytecode[pc..pc + usize::try_from(o.len).unwrap()]
+    };
+    let at = ops.iter().position(|o| o.pc == call)?;
+    let pair = ops[..at].last().filter(|o| o.op == GetLocal)?;
+    let quiet = |o: &OpInfo| {
+        matches!(o.op, SetLocal | GetLocal | Pop | JumpIfFalse | JumpIfTrue | JumpTarget | Zero | One | GetElem)
+            && !(o.op == SetLocal && bytes(o)[1..] == bytes(pair)[1..])
+    };
+    // Up to the first other op or edge from elsewhere. A `Goto` is the loop's
+    // exit.
+    let end = (at + 1..ops.len())
+        .find(|&i| {
+            let from_elsewhere = |o: &OpInfo| o.targets.contains(&ops[i].pc) && (o.pc < call || o.pc >= ops[i].pc);
+            !(quiet(&ops[i]) || ops[i].op == Goto) || ops.iter().any(from_elsewhere)
+        })
+        .unwrap_or(ops.len());
+    let mut out = [vec![], vec![]];
+    for w in ops[at + 1..end].windows(3) {
+        if w[0].op == GetLocal && bytes(&w[0]) == bytes(pair) && w[2].op == GetElem {
+            match w[1].op {
+                Zero => out[0].push(w[2].pc),
+                One => out[1].push(w[2].pc),
+                _ => {}
+            }
+        }
+    }
+    out.iter().any(|v| !v.is_empty()).then_some(out)
+}
+
 /// The `GetElem`s with a variable index whose value the ops that follow in the
 /// block first test in a way that tells `undefined` apart: compare it with that,
 /// branch on it or take its type, also after storing it in locals. Such code
@@ -494,8 +702,9 @@ pub fn tested_elems(script: &Script) -> std::collections::BTreeSet<Pc> {
 }
 
 /// The pcs that start a basic block: pc 0, every branch target, every
-/// catch/finally handler, and the fall-through of every op that branches.
-/// Computed over all ops, reachable or not.
+/// catch/finally handler, the fall-through of every op that branches, and the
+/// ends of iterator steps (`iter_steps`) and starts (`iter_starts`). Computed
+/// over all ops, reachable or not.
 pub fn leaders(script: &Script) -> std::collections::BTreeSet<Pc> {
     let ops = script.parser().visit(Collect { ops: vec![] }).ops;
     let mut out = std::collections::BTreeSet::new();
@@ -511,6 +720,9 @@ pub fn leaders(script: &Script) -> std::collections::BTreeSet<Pc> {
             out.insert(n.start + n.length);
         }
     }
+    out.extend(iter_steps(script).into_values());
+    out.extend(iter_starts(script).into_values());
+    out.extend(spreads(script).into_values().map(|s| s.end));
     out
 }
 

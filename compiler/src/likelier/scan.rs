@@ -20,7 +20,7 @@ use crate::constants::{PRIMARY_EVENT_CAP, TOTAL_EVENT_CAP};
 use crate::facts::CallForm;
 use crate::ids::{EnvSlot, FormalIndex, JsString, Pc, ScriptId, Site, VarId};
 use crate::opsem::{
-    Prims, PRIM_BOOLEAN, PRIM_DOUBLE, PRIM_INT32, PRIM_NULL, PRIM_STRING, PRIM_UNDEFINED,
+    Prims, PRIM_BOOLEAN, PRIM_DOUBLE, PRIM_INT32, PRIM_NULL, PRIM_STRING, PRIM_SYMBOL, PRIM_UNDEFINED,
 };
 use crate::source::{Source, SourceObject, SourceObjectId};
 use rustc_hash::FxHashMap as HashMap;
@@ -35,6 +35,7 @@ const CALL: &[u16] = &['c' as u16, 'a' as u16, 'l' as u16, 'l' as u16];
 /// them, since `add`/`set`/`get` are common method names.)
 fn elem_builtin_kind(name: &[u16]) -> Option<ElemBuiltinKind> {
     use ElemBuiltinKind::*;
+    const CALLBACK: ElemBuiltinKind = Callback { this_arg: false };
     for (s, k) in [
         ("push", Write),
         ("unshift", Write),
@@ -43,6 +44,18 @@ fn elem_builtin_kind(name: &[u16]) -> Option<ElemBuiltinKind> {
         ("add", CollAdd),
         ("set", CollSet),
         ("get", CollGet),
+        ("forEach", CALLBACK),
+        ("map", CALLBACK),
+        ("filter", CALLBACK),
+        ("some", CALLBACK),
+        ("every", CALLBACK),
+        ("find", CALLBACK),
+        ("findIndex", CALLBACK),
+        ("findLast", CALLBACK),
+        ("findLastIndex", CALLBACK),
+        ("flatMap", CALLBACK),
+        ("reduce", Reduce { initial: None }),
+        ("reduceRight", Reduce { initial: None }),
     ] {
         if super::builtins::name_eq(name, s) {
             return Some(k);
@@ -86,6 +99,9 @@ pub struct AliasedRead {
 pub struct ScanTables {
     pub this_events: HashMap<ScriptId, Vec<TEvent>>,
     pub lit_order: HashMap<Site, Vec<NameId>>,
+    /// The object literals that contain a spread, `{...o}`. They get no layout:
+    /// the properties of `o` take slots before or between their own.
+    pub spread_literals: rustc_hash::FxHashSet<Site>,
     /// Post-allocation `SetProp` name order per allocation site (literal or
     /// resolved `new`): the caller-side init-after-new channel. Recording is
     /// linear and may over-record conditional writes -- the rows are
@@ -194,6 +210,11 @@ struct Entry {
     /// Interned chars when the value is a String constant (feeds the
     /// defineProperty name argument).
     str_const: Option<NameId>,
+    /// `Symbol.iterator`.
+    iterator_symbol: bool,
+    /// The object being iterated over, for its `Symbol.iterator` method, the
+    /// iterator, the iterator's `next` and its results.
+    iterated: Option<CKey>,
 }
 
 impl Entry {
@@ -211,6 +232,8 @@ impl Entry {
             local_origin: None,
             read_con: None,
             str_const: None,
+            iterator_symbol: false,
+            iterated: None,
         }
     }
 
@@ -653,7 +676,12 @@ impl<'a, 'b> Scan<'a, 'b> {
                     *rs = Slot::Joined(v);
                 }
                 if let Some(se) = self.stack.get_mut(i) {
-                    *se = Self::slot_entry(rs);
+                    // A loop keeps the iterator that it was entered with.
+                    let iterated = se.iterated.take();
+                    *se = Entry {
+                        iterated,
+                        ..Self::slot_entry(rs)
+                    };
                 }
             }
             self.join_rows.insert(pc, srow);
@@ -754,6 +782,19 @@ impl<'a, 'b> Scan<'a, 'b> {
         if let Some(ek) = elem_builtin_kind(&name) {
             out.elem = Some((recv, ek));
         }
+        if let Some(o) = obj.iterated {
+            if super::builtins::name_eq(&name, "next") {
+                out.iterated = Some(o);
+            } else if super::builtins::name_eq(&name, "value") {
+                self.con(Constraint::ElemBuiltin {
+                    recv: o,
+                    arg: None,
+                    ret: CKey::Var(v),
+                    pc: self.cur_pc,
+                    kind: ElemBuiltinKind::IterValue,
+                });
+            }
+        }
         let name = self.names.intern(&name);
         let pc = self.cur_pc;
         let cid = self.engine.add_con(
@@ -829,11 +870,21 @@ impl<'a, 'b> Scan<'a, 'b> {
         self.push_e(if is_init { obj } else { val });
     }
 
+    /// Whether `key` is a well-known symbol (`a[Symbol.iterator]`), which names
+    /// neither an element nor a modeled property.
+    fn symbol_key(key: &Entry) -> bool {
+        matches!(key.val, Val::Imm(p) if p == PRIM_SYMBOL)
+    }
+
     fn elem_write(&mut self) {
         // [obj, key, val] -> [val]
         let val = self.pop_e();
         let key = self.pop_e();
         let obj = self.pop_e();
+        if Self::symbol_key(&key) {
+            self.push_e(val);
+            return;
+        }
         let recv = self.key_of(&obj);
         let src = self.key_of(&val);
         let name = self.names.intern(ELEMS);
@@ -917,6 +968,13 @@ impl<'a, 'b> Scan<'a, 'b> {
         let v = self.fresh_var();
         let ret = CKey::Var(v);
 
+        if let (Val::Key(CKey::GName(name)), Some(site)) =
+            (&callee.val, arg_entries.first().and_then(|e| e.lit_site))
+        {
+            if *name == self.names.intern_str("%CopyDataPropertiesUnfiltered") {
+                self.tables.spread_literals.insert(site);
+            }
+        }
         if argc == 3 && !construct {
             if let Some(n) = arg_entries[1].str_const {
                 self.tables
@@ -972,6 +1030,13 @@ impl<'a, 'b> Scan<'a, 'b> {
                     _ => vec![arg_entries.first().map(|e| self.key_of(e))],
                 };
                 for arg in args {
+                    let kind = match kind {
+                        ElemBuiltinKind::Callback { .. } => ElemBuiltinKind::Callback { this_arg: argc > 1 },
+                        ElemBuiltinKind::Reduce { .. } => ElemBuiltinKind::Reduce {
+                            initial: arg_entries.get(1).map(|e| self.key_of(e)),
+                        },
+                        k => k,
+                    };
                     self.con(Constraint::ElemBuiltin {
                         recv,
                         arg,
@@ -1038,6 +1103,8 @@ impl<'a, 'b> Scan<'a, 'b> {
         let mut e = Entry::key(ret);
         if construct {
             e.alloc_site = Some(Site::new(self.script_id, pc));
+        } else if argc == 0 {
+            e.iterated = callee.iterated;
         }
         self.push_e(e);
     }
@@ -1133,6 +1200,7 @@ impl<'a, 'b> Scan<'a, 'b> {
             // A for-in key is always a string (symbols are skipped, indexes
             // stringified); the no-iter magic never reaches a use.
             Typeof | TypeofExpr | ToString | MoreIter => PRIM_STRING,
+            Symbol => PRIM_SYMBOL,
             _ => Prims::EMPTY,
         }
     }
@@ -1268,7 +1336,8 @@ impl OpcodeVisitor for Scan<'_, '_> {
             self.adopt(pc, op == LoopHead);
             return;
         }
-        if Self::special(op) {
+        // `CheckIsObj` leaves its operand as it is.
+        if Self::special(op) || op == CheckIsObj {
             return;
         }
         if let Some(ak) = Self::arith_op(op) {
@@ -1483,10 +1552,25 @@ impl OpcodeVisitor for Scan<'_, '_> {
         self.elem_array_init();
         self.push_e(Entry::imm(PRIM_INT32));
     }
+    fn symbol(&mut self, code: u8) {
+        // `JS::SymbolCode::iterator`.
+        const ITERATOR: u8 = 1;
+        if let Some(top) = self.stack.last_mut() {
+            top.iterator_symbol = code == ITERATOR;
+        }
+    }
     fn get_elem(&mut self) {
         // [obj, key] -> [val]
         let key = self.pop_e();
         let obj = self.pop_e();
+        if Self::symbol_key(&key) {
+            let iterated = key.iterator_symbol.then(|| self.key_of(&obj));
+            self.push_e(Entry {
+                iterated,
+                ..Entry::imm(Prims::EMPTY)
+            });
+            return;
+        }
         let recv = self.key_of(&obj);
         let v = self.fresh_var();
         let name = self.names.intern(ELEMS);
@@ -1814,5 +1898,64 @@ pub fn scan_all(
         );
         script.parser().visit(scan);
         tables.n_scripts += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// In the bytecode of `for (x of a)`, the value of each step is one of the
+    /// elements of `a`. The iterator and its results pass through `CheckIsObj`.
+    #[test]
+    fn for_of_value_is_an_element() {
+        let op = |o: JSOp| o as u16 as u8;
+        let mut code = vec![op(JSOp::GetArg), 0, 0, op(JSOp::Dup), op(JSOp::Symbol), 1, op(JSOp::GetElem)];
+        code.extend([op(JSOp::Swap), op(JSOp::CallIter), 0, 0, op(JSOp::CheckIsObj), 0]);
+        code.extend([op(JSOp::Dup), op(JSOp::GetProp), 0, 0, 0, 0, op(JSOp::Swap)]);
+        code.extend([op(JSOp::LoopHead), 0, 0, 0, 0, 0, op(JSOp::Dup2), op(JSOp::CallIter), 0, 0]);
+        code.extend([op(JSOp::CheckIsObj), 0, op(JSOp::GetProp), 1, 0, 0, 0, op(JSOp::RetRval)]);
+        let script = Script {
+            bytecode: code,
+            addr: 0,
+            gcthings: vec![SourceObjectId::new(0), SourceObjectId::new(1)],
+            resume_offsets: Vec::new(),
+            try_notes: Vec::new(),
+            scope_notes: Vec::new(),
+            body_scope: None,
+            nargs: 1,
+            is_generator_or_async: false,
+            is_class_ctor: false,
+            strict: true,
+            has_mapped_args: false,
+            pos: None,
+        };
+        let source = Source {
+            objects: vec![
+                SourceObject::String("next".into()),
+                SourceObject::String("value".into()),
+                SourceObject::Script(script),
+            ],
+            global_object: None,
+            selfhosted: Vec::new(),
+            host: None,
+            regex_programs: Vec::new(),
+        };
+        let mut engine = Engine::default();
+        scan_all(
+            &mut engine,
+            &mut Names::default(),
+            &mut ScanTables::default(),
+            &source,
+            &HashMap::default(),
+        );
+        assert!(engine.cons.iter().any(|c| matches!(
+            c,
+            Constraint::ElemBuiltin {
+                recv: CKey::Arg(_),
+                kind: ElemBuiltinKind::IterValue,
+                ..
+            }
+        )));
     }
 }

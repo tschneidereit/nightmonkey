@@ -309,6 +309,17 @@ pub enum ElemBuiltinKind {
     /// `Map.prototype.get(k)` on a collection receiver: an element, or
     /// `undefined`.
     CollGet,
+    /// `forEach`, `map` and the other array builtins that call the argument
+    /// with an element, its index and the receiver, and a collection's
+    /// `forEach`, which passes a key in place of the index. `this_arg`: with a
+    /// second argument, the callee's `this`.
+    Callback { this_arg: bool },
+    /// `reduce` and `reduceRight`, which call the argument with an accumulator,
+    /// an element, its index and the receiver. `initial`: the first
+    /// accumulator, if passed, else an element.
+    Reduce { initial: Option<CKey> },
+    /// The value of a step of an iteration over the receiver.
+    IterValue,
 }
 
 #[derive(Clone, Copy, Debug)]
