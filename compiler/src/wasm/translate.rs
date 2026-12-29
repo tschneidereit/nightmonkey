@@ -1421,13 +1421,13 @@ pub struct ExtraBody {
 }
 
 /// Point the placeholder `Call` at `v` in `body` to `target`.
+#[cfg(test)]
 pub(crate) fn patch_call(body: &mut FunctionBody, v: Value, target: waffle::Func) {
     match &mut body.values[v] {
         ValueDef::Operator(Operator::Call { function_index }, _, _) => *function_index = target,
         d => panic!("patch_call: {v} is not a call ({d:?})"),
     }
 }
-
 
 /// The absolute target pc of a relative branch at `pc` with signed `off`.
 pub(crate) fn branch_target(pc: Pc, off: i32) -> Pc {
@@ -4240,6 +4240,40 @@ mod tests {
             }
             Outcome::Skipped(reason) => panic!("unexpectedly skipped: {reason}"),
         }
+    }
+
+    /// A script whose Wasm body would exceed the size limit is compiled with
+    /// fewer inline fast paths, and declined if it is still too large.
+    #[test]
+    fn oversized_wasm_body() {
+        // 100 times `x + x;`, then 100 times in a loop.
+        let add = [op_byte(JSOp::GetArg), 0, 0, op_byte(JSOp::GetArg), 0, 0, op_byte(JSOp::Add), op_byte(JSOp::Pop)];
+        let adds = add.repeat(100);
+        let mut code = adds.clone();
+        code.extend([op_byte(JSOp::LoopHead), 0]);
+        code.extend(&adds);
+        code.push(op_byte(JSOp::Goto));
+        code.extend((-(adds.len() as i32 + 2)).to_le_bytes());
+        code.push(op_byte(JSOp::RetRval));
+        let (s, source) = (script(code, 1), source_of(vec![]));
+        let values = |max_body_bytes| {
+            let (mut m, helpers) = module_with_helpers();
+            let mut atoms = AtomTable::new(Names::default());
+            let opts = Options { max_body_bytes, ..Options::default() };
+            match translate_script(&mut m, helpers, &source, &mut atoms, 7, &s, &opts).expect("translate") {
+                Outcome::Compiled { body, .. } => Ok(body.values.len()),
+                Outcome::Skipped(reason) => Err(reason),
+            }
+        };
+        let sizes: Vec<_> = (1..=80).rev().map(|kb| values(Some(kb * 1000))).collect();
+        let mut distinct: Vec<_> = sizes.iter().filter_map(|r| r.as_ref().ok()).collect();
+        assert!(distinct.is_sorted_by(|a, b| a >= b), "{distinct:?}");
+        distinct.dedup();
+        // `x + x` differs between three of the levels.
+        assert_eq!(distinct.len(), 5, "{distinct:?}");
+        assert_eq!(values(None).as_ref(), Ok(distinct[0]));
+        let reason = sizes.last().unwrap().as_ref().unwrap_err();
+        assert!(reason.contains("body too large for Wasm"), "{reason}");
     }
 
     /// Compile `s` with the baseline tier and assert the emitted module

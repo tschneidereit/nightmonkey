@@ -9,7 +9,7 @@
 //!   (`Fact`) vanish. Blocks map one to one, plus internal blocks for the
 //!   ops that branch.
 //! - **Reducibility (§5.4).** A function with onramp roots may be
-//!   irreducible; waffle's backend makes it reducible by duplication.
+//!   irreducible; `make_reducible` then gives each loop a single entry.
 //! - **Rooting (§4.4).** A managed value (`Val`, `Obj`, `Str`) that may be
 //!   live across a may-GC call has a home slot in the rooting area, above
 //!   baseline's fixed frame and locals; values never live at once share
@@ -176,6 +176,21 @@ pub struct Lowered {
     /// The body as text, each value marked with the MIR instruction that
     /// emitted it (`;;@i<n>`, n = the instruction's index): `--viz` only.
     pub viz_text: Option<String>,
+}
+
+impl Lowered {
+    /// The number of placeholders in the body.
+    pub fn num_patches(&self) -> usize {
+        self.body_off_patches.len()
+            + self.baseline_calls.len()
+            + self.prop_ic_patches.len()
+            + self.iof_cell_patches.len()
+            + self.construct_cell_patches.len()
+            + self.call_cell_patches.len()
+            + self.alloc_cell_patches.len()
+            + self.intrinsic_cell_patches.len()
+            + 2 * self.likely_patches.len()
+    }
 }
 
 /// `Lowered::viz_text`'s marks: from a value index on, which MIR
@@ -826,6 +841,8 @@ pub fn lower<'a>(
         let marks = VizMarks(marks);
         format!("{}", l.body.display_with_decorator("", None, Some(&marks)))
     });
+    let headers = f.loops.iter().filter_map(|h| l.blocks.get(&h.header).copied()).collect();
+    crate::wasm::reducible::make_reducible(&mut l.body, &headers)?;
     crate::wasm::pad_body(&mut l.body, u64::from(l.f.script.get()));
     Ok(Lowered {
         body: l.body,

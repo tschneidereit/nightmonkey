@@ -52,8 +52,8 @@ established by a guard, or by a claim the runtime maintains.
   optimization without a functional memory model.
 - **Lowering handles GC rooting.** It does not appear in MIR.
 - **MIR has no reducibility invariant.** An onramp into a nested loop
-  side-enters the loops around it. MIR declares its loops, and waffle's
-  backend makes the lowered function reducible (§5.4).
+  side-enters the loops around it. MIR declares its loops, and the
+  lowering gives each loop a single entry (§5.4).
 
 ## 1. IR structure
 
@@ -593,13 +593,11 @@ exit pc, this, [args…], [locals…], rval, [stack…]
   frame state, all `Val(⊤)`. It guards each up to `P`'s param type and
   jumps to `P`; a failing guard exits at the header with `O`'s own
   params.
-- **Which headers get one.** Every outermost loop, whose root costs no
-  duplication. An inner loop's root side-enters the loops around it, so
+- **Which headers get one.** Every outermost loop, whose root needs no
+  dispatch (§5.4). An inner loop's root side-enters the loops around it, so
   it gets one only if its outermost enclosing loop spans at most
   `--mir-inner-onramp-bytes` bytecode bytes (default 400) and the
-  function has no inlined callees and no elided `arguments` object:
-  duplicating inlined code, or exits that each create the object, can
-  pass Wasm's function size limit.
+  function has no inlined callees and no elided `arguments` object.
 - **Lowering.** Baseline calls the MIR body with its own `sp` and
   `ARGC_ONRAMP_BIT`, the header named in the resume word. The MIR entry
   dispatches to `O`, which loads its params from the frame.
@@ -643,11 +641,15 @@ Catch code runs in baseline.
 
 ### 5.4 Reducibility
 
-MIR has no reducibility invariant. The lowering emits the CFG as it is,
-and waffle's backend reducifier duplicates the partial first iteration
-from a side entry up to the enclosing loop's header, where the copy
-rejoins the original. The steady-state loop exists once. §5.2's onramp
-policy bounds the cost.
+MIR has no reducibility invariant, but Wasm needs one. After the lowering,
+`make_reducible` (`wasm/reducible.rs`) finds the loops with several entries
+and gives each a dispatch block as its header. All entries, and the back
+edges to the original header, go there with a label that selects the target.
+The dispatch runs once per iteration of the loop that was side-entered, not
+of the loops inside. No code is duplicated.
+
+waffle has its own reducer, which duplicates code. It is not used, since the
+number of copies can be exponential in the number of loops.
 
 ### 5.5 Inlining
 
@@ -1043,10 +1045,13 @@ A script is compiled by baseline alone (it is *declined*) when it is:
 - over 32 KiB of bytecode, or past 60,000 MIR instructions after
   inlining (`MAX_MIR_INSTS`). A MIR script carries two bodies, so size
   bounds protect compile memory and Wasm's function size limit;
+- one whose MIR body exceeds Wasm's function size limit
+  (`Options::body_size_limit`);
 - a generator or async body that reads its actuals past its formals (a
   resume re-enters with none);
-- one whose MIR fails the validator (`BUG: invalid MIR`), or that the
-  lowering cannot take (`lowering: …`). Both are bugs.
+- one whose MIR fails the validator (`BUG: invalid MIR`), on which the
+  builder or the optimizer panics (`BUG: panic`), or that the lowering
+  cannot take (`lowering: …`). All three are bugs.
 
 The builder also declines, by name, any op it has no case for, and a few
 operand shapes, such as an `InitElemInc` or `GetActualArg` index that is

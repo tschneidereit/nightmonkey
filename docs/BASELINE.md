@@ -181,6 +181,14 @@ interpreter's inline int32 case.
   Inlining it would need the GC barriers in Wasm, which is not worth it
   for this tier.
 
+**Scripts that are too large.** If a body exceeds Wasm's function size
+limit, it is built again with fewer fast paths, until it fits
+(`FastPathLimits::LADDER`). Code outside of loops loses, in this order, the
+arms after the first one, all arms of arithmetic, comparisons and
+ToBoolean, and then dense element reads, global reads and direct calls. Code in loops
+follows in the same order. An op without a fast path calls its helper.
+`--max-body-bytes` lowers the limit for testing.
+
 Each fast path is a diamond with its own slow block. Both arms leave
 their result in the frame and rejoin at a block with no params, and the
 slow path sees exactly the frame the plain lowering sees.
@@ -444,19 +452,15 @@ the eval ops, `DynamicImport`, `ImportMeta`, `GetImport`,
   - An onramp into a nested loop is a side entrance into every
     enclosing loop: the inner preheader lies inside the outer loop's
     body.
-  - The lowering emits the MIR CFG as it is. waffle's backend reducifier
-    then duplicates the partial first iteration from the side entry to
-    the enclosing loop's header, where the copy rejoins the original.
-  - Whichever block the reducifier picks as header, the steady-state
-    loop exists once. The choice only decides which fragment of one
-    iteration is duplicated, which is a code-size question.
+  - After the lowering, each loop with side entries gets a dispatch
+    block as its only entry (MIR.md §5.4).
   - MIR still declares its loops (header and preheader, from the
     bytecode loops) for LICM, guard hoisting and the validator's
     preheader rule. A loop body is every block that reaches a latch
     without passing through the header, which is well-defined even with
     side entries.
 - **Onramp policy.** Every outermost loop gets an onramp root, since it
-  needs no duplication. An inner loop gets one only when its outermost
+  needs no dispatch. An inner loop gets one only when its outermost
   enclosing loop spans at most `--mir-inner-onramp-bytes` of bytecode
   (default 400; 0 for outermost loops only), and only in a function with
   no inlined calls, which make the loops bigger than their bytecode
@@ -471,6 +475,8 @@ A script baseline declines, it leaves interpreted:
   linear in bytecode, but a multi-megabyte function becomes millions of
   blocks in one Wasm function, and waffle's backend validation is
   quadratic on long block chains;
+- its Wasm body exceeds the size limit that engines implement (7,654,321
+  bytes), even when built without inline fast paths (§3.1);
 - its frame exceeds 48 KiB (§2);
 - it is a generator or async function that reads its actuals, or a
   mapped formal, after its first suspend (§3.5);

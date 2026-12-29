@@ -11,6 +11,7 @@
 
 mod finder;
 mod image;
+mod output;
 mod strip;
 #[cfg(all(feature = "wizen", unix))]
 mod wizen;
@@ -76,6 +77,9 @@ Compilation
   --strict-coverage        fail if any script ends up interpreted for a
                            reason other than ForceInterpreter
   --mir-stress <n>         fail every n-th MIR guard as well (exit testing)
+  --max-body-bytes <n>     the largest body to emit (default: the limit that
+                           engines implement); scripts over it lose their
+                           MIR body, then inline fast paths until they fit
 
 Diagnostics
   --stats                  report phase timings and counts
@@ -586,6 +590,7 @@ fn main() -> Result<()> {
         mut atoms,
         sid_to_index,
         strlit_patches,
+        mut encoded,
         regex_entries,
         prop_ic_base,
         prop_ic_size,
@@ -646,7 +651,8 @@ fn main() -> Result<()> {
     img.write_bytes(fuse_addr, &fuse_bytes)?;
     img.write_bytes(regex_addr, &regex_bytes)?;
     img.write_bytes(strlit_addr, &strlit_bytes)?;
-    patch_const(&mut m, strlit_patches, strlit_addr, 1);
+    patch_const(&mut encoded, strlit_patches, strlit_addr, 1);
+    encoded.finish(&mut m);
 
     // Fill the ctor-nslots region: per compiled ctor (keyed by its
     // funcref-table index) the likelier's full-layout slot count in the
@@ -755,10 +761,12 @@ fn main() -> Result<()> {
     let mut out_bytes = m
         .to_wasm_bytes()
         .map_err(|e| anyhow!("serialize transformed module: {e}"))?;
+    output::join_elements(&mut out_bytes)?;
     let unstripped = out_bytes.len();
     if !args.keep_names {
         out_bytes = strip::strip(&out_bytes)?;
     }
+    output::check(&out_bytes).context("the transformed module is invalid")?;
     if stats {
         eprintln!(
             "nightmonkey: [time] to_wasm_bytes {}ms (total {}ms)",

@@ -456,6 +456,7 @@ pub fn build_inprocess_batch(
         source_id_to_table_func,
         sid_to_index,
         strlit_patches,
+        mut encoded,
         regex_entries,
         prop_ic_base,
         prop_ic_size,
@@ -470,7 +471,8 @@ pub fn build_inprocess_batch(
     } = out;
 
     let strlit_blob = atoms.strlit_blob().to_vec();
-    patch_const(&mut m, strlit_patches, strlit_addr, 1);
+    patch_const(&mut encoded, strlit_patches, strlit_addr, 1);
+    encoded.finish(&mut m);
 
     // Interned before the atom table serializes (the ids must be in it).
     let layout_bytes = serialize_layout_table(&env, &mut atoms);

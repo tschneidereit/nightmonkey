@@ -18,6 +18,7 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 pub mod baseline;
+pub mod encode;
 pub mod mir;
 pub mod tier;
 pub use mir::abi::EARLY_KEY_MAX;
@@ -43,6 +44,7 @@ pub use mir::helpers::{
     build_ic_set_cold_helper,
 };
 pub mod inprocess;
+mod reducible;
 pub mod regex;
 pub mod translate;
 pub mod viz;
@@ -90,6 +92,28 @@ pub fn place_in_table(m: &mut Module, func: Func) -> Result<u32, String> {
     Ok(index)
 }
 
+/// Returns an upper bound of `body`'s size in Wasm, where it contains `patches`
+/// placeholders. Serializing a large body is slow, so the result is only an
+/// estimate if the number of values shows that the body is far below or above
+/// `max` bytes. `body` must be reducible, since waffle could take exponential
+/// time and memory otherwise.
+fn wasm_size_bound(body: &waffle::FunctionBody, patches: usize, max: usize) -> Result<usize, String> {
+    /// A value takes 4 to 5 bytes on average.
+    const MIN_VALUE_BYTES: usize = 3;
+    const MAX_VALUE_BYTES: usize = 15;
+    /// Patching can lengthen a placeholder's LEB128 immediate from 1 byte to 5.
+    const MAX_PATCH_GROWTH: usize = 4;
+    let values = body.values.len();
+    if values * MAX_VALUE_BYTES < max {
+        return Ok(values * MAX_VALUE_BYTES);
+    }
+    if values * MIN_VALUE_BYTES > max {
+        return Ok(values * MIN_VALUE_BYTES);
+    }
+    let func = body.compile().map_err(|e| format!("measuring a body: {e}"))?;
+    Ok(func.byte_len() + patches * MAX_PATCH_GROWTH)
+}
+
 /// A `night_abi_sig` adapter for a widened-ABI body: forwards the params,
 /// calls the body, drops the `eff` result, returns `err`. This is what
 /// sits in the C-visible funcref table (and behind `nightFuncIndex`), so
@@ -119,18 +143,9 @@ fn abi_adapter(m: &mut Module, sig1: waffle::Signature, body_fn: Func, sid: u32)
 /// Patch each `(func, value, row)` site's reserved `I32Const` placeholder to
 /// `base + stride * row`. Shared by the cell-region and string-literal patch
 /// passes, which differ only in `base` and `stride`.
-pub fn patch_const(
-    m: &mut Module,
-    patches: Vec<(Func, waffle::Value, u32)>,
-    base: u32,
-    stride: u32,
-) {
+pub fn patch_const(encoded: &mut encode::Encoded, patches: Vec<(Func, waffle::Value, u32)>, base: u32, stride: u32) {
     for (f, addr, row) in patches {
-        if let FuncDecl::Body(_, _, body) = &mut m.funcs[f] {
-            if let ValueDef::Operator(Operator::I32Const { value }, _, _) = &mut body.values[addr] {
-                *value = base + stride * row;
-            }
-        }
+        encoded.set_const(f, addr, base + stride * row);
     }
 }
 
@@ -1625,6 +1640,16 @@ pub fn layout_env(
     })
 }
 
+/// An extra body ([`translate::ExtraBody`]) between its translation and its
+/// placement after the adapters. `body` is set at the end of its chunk.
+struct PendingExtra {
+    sig: waffle::Signature,
+    body: Option<encode::EncodedBody>,
+    body_off_patches: Vec<waffle::Value>,
+    main_call_patches: Vec<waffle::Value>,
+    prop_ic_patches: Vec<(waffle::Value, u32)>,
+}
+
 pub struct TranslateOut {
     pub atoms: translate::AtomTable,
     pub source_id_to_func: HashMap<u32, Func>,
@@ -1634,6 +1659,8 @@ pub struct TranslateOut {
     pub source_id_to_table_func: HashMap<u32, Func>,
     pub sid_to_index: HashMap<u32, u32>,
     pub strlit_patches: Vec<(Func, waffle::Value, u32)>,
+    /// The scripts' bodies. The caller finishes them after its last patch.
+    pub encoded: encode::Encoded,
     pub regex_entries: Vec<(JsString, u32, u32, u32, u32, u32)>,
     pub prop_ic_base: usize,
     pub prop_ic_size: usize,
@@ -1743,9 +1770,10 @@ pub fn translate_all(
     let mut pending_extras: Vec<(
         SourceObjectId,
         Func,
-        Vec<translate::ExtraBody>,
+        Vec<PendingExtra>,
         Vec<(waffle::Value, usize)>,
     )> = Vec::new();
+    let mut encoded = encode::Encoded::default();
     let mut ctor_nslots_patch_sites: Vec<(Func, waffle::Value, u32)> = Vec::new();
     let mut likely_patches: Vec<(Func, waffle::Value, waffle::Value, u32)> = Vec::new();
     let mut call_cell_patches: Vec<(Func, waffle::Value, u32)> = Vec::new();
@@ -1841,6 +1869,11 @@ pub fn translate_all(
                 .collect(),
             None => chunk.iter().map(|_| None).collect(),
         };
+        // The chunk's bodies, with the values to patch, and those of its
+        // scripts' extra bodies. Encoded in parallel once it is translated.
+        let mut bodies: Vec<(Func, waffle::FunctionBody, Vec<waffle::Value>)> = vec![];
+        let mut extras: Vec<(waffle::FunctionBody, Vec<waffle::Value>)> = vec![];
+        let first_pending = pending_extras.len();
         for (&id, pre) in chunk.iter().zip(prebuilt.drain(..)) {
             let script = script_of(id);
             let sid = ScriptId::new(id.id());
@@ -1899,11 +1932,14 @@ pub fn translate_all(
                             body.values.len()
                         );
                     }
-                    let f = m.funcs.push(FuncDecl::Body(
-                        sig,
-                        format!("night_script_{}", id.id()),
-                        body,
-                    ));
+                    let f = m.funcs.push(FuncDecl::Compiled(sig, format!("night_script_{}", id.id()), vec![]));
+                    let mut patched: Vec<waffle::Value> = lp.iter().flat_map(|&(e, c, _)| [e, c]).collect();
+                    for patches in [&ccp, &acp, &icp, &xcp, &slp, &gicp, &icp2] {
+                        patched.extend(patches.iter().map(|&(v, _)| v));
+                    }
+                    patched.extend(bop.iter().chain(&cnp).copied());
+                    patched.extend(extra_call_patches.iter().map(|&(v, _)| v));
+                    bodies.push((f, body, patched));
                     // Widened-ABI bodies (MIR, baseline) go in the table behind a
                     // `night_abi_sig` adapter; direct-call patches still
                     // target the body itself (source_id_to_func). The body
@@ -1959,7 +1995,23 @@ pub fn translate_all(
                         ctor_nslots_patch_sites.push((f, v, 0));
                     }
                     if !extra_bodies.is_empty() {
-                        pending_extras.push((id, f, extra_bodies, extra_call_patches));
+                        let pending = extra_bodies
+                            .into_iter()
+                            .map(|x| {
+                                let mut patched = x.body_off_patches.clone();
+                                patched.extend(&x.main_call_patches);
+                                patched.extend(x.prop_ic_patches.iter().map(|&(v, _)| v));
+                                extras.push((x.body, patched));
+                                PendingExtra {
+                                    sig: x.sig,
+                                    body: None,
+                                    body_off_patches: x.body_off_patches,
+                                    main_call_patches: x.main_call_patches,
+                                    prop_ic_patches: x.prop_ic_patches,
+                                }
+                            })
+                            .collect();
+                        pending_extras.push((id, f, pending, extra_call_patches));
                     }
                     n_compiled += 1;
                 }
@@ -1968,6 +2020,16 @@ pub fn translate_all(
                     log::trace!("night: skip script#{} ({reason})", id.id());
                 }
             }
+        }
+        let done: Result<Vec<_>, String> =
+            bodies.into_par_iter().map(|(f, body, patched)| Ok((f, encode::encode(body, &patched)?))).collect();
+        for (f, body) in done? {
+            encoded.insert(f, body);
+        }
+        let done: Result<Vec<_>, String> =
+            extras.into_par_iter().map(|(body, patched)| encode::encode(body, &patched)).collect();
+        for (x, body) in pending_extras[first_pending..].iter_mut().flat_map(|p| &mut p.2).zip(done?) {
+            x.body = Some(body);
         }
     }
     if let Some(path) = &opts.diagnostics.viz {
@@ -1994,15 +2056,11 @@ pub fn translate_all(
     for (id, main, extras, calls) in pending_extras {
         let mut funcs = vec![];
         for (i, x) in extras.into_iter().enumerate() {
-            let mut body = x.body;
+            let f = m.funcs.push(FuncDecl::Compiled(x.sig, format!("night_script_{}_{i}", id.id()), vec![]));
+            encoded.insert(f, x.body.unwrap());
             for v in x.main_call_patches {
-                translate::patch_call(&mut body, v, main);
+                encoded.set_call(f, v, main);
             }
-            let f = m.funcs.push(FuncDecl::Body(
-                x.sig,
-                format!("night_script_{}_{i}", id.id()),
-                body,
-            ));
             place_in_table(m, f)?;
             for v in x.body_off_patches {
                 body_off_patch_sites.push((f, v));
@@ -2012,18 +2070,12 @@ pub fn translate_all(
             }
             funcs.push(f);
         }
-        if let FuncDecl::Body(_, _, body) = &mut m.funcs[main] {
-            for (v, i) in calls {
-                translate::patch_call(body, v, funcs[i]);
-            }
+        for (v, i) in calls {
+            encoded.set_call(main, v, funcs[i]);
         }
     }
     for (f, v) in body_off_patch_sites {
-        if let FuncDecl::Body(_, _, body) = &mut m.funcs[f] {
-            if let ValueDef::Operator(Operator::I32Const { value }, _, _) = &mut body.values[v] {
-                *value = n_bodies;
-            }
-        }
+        encoded.set_const(f, v, n_bodies);
     }
     if opts.diagnostics.stats {
         crate::diag_line!("night: {n_compiled} scripts compiled, {n_skipped} skipped");
@@ -2123,19 +2175,9 @@ pub fn translate_all(
         ) else {
             continue;
         };
-        if let FuncDecl::Body(_, _, body) = &mut m.funcs[f] {
-            if let waffle::ValueDef::Operator(waffle::Operator::I32Const { value: g }, _, _) =
-                &mut body.values[expected]
-            {
-                *g = index;
-            }
-            if let waffle::ValueDef::Operator(waffle::Operator::Call { function_index }, _, _) =
-                &mut body.values[call]
-            {
-                *function_index = callee;
-                n_likely += 1;
-            }
-        }
+        encoded.set_const(f, expected, index);
+        encoded.set_call(f, call, callee);
+        n_likely += 1;
     }
     if opts.diagnostics.stats {
         crate::diag_line!("night: {n_likely} likely-callee sites armed");
@@ -2196,8 +2238,8 @@ pub fn translate_all(
         .into_iter()
         .map(|(f, v, off)| (f, v, off & !crate::wasm::mir::abi::IC_PATCH_RELATIVE))
         .collect();
-    patch_const(m, rel, 0, 1);
-    patch_const(m, abs, u32::try_from(prop_ic_base).unwrap(), 1);
+    patch_const(&mut encoded, rel, 0, 1);
+    patch_const(&mut encoded, abs, u32::try_from(prop_ic_base).unwrap(), 1);
     // Callee value-cell region: one 16-byte row per inline-classify site (plus
     // the shared trash row 0 nursery-callee stores divert to), right after the
     // prop-IC ways. Its base is only known now (the prop-IC size is a
@@ -2207,7 +2249,7 @@ pub fn translate_all(
     // bits are GC pointers).
     let call_cells_base = prop_ic_base + prop_ic_size;
     patch_const(
-        m,
+        &mut encoded,
         call_cell_patches,
         u32::try_from(call_cells_base).unwrap(),
         translate::CALL_CELL_BYTES,
@@ -2221,7 +2263,7 @@ pub fn translate_all(
     // major GC since rows cache shape/site pointers).
     let alloc_cells_base = call_cells_base + call_cells_size;
     patch_const(
-        m,
+        &mut encoded,
         alloc_cell_patches,
         u32::try_from(alloc_cells_base).unwrap(),
         translate::ALLOC_CELL_BYTES,
@@ -2237,7 +2279,7 @@ pub fn translate_all(
     // cached pointer.
     let iof_cells_base = alloc_cells_base + alloc_cells_size;
     patch_const(
-        m,
+        &mut encoded,
         iof_cell_patches,
         u32::try_from(iof_cells_base).unwrap(),
         translate::IOF_CELL_BYTES,
@@ -2252,7 +2294,7 @@ pub fn translate_all(
     // fields are only consulted after those guards pass.
     let construct_cells_base = iof_cells_base + iof_cells_size;
     patch_const(
-        m,
+        &mut encoded,
         construct_cell_patches,
         u32::try_from(construct_cells_base).unwrap(),
         translate::CONSTRUCT_CELL_BYTES,
@@ -2266,7 +2308,7 @@ pub fn translate_all(
     // are GC pointers).
     let intrinsic_cells_base = construct_cells_base + construct_cells_size;
     patch_const(
-        m,
+        &mut encoded,
         intrinsic_cell_patches,
         u32::try_from(intrinsic_cells_base).unwrap(),
         translate::INTRINSIC_CELL_BYTES,
@@ -2279,7 +2321,7 @@ pub fn translate_all(
     }
     let ctor_nslots_base = intrinsic_cells_base + intrinsic_cells_size;
     patch_const(
-        m,
+        &mut encoded,
         ctor_nslots_patch_sites,
         u32::try_from(ctor_nslots_base).unwrap(),
         1,
@@ -2291,6 +2333,7 @@ pub fn translate_all(
         source_id_to_table_func,
         sid_to_index,
         strlit_patches,
+        encoded,
         regex_entries,
         prop_ic_base,
         prop_ic_size,

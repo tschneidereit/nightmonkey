@@ -179,6 +179,10 @@ pub struct Options {
     /// for a reason other than an allowed one (`ForceInterpreter`). This
     /// is how a test lane proves it ran compiled code (`DESIGN.md` §12).
     pub strict_coverage: bool,
+    /// The largest body to emit, in bytes (`--max-body-bytes N`). A low
+    /// limit tests the fallbacks for scripts that are too large. `None` = the
+    /// default, [`Options::body_size_limit`].
+    pub max_body_bytes: Option<usize>,
     /// MIR guard-failure stress mode (`--mir-stress N`): every MIR guard
     /// also fails on every `N`th guard executed, program-wide, to exercise
     /// exits on code that would otherwise stay on the fast path. 0 = off.
@@ -186,8 +190,8 @@ pub struct Options {
     /// The onramp-root policy for inner loops (`--mir-inner-onramp-bytes
     /// N`; `docs/BASELINE.md` §7): an inner loop gets an onramp root only
     /// when its outermost enclosing loop spans at most `N` bytecode bytes,
-    /// since each such root side-enters the loops around it and waffle's
-    /// reducifier duplicates code for that. 0 = outermost loops only.
+    /// since each such root side-enters the loops around it, which then need
+    /// a dispatch block. 0 = outermost loops only.
     /// `None` = the default, [`Options::inner_onramp_bytes`].
     pub mir_inner_onramp_bytes: Option<u32>,
     pub diagnostics: Diagnostics,
@@ -198,6 +202,12 @@ impl Options {
     /// The inner-loop onramp budget in effect (`mir_inner_onramp_bytes`).
     pub fn inner_onramp_bytes(&self) -> u32 {
         self.mir_inner_onramp_bytes.unwrap_or(400)
+    }
+
+    /// The body size limit in effect. The default is the function size
+    /// limit that engines implement: they reject a module if one body exceeds it.
+    pub fn body_size_limit(&self) -> usize {
+        self.max_body_bytes.unwrap_or(7_654_321)
     }
 }
 
@@ -220,6 +230,13 @@ impl Options {
                     arg(flag)?
                         .parse()
                         .map_err(|e| format!("--mir-inner-onramp-bytes: {e}"))?,
+                )
+            }
+            "--max-body-bytes" => {
+                self.max_body_bytes = Some(
+                    arg(flag)?
+                        .parse()
+                        .map_err(|e| format!("--max-body-bytes: {e}"))?,
                 )
             }
             "--mir-stress" => {

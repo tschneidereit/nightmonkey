@@ -175,8 +175,8 @@ Scripts compile in two tiers (`docs/MIR.md`, `docs/BASELINE.md`).
 A script MIR declines compiles as baseline alone; the tier census
 (`--dump-tiers`) records which tier took each script and why others declined.
 MIR and baseline bodies are separate Wasm functions sharing one frame format,
-so the MIR function's CFG may be irreducible (onramps into nested loops); waffle's
-reducifier handles that.
+so the MIR function's CFG may be irreducible (onramps into nested loops). The
+lowering gives such loops a single entry (`wasm/reducible.rs`).
 
 ### Representations and proofs
 

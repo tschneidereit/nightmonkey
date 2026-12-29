@@ -42,7 +42,8 @@ pub fn strip(wasm: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn uleb(b: &[u8], mut i: usize) -> Result<(usize, usize)> {
+/// Read the LEB128 number at `i`. Returns it and the index after it.
+pub fn uleb(b: &[u8], mut i: usize) -> Result<(usize, usize)> {
     let mut v = 0usize;
     let mut shift = 0;
     loop {

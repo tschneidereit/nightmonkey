@@ -12,6 +12,7 @@
 mod codegen;
 pub(crate) use codegen::{env_is_plain, needs_env};
 pub mod layout;
+use codegen::FastPathLimits;
 
 use crate::bytecode::{JSOp, Script};
 use crate::ids::ScriptId;
@@ -147,44 +148,78 @@ pub fn build_body(
     } else {
         resumes
     };
+    // While the body is too large, build it again with fewer inline fast paths.
+    let max_size = ctx.opts.body_size_limit();
+    let mut size = 0;
+    let mut last_values = 0;
+    for limits in FastPathLimits::LADDER {
+        let built = match generate(
+            ctx, m, atoms, source_id, script, is_global, depths.clone(), resumes, onramps, limits,
+        ) {
+            Ok(b) => b,
+            Err(e) => return Ok(Err(e)),
+        };
+        // The limits don't affect every script.
+        let values = built.body.values.len();
+        if values == last_values {
+            continue;
+        }
+        last_values = values;
+        let patches = built.body_off_patches.len() + built.prop_ic_patches.len();
+        size = crate::wasm::wasm_size_bound(&built.body, patches, max_size)?;
+        if size <= max_size {
+            return Ok(Ok(built));
+        }
+    }
+    Ok(Err(format!("body too large for Wasm ({size} bytes)")))
+}
+
+/// Generate the body; `Err(reason)` is a decline.
+#[allow(clippy::too_many_arguments)]
+fn generate(
+    ctx: &TranslateCtx,
+    m: &Module,
+    atoms: &mut AtomTable,
+    source_id: ScriptId,
+    script: &Script,
+    is_global: bool,
+    depths: StackDepths,
+    resumes: &[layout::ResumeWord],
+    onramps: &[(crate::ids::Pc, Vec<layout::ResumeWord>)],
+    fast_paths: FastPathLimits,
+) -> Result<Built, String> {
     let sig = ctx.helpers.night_abi_sig2;
     let body = FunctionBody::new(m, sig);
-    let mut gen = match codegen::Gen::new(
-        ctx, source_id, atoms, script, is_global, body, depths, resumes, onramps,
-    ) {
-        Ok(g) => g,
-        Err(e) => return Ok(Err(e)),
-    };
-    if let Err(e) = gen.run() {
-        return Ok(Err(e));
-    }
+    let mut gen = codegen::Gen::new(
+        ctx, source_id, atoms, script, is_global, body, depths, resumes, onramps, fast_paths,
+    )?;
+    gen.run()?;
     // The design promises reducibility by construction (docs/BASELINE.md
     // §4): check it, so a violation declines just this script, loudly.
     // (No explicit `body.validate()`: waffle's backend runs it on every
     // function anyway, and it is quadratic on long block chains; see
     // waffle's DOMTREE-TODO.md.)
     if let Err(e) = gen.body.verify_reducible() {
-        return Ok(Err(format!("BUG: irreducible body ({e})")));
+        return Err(format!("BUG: irreducible body ({e})"));
     }
     if ctx.opts.diagnostics.stats {
         crate::diag_line!(
-            "night: baseline body sid#{} blocks {} values {} bytecode {}",
+            "night: baseline body sid#{} blocks {} values {} bytecode {} fast paths {:?}/{:?}",
             source_id,
             gen.body.blocks.len(),
             gen.body.values.len(),
-            script.bytecode.len()
+            script.bytecode.len(),
+            fast_paths.outside,
+            fast_paths.in_loops
         );
     }
-    let body_off_patches = std::mem::take(&mut gen.body_off_patches);
-    let main_calls = std::mem::take(&mut gen.main_calls);
-    let prop_ic_patches = std::mem::take(&mut gen.prop_ic_patches);
-    Ok(Ok(Built {
+    Ok(Built {
         sig,
+        body_off_patches: std::mem::take(&mut gen.body_off_patches),
+        main_calls: std::mem::take(&mut gen.main_calls),
+        prop_ic_patches: std::mem::take(&mut gen.prop_ic_patches),
         body: gen.body,
-        body_off_patches,
-        main_calls,
-        prop_ic_patches,
-    }))
+    })
 }
 
 /// The env shapes the baseline prologue can build (`NightEnvSetup`): a

@@ -68,6 +68,48 @@ enum Close {
     Destructuring(u32),
 }
 
+/// Which inline fast paths to emit. Each level includes those before it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Debug)]
+pub(super) enum FastPaths {
+    /// None: every op calls its helper.
+    Helpers,
+    /// Calls that enter a compiled callee directly, dense element reads and
+    /// reads of global bindings.
+    CallsAndElements,
+    /// The first arm of arithmetic, comparisons and ToBoolean: int32 operands
+    /// where the op has an arm for them.
+    FirstArm,
+    /// All arms, including those for doubles.
+    All,
+}
+
+/// The fast paths to emit outside and inside of loops.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct FastPathLimits {
+    pub outside: FastPaths,
+    pub in_loops: FastPaths,
+}
+
+impl FastPathLimits {
+    /// The limits to try until the body is small enough. Code outside of loops
+    /// loses its fast paths first, then the arms that are checked last.
+    pub(super) const LADDER: [FastPathLimits; 7] = {
+        use FastPaths::*;
+        const fn limits(outside: FastPaths, in_loops: FastPaths) -> FastPathLimits {
+            FastPathLimits { outside, in_loops }
+        }
+        [
+            limits(All, All),
+            limits(FirstArm, All),
+            limits(CallsAndElements, All),
+            limits(Helpers, All),
+            limits(Helpers, FirstArm),
+            limits(Helpers, CallsAndElements),
+            limits(Helpers, Helpers),
+        ]
+    };
+}
+
 pub(super) struct Gen<'a> {
     ctx: &'a TranslateCtx<'a>,
     sid: ScriptId,
@@ -141,6 +183,9 @@ pub(super) struct Gen<'a> {
     /// Property-IC way-address placeholders, with their row offsets
     /// (`Outcome::Compiled::prop_ic_patches`).
     pub(super) prop_ic_patches: Vec<(Value, u32)>,
+    fast_paths: FastPathLimits,
+    /// The outermost loops, disjoint and in order.
+    outer_loops: Vec<(Pc, Pc)>,
     /// Whether the script is the engine's own: only those use intrinsics.
     self_hosted: bool,
     /// The op being lowered and its entry depth.
@@ -196,6 +241,7 @@ impl<'a> Gen<'a> {
         depths: StackDepths,
         resumes: &[ResumeWord],
         onramps: &[(Pc, Vec<ResumeWord>)],
+        fast_paths: FastPathLimits,
     ) -> R<Gen<'a>> {
         let layout = FrameLayout::of(script);
         let needs_env = needs_env(script);
@@ -258,6 +304,8 @@ impl<'a> Gen<'a> {
             gen_dispatch_blk: None,
             body_off_patches: vec![],
             prop_ic_patches: vec![],
+            fast_paths,
+            outer_loops: vec![],
             self_hosted: script.parser().opcodes().any(|op| op == JSOp::GetIntrinsic),
             pc: Pc::new(0),
             d: 0,
@@ -574,19 +622,23 @@ impl<'a> Gen<'a> {
         self.store_i64(self.vp, self.layout.site(), bits);
     }
 
-    /// A may-GC, may-throw helper: `helper(cx, top, args...)` with `top`
-    /// above the operand stack at the op's entry depth. Branches to the
-    /// op's exception landing on failure; returns the boxed result the
-    /// helper wrote to `*top` (meaningless for helpers without one).
-    fn rt(&mut self, f: Func, args: &[Value]) -> Value {
+    /// A may-GC, may-throw helper without a result: `helper(cx, top, args...)`
+    /// with `top` above the operand stack at the op's entry depth. Branches to
+    /// the op's exception landing on failure.
+    fn rt(&mut self, f: Func, args: &[Value]) {
         self.set_site(SiteWord::Leaf { pc: self.pc });
         let top = self.top_addr(self.d);
         let mut full = vec![self.cx, top];
         full.extend_from_slice(args);
         let ok = self.call(f, &full, Some(Type::I32)).unwrap();
         self.branch_on_err(ok);
-        let top = self.top_addr(self.d);
-        self.load_i64(top, 0)
+    }
+
+    /// Like [`Gen::rt`], but returns the boxed result that the helper wrote to
+    /// `*top`.
+    fn rt_value(&mut self, f: Func, args: &[Value]) -> Value {
+        self.rt(f, args);
+        self.load_i64(self.vp, self.layout.top(self.d))
     }
 
     /// A may-GC helper that always throws.
@@ -1005,7 +1057,7 @@ impl<'a> Gen<'a> {
                 let script = self.script_ptr();
                 let es = self.h.env_setup;
                 let no_cell = self.i32c(0);
-                let env = self.rt(es, &[self.sp, script, no_cell]);
+                let env = self.rt_value(es, &[self.sp, script, no_cell]);
                 self.set_env(env);
             }
         }
@@ -1013,10 +1065,10 @@ impl<'a> Gen<'a> {
             let args = if self.needs_env {
                 let env = self.env();
                 let f = self.h.arguments_env;
-                self.rt(f, &[self.sp, self.argc, env])
+                self.rt_value(f, &[self.sp, self.argc, env])
             } else {
                 let f = self.h.arguments_;
-                self.rt(f, &[self.sp, self.argc])
+                self.rt_value(f, &[self.sp, self.argc])
             };
             self.store_i64(self.vp, self.layout.args_obj(), args);
         }
@@ -1030,6 +1082,12 @@ impl<'a> Gen<'a> {
             .map(|(h, e)| (Pc::new(h), Pc::new(e)))
             .collect();
         self.loops.sort();
+        for &(header, end) in &self.loops {
+            match self.outer_loops.last_mut() {
+                Some(last) if header < last.1 => last.1 = last.1.max(end),
+                _ => self.outer_loops.push((header, end)),
+            }
+        }
         self.frame_regs();
         for w in self.ext_resumes.clone() {
             if self.depths.at(w.pc).is_none() {
@@ -1663,14 +1721,14 @@ impl<'a> Gen<'a> {
                     self.set_slot(d, r);
                 } else {
                     let av = self.i32c(a);
-                    let r = self.rt(h.string, &[av]);
+                    let r = self.rt_value(h.string, &[av]);
                     self.set_slot(d, r);
                 }
             }
             GetIntrinsic => {
                 let a = self.atom(p.next_uint32().unwrap())?;
                 let av = self.i32c(a);
-                let r = self.rt(h.get_intrinsic, &[av]);
+                let r = self.rt_value(h.get_intrinsic, &[av]);
                 self.set_slot(d, r);
             }
             Object | CallSiteObj => {
@@ -1692,13 +1750,13 @@ impl<'a> Gen<'a> {
                 let idx = p.next_uint32().unwrap();
                 let iv = self.i32c(idx);
                 let script = self.script_ptr();
-                let r = self.rt(h.regexp, &[script, iv]);
+                let r = self.rt_value(h.regexp, &[script, iv]);
                 self.set_slot(d, r);
             }
             BuiltinObject => {
                 let kind = p.next_uint8().unwrap();
                 let k = self.i32c(u32::from(kind));
-                let r = self.rt(h.builtin_object, &[k]);
+                let r = self.rt_value(h.builtin_object, &[k]);
                 self.set_slot(d, r);
             }
 
@@ -1746,7 +1804,7 @@ impl<'a> Gen<'a> {
             CheckReturn => {
                 let thisv = self.slot(d - 1);
                 let rval = self.load_i64(self.vp, self.layout.rval());
-                let r = self.rt(h.check_return, &[thisv, rval]);
+                let r = self.rt_value(h.check_return, &[thisv, rval]);
                 self.set_slot(d - 1, r);
             }
             ThrowSetConst => {
@@ -1781,7 +1839,7 @@ impl<'a> Gen<'a> {
             }
             FunctionThis => self.function_this(),
             GlobalThis => {
-                let r = self.rt(h.global_this, &[]);
+                let r = self.rt_value(h.global_this, &[]);
                 self.set_slot(d, r);
             }
             ArgumentsLength => {
@@ -1800,7 +1858,7 @@ impl<'a> Gen<'a> {
             Rest => {
                 let nformal = u32::from(self.script.nargs).saturating_sub(1);
                 let nf = self.i32c(nformal);
-                let r = self.rt(h.rest, &[self.sp, self.argc, nf]);
+                let r = self.rt_value(h.rest, &[self.sp, self.argc, nf]);
                 self.set_slot(d, r);
             }
             Arguments => self.arguments(),
@@ -1871,7 +1929,7 @@ impl<'a> Gen<'a> {
                 let script = self.script_ptr();
                 let f = self.i32c(fi);
                 let no_cell = self.i32c(0);
-                let r = self.rt(h.lambda, &[env, script, f, no_cell]);
+                let r = self.rt_value(h.lambda, &[env, script, f, no_cell]);
                 self.set_slot(d, r);
             }
             FunWithProto => {
@@ -1880,7 +1938,7 @@ impl<'a> Gen<'a> {
                 let env = self.env();
                 let script = self.script_ptr();
                 let f = self.i32c(fi);
-                let r = self.rt(h.fun_with_proto, &[env, proto, script, f]);
+                let r = self.rt_value(h.fun_with_proto, &[env, proto, script, f]);
                 self.set_slot(d - 1, r);
             }
             PushLexicalEnv | PushClassBodyEnv | PushVarEnv => {
@@ -1893,7 +1951,7 @@ impl<'a> Gen<'a> {
                 let env = self.env();
                 let script = self.script_ptr();
                 let pcv = self.i32c(self.pc.get());
-                let r = self.rt(f, &[env, script, pcv]);
+                let r = self.rt_value(f, &[env, script, pcv]);
                 self.set_env(r);
             }
             EnterWith => {
@@ -1902,7 +1960,7 @@ impl<'a> Gen<'a> {
                 let env = self.env();
                 let script = self.script_ptr();
                 let pcv = self.i32c(self.pc.get());
-                let r = self.rt(h.enter_with, &[env, v, script, pcv]);
+                let r = self.rt_value(h.enter_with, &[env, v, script, pcv]);
                 self.set_env(r);
             }
             FreshenLexicalEnv | RecreateLexicalEnv => {
@@ -1913,7 +1971,7 @@ impl<'a> Gen<'a> {
                     h.recreate_lexical_env
                 };
                 let env = self.env();
-                let r = self.rt(f, &[env]);
+                let r = self.rt_value(f, &[env]);
                 self.set_env(r);
             }
             PopLexicalEnv | LeaveWith => {
@@ -1941,7 +1999,7 @@ impl<'a> Gen<'a> {
                 let for_typeof = self.next_is_typeof(op);
                 let env = self.env();
                 let (av, tv) = (self.i32c(a), self.i32c(u32::from(for_typeof)));
-                let r = self.rt(h.get_name, &[env, av, tv]);
+                let r = self.rt_value(h.get_name, &[env, av, tv]);
                 self.set_slot(d, r);
             }
             BindName | BindUnqualifiedName | DelName => {
@@ -1953,19 +2011,19 @@ impl<'a> Gen<'a> {
                 };
                 let env = self.env();
                 let av = self.i32c(a);
-                let r = self.rt(f, &[env, av]);
+                let r = self.rt_value(f, &[env, av]);
                 self.set_slot(d, r);
             }
             GetBoundName => {
                 let a = self.atom(p.next_uint32().unwrap())?;
                 let env = self.slot(d - 1);
                 let av = self.i32c(a);
-                let r = self.rt(h.get_bound_name, &[env, av]);
+                let r = self.rt_value(h.get_bound_name, &[env, av]);
                 self.set_slot(d - 1, r);
             }
             BindVar => {
                 let env = self.env();
-                let r = self.rt(h.bind_var, &[env]);
+                let r = self.rt_value(h.bind_var, &[env]);
                 self.set_slot(d, r);
             }
             GlobalOrEvalDeclInstantiation => {
@@ -1978,13 +2036,13 @@ impl<'a> Gen<'a> {
                 let a = self.atom(p.next_uint32().unwrap())?;
                 let for_typeof = self.next_is_typeof(op);
                 let (av, tv) = (self.i32c(a), self.i32c(u32::from(for_typeof)));
-                let r = self.rt(h.get_gname, &[av, tv]);
+                let r = self.rt_value(h.get_gname, &[av, tv]);
                 self.set_slot(d, r);
             }
             BindUnqualifiedGName => {
                 let a = self.atom(p.next_uint32().unwrap())?;
                 let av = self.i32c(a);
-                let r = self.rt(h.bind_unqualified_gname, &[av]);
+                let r = self.rt_value(h.bind_unqualified_gname, &[av]);
                 self.set_slot(d, r);
             }
             SetGName | StrictSetGName | SetName | StrictSetName => {
@@ -2092,10 +2150,10 @@ impl<'a> Gen<'a> {
                     num_arm.as_ref().map(|f| f as &NumArm<'_, 'a>),
                     |g| {
                         let r = if op == Add {
-                            g.rt(h.add, &[a, b])
+                            g.rt_value(h.add, &[a, b])
                         } else {
                             let k = g.i32c(binop_kind(op));
-                            g.rt(h.binop, &[k, a, b])
+                            g.rt_value(h.binop, &[k, a, b])
                         };
                         g.set_slot(d - 2, r);
                     },
@@ -2152,10 +2210,10 @@ impl<'a> Gen<'a> {
                     (op != BitNot).then_some(&num_arm as &NumArm<'_, 'a>),
                     |g| {
                         let r = match op {
-                            Neg => g.rt(h.neg, &[a]),
+                            Neg => g.rt_value(h.neg, &[a]),
                             _ => {
                                 let k = g.i32c(binop_kind(op));
-                                g.rt(h.binop, &[k, a, a])
+                                g.rt_value(h.binop, &[k, a, a])
                             }
                         };
                         g.set_slot(d - 1, r);
@@ -2195,6 +2253,10 @@ impl<'a> Gen<'a> {
                 };
                 let a = self.slot(d - 2);
                 let b = self.slot(d - 1);
+                if !self.emits(FastPaths::FirstArm) {
+                    self.compare(kind, a, b);
+                    return Ok(());
+                }
                 let (inline, eq) = self.equality_inline(a, b);
                 self.fast_path(
                     inline,
@@ -2210,6 +2272,9 @@ impl<'a> Gen<'a> {
                     // Two numbers (at least one a double): loose and strict
                     // equality are both IEEE equality (NaN unequal, -0 == 0).
                     |g| {
+                        if !g.emits(FastPaths::All) {
+                            return g.compare(kind, a, b);
+                        }
                         g.number_arms(
                             &[a, b],
                             None,
@@ -2229,19 +2294,23 @@ impl<'a> Gen<'a> {
             }
             Not => {
                 let v = self.slot(d - 1);
+                let set = |g: &mut Self, t| {
+                    let n = g.unop(Operator::I32Eqz, t, Type::I32);
+                    let r = g.boxed_bool(n);
+                    g.set_slot(d - 1, r);
+                };
+                if !self.emits(FastPaths::FirstArm) {
+                    let t = self.truthy(v);
+                    set(self, t);
+                    return Ok(());
+                }
                 let (fast, truth) = self.truthy_inline(v);
                 self.fast_path(
                     fast,
-                    |g, _| {
-                        let n = g.unop(Operator::I32Eqz, truth, Type::I32);
-                        let r = g.boxed_bool(n);
-                        g.set_slot(d - 1, r);
-                    },
+                    |g, _| set(g, truth),
                     |g| {
                         let t = g.truthy(v);
-                        let n = g.unop(Operator::I32Eqz, t, Type::I32);
-                        let r = g.boxed_bool(n);
-                        g.set_slot(d - 1, r);
+                        set(g, t);
                     },
                 );
             }
@@ -2329,7 +2398,11 @@ impl<'a> Gen<'a> {
                 if matches!(op, CallIter | CallContentIter) {
                     self.call_op(h.call_iter, argc, argc + 2, &[]);
                 } else {
-                    self.call_direct_or_generic(argc);
+                    if self.emits(FastPaths::CallsAndElements) {
+                        self.call_direct_or_generic(argc);
+                    } else {
+                        self.call_op(h.call, argc, argc + 2, &[]);
+                    }
                 }
             }
             New | NewContent | SuperCall => {
@@ -2366,7 +2439,7 @@ impl<'a> Gen<'a> {
                     self.i64c(TAG_NULL << 32)
                 };
                 let c = self.i32c(u32::from(construct));
-                let r = self.rt(h.spread_call, &[callee, thisv, arr, nt, c]);
+                let r = self.rt_value(h.spread_call, &[callee, thisv, arr, nt, c]);
                 self.set_slot(d - need, r);
             }
 
@@ -2390,7 +2463,7 @@ impl<'a> Gen<'a> {
                     |g, _| g.set_slot(d - 1, r),
                     |g| {
                         let c = g.i32c(cache);
-                        let r = g.rt(h.get_prop_ic_miss, &[recv, av, c]);
+                        let r = g.rt_value(h.get_prop_ic_miss, &[recv, av, c]);
                         g.set_slot(d - 1, r);
                     },
                 );
@@ -2406,6 +2479,9 @@ impl<'a> Gen<'a> {
                 let v = self.slot(d - 1);
                 self.set_slot(d - 2, v);
             }
+            GetElem if !self.emits(FastPaths::CallsAndElements) => {
+                self.binary(h.get_element, &[], d);
+            }
             GetElem => {
                 let a = self.slot(d - 2);
                 let b = self.slot(d - 1);
@@ -2419,7 +2495,7 @@ impl<'a> Gen<'a> {
                         g.set_slot(d - 2, v);
                     },
                     |g| {
-                        let r = g.rt(h.get_element, &[a, b]);
+                        let r = g.rt_value(h.get_element, &[a, b]);
                         g.set_slot(d - 2, r);
                     },
                 );
@@ -2437,7 +2513,7 @@ impl<'a> Gen<'a> {
                 let a = self.atom(p.next_uint32().unwrap())?;
                 let v = self.slot(d - 1);
                 let (av, sv) = (self.i32c(a), self.i32c(u32::from(op == StrictDelProp)));
-                let r = self.rt(h.del_prop, &[v, av, sv]);
+                let r = self.rt_value(h.del_prop, &[v, av, sv]);
                 self.set_slot(d - 1, r);
             }
             DelElem | StrictDelElem => {
@@ -2457,14 +2533,14 @@ impl<'a> Gen<'a> {
                 let recv = self.slot(d - 2);
                 let base = self.slot(d - 1);
                 let av = self.i32c(a);
-                let r = self.rt(h.get_prop_super, &[recv, base, av]);
+                let r = self.rt_value(h.get_prop_super, &[recv, base, av]);
                 self.set_slot(d - 2, r);
             }
             GetElemSuper => {
                 let recv = self.slot(d - 3);
                 let key = self.slot(d - 2);
                 let base = self.slot(d - 1);
-                let r = self.rt(h.get_elem_super, &[recv, key, base]);
+                let r = self.rt_value(h.get_elem_super, &[recv, key, base]);
                 self.set_slot(d - 3, r);
             }
             SetPropSuper | StrictSetPropSuper => {
@@ -2474,7 +2550,7 @@ impl<'a> Gen<'a> {
                 let v = self.slot(d - 1);
                 let av = self.i32c(a);
                 let sv = self.i32c(u32::from(op == StrictSetPropSuper));
-                let r = self.rt(h.set_prop_super, &[recv, base, av, v, sv]);
+                let r = self.rt_value(h.set_prop_super, &[recv, base, av, v, sv]);
                 self.set_slot(d - 3, r);
             }
             SetElemSuper | StrictSetElemSuper => {
@@ -2483,7 +2559,7 @@ impl<'a> Gen<'a> {
                 let base = self.slot(d - 2);
                 let v = self.slot(d - 1);
                 let sv = self.i32c(u32::from(op == StrictSetElemSuper));
-                let r = self.rt(h.set_elem_super, &[recv, key, base, v, sv]);
+                let r = self.rt_value(h.set_elem_super, &[recv, key, base, v, sv]);
                 self.set_slot(d - 4, r);
             }
 
@@ -2493,7 +2569,7 @@ impl<'a> Gen<'a> {
                 let site = crate::ids::Site::new(self.sid, self.pc);
                 let z = self.i32c(0);
                 let n = self.i32c(self.ctx.lit_nslots_in.get(&site).copied().unwrap_or(0));
-                let r = self.rt(h.new_object, &[z, n]);
+                let r = self.rt_value(h.new_object, &[z, n]);
                 let w = self.ctx.lit_stamps_in.get(&site).map(|&l| (l + 1) | CLASS_WORD_SLOTS);
                 self.stamp_fresh(r, w);
                 self.set_slot(d, r);
@@ -2501,7 +2577,7 @@ impl<'a> Gen<'a> {
             NewArray => {
                 let len = p.next_uint32().unwrap();
                 let (lv, z) = (self.i32c(len), self.i32c(0));
-                let r = self.rt(h.new_array, &[lv, z]);
+                let r = self.rt_value(h.new_array, &[lv, z]);
                 self.set_slot(d, r);
             }
             InitProp | InitHiddenProp | InitLockedProp => {
@@ -2581,7 +2657,7 @@ impl<'a> Gen<'a> {
             NewPrivateName => {
                 let a = self.atom(p.next_uint32().unwrap())?;
                 let av = self.i32c(a);
-                let r = self.rt(h.new_private_name, &[av]);
+                let r = self.rt_value(h.new_private_name, &[av]);
                 self.set_slot(d, r);
             }
             CheckPrivateField => {
@@ -2590,13 +2666,13 @@ impl<'a> Gen<'a> {
                 let obj = self.slot(d - 2);
                 let key = self.slot(d - 1);
                 let (cv, kv) = (self.i32c(u32::from(cond)), self.i32c(u32::from(kind)));
-                let r = self.rt(h.check_private_field, &[obj, key, cv, kv]);
+                let r = self.rt_value(h.check_private_field, &[obj, key, cv, kv]);
                 self.set_slot(d, r);
             }
 
             // --- exceptions ---
             Exception => {
-                let r = self.rt(h.exception, &[]);
+                let r = self.rt_value(h.exception, &[]);
                 self.set_slot(d, r);
             }
             ExceptionAndStack => {
@@ -2653,7 +2729,7 @@ impl<'a> Gen<'a> {
                 } else {
                     self.i64c(UNDEF)
                 };
-                let r = self.rt(h.create_generator, &[callee, env]);
+                let r = self.rt_value(h.create_generator, &[callee, env]);
                 self.set_slot(d, r);
             }
             InitialYield | Yield | Await => {
@@ -2715,26 +2791,26 @@ impl<'a> Gen<'a> {
                 };
                 let v = self.slot(d - 2);
                 let g = self.slot(d - 1);
-                let r = self.rt(f, &[g, v]);
+                let r = self.rt_value(f, &[g, v]);
                 self.set_slot(d - 2, r);
             }
             AsyncReject => {
                 let reason = self.slot(d - 3);
                 let stack = self.slot(d - 2);
                 let g = self.slot(d - 1);
-                let r = self.rt(h.async_reject, &[g, reason, stack]);
+                let r = self.rt_value(h.async_reject, &[g, reason, stack]);
                 self.set_slot(d - 3, r);
             }
             CanSkipAwait => {
                 let v = self.slot(d - 1);
-                let r = self.rt(h.can_skip_await, &[v]);
+                let r = self.rt_value(h.can_skip_await, &[v]);
                 self.set_slot(d, r);
             }
             MaybeExtractAwaitValue => {
                 let v = self.slot(d - 2);
                 let can = self.slot(d - 1);
                 let can = self.unop(Operator::I32WrapI64, can, Type::I32);
-                let r = self.rt(h.maybe_extract_await, &[v, can]);
+                let r = self.rt_value(h.maybe_extract_await, &[v, can]);
                 self.set_slot(d - 2, r);
             }
 
@@ -2743,12 +2819,12 @@ impl<'a> Gen<'a> {
                 let idx = p.next_uint32().unwrap();
                 let script = self.script_ptr();
                 let iv = self.i32c(idx);
-                let r = self.rt(h.bigint, &[script, iv]);
+                let r = self.rt_value(h.bigint, &[script, iv]);
                 self.set_slot(d, r);
             }
             NonSyntacticGlobalThis => {
                 let env = self.env();
-                let r = self.rt(h.non_syntactic_global_this, &[env]);
+                let r = self.rt_value(h.non_syntactic_global_this, &[env]);
                 self.set_slot(d, r);
             }
             SetIntrinsic => {
@@ -2778,7 +2854,7 @@ impl<'a> Gen<'a> {
                 let env = self.env();
                 let script = self.script_ptr();
                 let pcv = self.i32c(self.pc.get());
-                let r = self.rt(h.eval, &[base, av, env, script, pcv]);
+                let r = self.rt_value(h.eval, &[base, av, env, script, pcv]);
                 self.set_slot(d - need, r);
             }
             SpreadEval | StrictSpreadEval => {
@@ -2788,7 +2864,7 @@ impl<'a> Gen<'a> {
                 let env = self.env();
                 let script = self.script_ptr();
                 let pcv = self.i32c(self.pc.get());
-                let r = self.rt(h.spread_eval, &[callee, thisv, arr, env, script, pcv]);
+                let r = self.rt_value(h.spread_eval, &[callee, thisv, arr, env, script, pcv]);
                 self.set_slot(d - 3, r);
             }
             DynamicImport => {
@@ -2797,12 +2873,12 @@ impl<'a> Gen<'a> {
                 let opts = self.slot(d - 1);
                 let script = self.script_ptr();
                 let phase = self.i32c(u32::from(phase));
-                let r = self.rt(h.dynamic_import, &[script, spec, opts, phase]);
+                let r = self.rt_value(h.dynamic_import, &[script, spec, opts, phase]);
                 self.set_slot(d - 2, r);
             }
             ImportMeta => {
                 let script = self.script_ptr();
-                let r = self.rt(h.import_meta, &[script]);
+                let r = self.rt_value(h.import_meta, &[script]);
                 self.set_slot(d, r);
             }
             GetImport => {
@@ -2810,7 +2886,7 @@ impl<'a> Gen<'a> {
                 let env = self.env();
                 let script = self.script_ptr();
                 let pcv = self.i32c(self.pc.get());
-                let r = self.rt(h.get_import, &[env, script, pcv]);
+                let r = self.rt_value(h.get_import, &[env, script, pcv]);
                 self.set_slot(d, r);
             }
             AddDisposable => {
@@ -2824,20 +2900,20 @@ impl<'a> Gen<'a> {
             }
             TakeDisposeCapability => {
                 let env = self.env();
-                let r = self.rt(h.take_dispose_capability, &[env]);
+                let r = self.rt_value(h.take_dispose_capability, &[env]);
                 self.set_slot(d, r);
             }
             CreateSuppressedError => {
                 let e = self.slot(d - 2);
                 let sup = self.slot(d - 1);
-                let r = self.rt(h.create_suppressed_error, &[e, sup]);
+                let r = self.rt_value(h.create_suppressed_error, &[e, sup]);
                 self.set_slot(d - 2, r);
             }
             Resume => {
                 let g = self.slot(d - 3);
                 let v = self.slot(d - 2);
                 let k = self.slot(d - 1);
-                let r = self.rt(h.resume, &[g, v, k]);
+                let r = self.rt_value(h.resume, &[g, v, k]);
                 self.set_slot(d - 3, r);
             }
             ForceInterpreter => return Err(super::FORCE_INTERPRETER.into()),
@@ -2872,6 +2948,18 @@ impl<'a> Gen<'a> {
     }
 
     // --- inline fast paths ------------------------------------------------------
+
+    /// Whether to emit the fast paths of level `paths` at this op.
+    fn emits(&self, paths: FastPaths) -> bool {
+        let next = self.outer_loops.partition_point(|&(header, _)| header <= self.pc);
+        let in_loop = next > 0 && self.pc < self.outer_loops[next - 1].1;
+        let limit = if in_loop {
+            self.fast_paths.in_loops
+        } else {
+            self.fast_paths.outside
+        };
+        paths <= limit
+    }
 
     /// An inline fast path (`docs/BASELINE.md` §3.1): `fast` runs when
     /// `cond` holds and may branch to the slow block it is given, which
@@ -2963,6 +3051,11 @@ impl<'a> Gen<'a> {
         num: Option<&NumArm<'_, 'a>>,
         slow: impl FnOnce(&mut Self),
     ) {
+        // An op's only arm is its first.
+        let num = num.filter(|_| int.is_none() || self.emits(FastPaths::All));
+        if !self.emits(FastPaths::FirstArm) {
+            return slow(self);
+        }
         let k = self.d - u32::try_from(ops.len()).unwrap();
         let join = self.body.add_block();
         let slow_b = self.body.add_block();
@@ -3165,8 +3258,8 @@ impl<'a> Gen<'a> {
     }
 
     /// ToBoolean's inline cases, decided from the tag: int32, boolean,
-    /// undefined and null (the contiguous tags `TAG_INT32..=TAG_NULL`), and
-    /// doubles. Returns (whether `v` is one of them, its truth value if so).
+    /// undefined and null (the contiguous tags `TAG_INT32..=TAG_NULL`), and,
+    /// with `FastPaths::All`, doubles. Returns (whether `v` is one of them, its truth value if so).
     fn truthy_inline(&mut self, v: Value) -> (Value, Value) {
         const _: () = assert!(
             TAG_BOOLEAN == TAG_INT32 + 1
@@ -3185,6 +3278,9 @@ impl<'a> Gen<'a> {
         let z = self.i32c(0);
         let nz = self.binop(Operator::I32Ne, low, z, Type::I32);
         let tagged_truth = self.binop(Operator::I32And, has_payload, nz, Type::I32);
+        if !self.emits(FastPaths::All) {
+            return (tagged, tagged_truth);
+        }
         // A double: neither ±0 nor NaN, i.e. |x| > 0.
         let clear = self.i32c(TAG_CLEAR);
         let is_double = self.binop(Operator::I32LtU, t, clear, Type::I32);
@@ -3200,6 +3296,10 @@ impl<'a> Gen<'a> {
     /// Branch on ToBoolean(`v`): inline for the `truthy_inline` tags, else
     /// through the `to_boolean` helper.
     fn branch_truthy(&mut self, v: Value, if_true: BlockTarget, if_false: BlockTarget) {
+        if !self.emits(FastPaths::FirstArm) {
+            let t = self.truthy(v);
+            return self.cond_br(t, if_true, if_false);
+        }
         let (inline, truth) = self.truthy_inline(v);
         let fast_b = self.body.add_block();
         let slow_b = self.body.add_block();
@@ -3245,7 +3345,7 @@ impl<'a> Gen<'a> {
     /// `[a] -> [f(a)]`.
     fn unary(&mut self, f: Func, d: u32) {
         let a = self.slot(d - 1);
-        let r = self.rt(f, &[a]);
+        let r = self.rt_value(f, &[a]);
         self.set_slot(d - 1, r);
     }
 
@@ -3255,14 +3355,14 @@ impl<'a> Gen<'a> {
         let b = self.slot(d - 1);
         let mut args = vec![a, b];
         args.extend_from_slice(extra);
-        let r = self.rt(f, &args);
+        let r = self.rt_value(f, &args);
         self.set_slot(d - 2, r);
     }
 
     /// `[a, b] -> [compare(kind, a, b)]` through the helper.
     fn compare(&mut self, kind: u32, a: Value, b: Value) {
         let k = self.i32c(kind);
-        let r = self.rt(self.h.compare, &[k, a, b]);
+        let r = self.rt_value(self.h.compare, &[k, a, b]);
         self.set_slot(self.d - 2, r);
     }
 
@@ -3295,7 +3395,7 @@ impl<'a> Gen<'a> {
         let av = self.i32c(argc);
         let mut args = vec![base, av];
         args.extend_from_slice(extra);
-        let r = self.rt(f, &args);
+        let r = self.rt_value(f, &args);
         self.set_slot(d - need, r);
     }
 
@@ -3422,7 +3522,7 @@ impl<'a> Gen<'a> {
         self.cur = box_blk;
         self.live = true;
         let thisv2 = self.load_i64(self.sp, FrameLayout::THIS);
-        let r = self.rt(self.h.box_nonstrict_this, &[thisv2]);
+        let r = self.rt_value(self.h.box_nonstrict_this, &[thisv2]);
         self.set_slot(d, r);
         self.br(Self::goto(join));
         self.cur = obj_blk;
@@ -3445,7 +3545,7 @@ impl<'a> Gen<'a> {
         self.cur = build;
         self.live = true;
         let f = self.h.arguments_;
-        let r = self.rt(f, &[self.sp, self.argc]);
+        let r = self.rt_value(f, &[self.sp, self.argc]);
         self.store_i64(self.vp, self.layout.args_obj(), r);
         self.br(Self::goto(join));
         self.cur = join;

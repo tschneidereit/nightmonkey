@@ -68,7 +68,8 @@ pub struct Prebuilt {
 
 /// Build, optimize and verify `script`'s MIR. Reads only the analysis: the
 /// context and the analysis-time `names` (`build` never sees what codegen
-/// interns), so scripts run it in parallel and in any order.
+/// interns), so scripts run it in parallel and in any order. A panic declines
+/// the script.
 pub fn prebuild(
     ctx: &TranslateCtx,
     names: &crate::ids::Names,
@@ -77,7 +78,7 @@ pub fn prebuild(
     is_global: bool,
 ) -> Prebuilt {
     let mut diag = vec![];
-    let built = (|| {
+    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let (mm, mut f) = build::build(ctx, names, sid, script, is_global)?;
         // Past a size, the body (at tens of bytes of wasm per instruction)
         // would approach wasm's function size limit: baseline alone.
@@ -104,7 +105,8 @@ pub fn prebuild(
             ));
         }
         Ok((mm, f))
-    })();
+    }))
+    .unwrap_or_else(|_| Err("BUG: panic".to_string()));
     Prebuilt { built, diag }
 }
 
@@ -208,6 +210,11 @@ pub fn translate_script(
         Ok(l) => l,
         Err(reason) => return Ok(Err(reason)),
     };
+    let max_size = ctx.opts.body_size_limit();
+    let size = crate::wasm::wasm_size_bound(&lowered.body, lowered.num_patches(), max_size)?;
+    if size > max_size {
+        return Ok(Err(format!("body too large for Wasm ({size} bytes)")));
+    }
     // A lowering bug (a value used where its definition does not
     // dominate) shows here, not at module serialization.
     if ctx.opts.strict_coverage || ctx.opts.mir_stress > 0 {

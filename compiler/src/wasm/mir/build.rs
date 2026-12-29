@@ -5121,10 +5121,9 @@ impl<'s, 'a> Run<'s, 'a> {
     }
 
     /// The onramp-root policy (`docs/BASELINE.md` §7): every outermost
-    /// loop gets a root, which needs no code duplication. An inner loop's
-    /// root side-enters every loop around it, which waffle's reducifier
-    /// pays for by duplicating code, so it gets one only when its
-    /// outermost enclosing loop is small.
+    /// loop gets a root. An inner loop's root side-enters every loop around
+    /// it, which adds a dispatch to each (`make_reducible`), so it gets one
+    /// only when its outermost enclosing loop is small.
     fn wants_onramp(&self, h: Pc) -> bool {
         let outer = self
             .s
@@ -5136,10 +5135,10 @@ impl<'s, 'a> Run<'s, 'a> {
         match outer {
             None => true,
             // Inlined callees make the loops around it bigger than their
-            // bytecode says, and the duplication with them.
+            // bytecode says.
             Some(_) if !self.f.inline_frames.is_empty() => false,
             // Each exit of a function with an elided `arguments` object
-            // creates the object, so duplicating the exits is expensive.
+            // creates the object, so a root's exits are expensive.
             Some(_) if !self.f.frame.elided_args.is_empty() => false,
             Some(len) => len <= self.s.ctx.opts.inner_onramp_bytes(),
         }

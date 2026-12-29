@@ -418,6 +418,34 @@ pub(crate) fn drop_param(f: &mut Func, b: Block, k: usize) {
     }
 }
 
+/// Remove those of `vals` that are params, and the arguments that edges
+/// pass for them.
+fn drop_params(f: &mut Func, vals: &BTreeSet<Value>) {
+    let mut keep: BTreeMap<Block, Vec<bool>> = BTreeMap::new();
+    for &v in vals {
+        if let ValueDef::Param(b, _) = f.values[v].def {
+            keep.entry(b).or_insert_with(|| f.blocks[b].params.iter().map(|p| !vals.contains(p)).collect());
+            f.values[v].def = ValueDef::Unused;
+        }
+    }
+    for (&b, keep) in &keep {
+        let mut k = keep.iter();
+        f.blocks[b].params.retain(|_| *k.next().unwrap());
+        for (n, &q) in f.blocks[b].params.iter().enumerate() {
+            f.values[q].def = ValueDef::Param(b, u32::try_from(n).unwrap());
+        }
+    }
+    for b in f.layout.clone() {
+        let Some(t) = f.terminator(b) else { continue };
+        for e in &mut f.insts[t].succs {
+            if let Some(keep) = keep.get(&e.block) {
+                let mut k = keep.iter();
+                e.args.retain(|_| *k.next().unwrap());
+            }
+        }
+    }
+}
+
 /// A field of a virtual object at a point: not yet added, one value on
 /// every path, or different values on different paths.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -483,6 +511,7 @@ pub fn sroa(m: &Module, f: &mut Func) -> usize {
         let snap = Snapshot {
             uses: uses_of(f, &cfg),
             rpo_pos: cfg.rpo.iter().enumerate().map(|(i, &b)| (b, i)).collect(),
+            loop_state: f.loops.iter().filter_map(|l| l.entry.as_ref()).flat_map(|e| e.state.iter().copied()).collect(),
             cfg,
             preds,
             inst_block,
@@ -521,6 +550,7 @@ pub fn sroa(m: &Module, f: &mut Func) -> usize {
             apply_plan(f, p, &mut inst_block, &mut oom);
             subst.extend(p.subst.iter().map(|(&a, &b)| (a, b)));
         }
+        drop_params(f, &plans.iter().flat_map(|p| p.vals.iter().copied()).collect());
         replace_values(f, &subst);
         // What only the guards' failures reached is dead, and may still
         // name the objects' values: nothing left in it.
@@ -538,6 +568,33 @@ struct Snapshot {
     uses: HashMap<Value, Vec<Use>>,
     inst_block: BTreeMap<Inst, Block>,
     rpo_pos: BTreeMap<Block, usize>,
+    /// The values in the entry states of loops.
+    loop_state: BTreeSet<Value>,
+}
+
+impl Snapshot {
+    /// The blocks that only the failure edges of `guards` lead to. An edge
+    /// into a block from one that it dominates can't be the first way in.
+    fn behind_failures(&self, f: &Func, guards: &[Inst]) -> BTreeSet<Block> {
+        let mut dead: BTreeSet<Block> = BTreeSet::new();
+        let mut work: Vec<Block> = guards.iter().flat_map(|&g| f.insts[g].succs[1..].iter().map(|e| e.block)).collect();
+        while let Some(b) = work.pop() {
+            if dead.contains(&b) || f.roots.iter().any(|r| r.block == b) {
+                continue;
+            }
+            let is_dead = self.preds[&b].iter().all(|p| {
+                let from = self.inst_block[p];
+                dead.contains(&from)
+                    || self.cfg.dominates(b, from)
+                    || (guards.contains(p) && f.insts[*p].succs[0].block != b)
+            });
+            if is_dead {
+                dead.insert(b);
+                work.extend(f.succs(b));
+            }
+        }
+        dead
+    }
 }
 
 /// One object's replacement, in instructions and values.
@@ -688,23 +745,16 @@ fn plan_one(m: &Module, f: &Func, snap: &Snapshot, t: Inst) -> Option<Plan> {
     if layout_guards.iter().any(|(_, keys)| !keys.contains(&crate::mir::types::KeyRange::one(key))) {
         return None;
     }
-    // Where the code can go if the object does not escape: its guards
+    // Where the code can't go if the object does not escape: its guards
     // pass (the class word its allocation wrote is the one they test, and
     // nothing else can reach the object to change it). Uses only their
     // failures reach do not count; if none of the rest escapes it, the
     // assumption holds.
-    let mut reach: BTreeSet<Block> = BTreeSet::new();
-    let mut work: Vec<Block> = f.roots.iter().map(|r| r.block).collect();
-    while let Some(b) = work.pop() {
-        if !reach.insert(b) {
-            continue;
-        }
-        match f.terminator(b) {
-            Some(tt) if guards.contains(&tt) => work.push(f.insts[tt].succs[0].block),
-            _ => work.extend(f.succs(b)),
-        }
+    if !escapes.is_empty() && guards.is_empty() {
+        return None;
     }
-    let live = |i: &Inst| reach.contains(&inst_block[i]);
+    let dead = snap.behind_failures(f, &guards);
+    let live = |i: &Inst| !dead.contains(&inst_block[i]);
     if escapes.iter().any(live) {
         return None;
     }
@@ -736,7 +786,7 @@ fn plan_one(m: &Module, f: &Func, snap: &Snapshot, t: Inst) -> Option<Plan> {
             }
         }
     }
-    if f.loops.iter().any(|l| l.entry.as_ref().is_some_and(|e| e.state.iter().any(|v| vals.contains(v)))) {
+    if vals.iter().any(|v| snap.loop_state.contains(v)) {
         return None;
     }
     // The row: the inits' names, in order; each once.
@@ -752,7 +802,21 @@ fn plan_one(m: &Module, f: &Func, snap: &Snapshot, t: Inst) -> Option<Plan> {
         row.push(name);
     }
     let field_ix = |name| row.iter().position(|&r| r == name);
-    // Field states, forward over the blocks the allocation dominates.
+    // Field states, forward over the blocks between the allocation and what
+    // reads the fields (all dominated by it).
+    let mut between: BTreeSet<Block> = BTreeSet::new();
+    let mut work: Vec<Block> = loads.iter().chain(&exits).map(|i| inst_block[i]).collect();
+    if work.iter().any(|&b| !cfg.dominates(ok.block, b)) {
+        return None;
+    }
+    while let Some(b) = work.pop() {
+        if dead.contains(&b) || !cfg.dominates(ok.block, b) || !between.insert(b) || b == ok.block {
+            continue;
+        }
+        work.extend(preds[&b].iter().map(|p| inst_block[p]));
+    }
+    let mut between: Vec<Block> = between.into_iter().collect();
+    between.sort_by_key(|b| rpo_pos[b]);
     // What a terminator's edge `s` adds: an init's or store's value.
     let edge_def = |f: &Func, i: Inst, s: usize| -> Option<(usize, Value)> {
         let di = &f.insts[i];
@@ -775,16 +839,16 @@ fn plan_one(m: &Module, f: &Func, snap: &Snapshot, t: Inst) -> Option<Plan> {
     let mut changed = true;
     while changed {
         changed = false;
-        for &b in &cfg.rpo {
-            if !cfg.dominates(ok.block, b) || !reach.contains(&b) {
-                continue;
-            }
+        for &b in &between {
             let Some(mut st) = ins.get(&b).cloned() else { continue };
             for &i in &f.blocks[b].insts {
                 if let Some((x, v)) = slot_def(f, i) {
                     st[x] = FieldState::Val(v);
                 }
                 for (s, e) in f.insts[i].succs.iter().enumerate() {
+                    if between.binary_search_by_key(&rpo_pos[&e.block], |b| rpo_pos[b]).is_err() {
+                        continue;
+                    }
                     let mut s2 = st.clone();
                     if let Some((x, v)) = edge_def(f, i, s) {
                         s2[x] = FieldState::Val(v);
@@ -804,10 +868,7 @@ fn plan_one(m: &Module, f: &Func, snap: &Snapshot, t: Inst) -> Option<Plan> {
     // Check every load and exit against the states, and plan.
     let mut subst: BTreeMap<Value, Value> = BTreeMap::new();
     let mut mats: Vec<(Inst, Vec<Value>)> = vec![];
-    for &b in &cfg.rpo {
-        if !cfg.dominates(ok.block, b) || !reach.contains(&b) {
-            continue;
-        }
+    for &b in &between {
         let Some(st) = ins.get(&b) else { continue };
         let mut st = st.clone();
         for &i in &f.blocks[b].insts {
@@ -851,7 +912,6 @@ fn plan_one(m: &Module, f: &Func, snap: &Snapshot, t: Inst) -> Option<Plan> {
             touched.insert(b);
         }
     }
-    let dead = cfg.rpo.iter().copied().filter(|b| !reach.contains(b)).collect();
     Some(Plan {
         t,
         nslots,
@@ -917,19 +977,6 @@ fn apply_plan(f: &mut Func, p: &Plan, inst_block: &mut BTreeMap<Inst, Block>, oo
             f.inst_frame[Inst::from_u32(u32::try_from(k).unwrap())] = frame;
         }
     }
-    // The object's params go (and the arguments edges pass them).
-    let params: Vec<(Block, Value)> = vals
-        .iter()
-        .filter_map(|&v| match f.values[v].def {
-            ValueDef::Param(b, _) => Some((b, v)),
-            _ => None,
-        })
-        .collect();
-    for (b, v) in params {
-        if let Some(k) = f.blocks[b].params.iter().position(|&p| p == v) {
-            drop_param(f, b, k);
-        }
-    }
     // Terminators through the object become jumps to their success edge.
     let term_stores: Vec<Inst> = stores.iter().copied().filter(|&i| f.insts[i].op.is_terminator()).collect();
     for &i in inits.iter().chain(&term_stores).chain(guards.iter()).chain(std::iter::once(&t)) {
@@ -945,10 +992,12 @@ fn apply_plan(f: &mut Func, p: &Plan, inst_block: &mut BTreeMap<Inst, Block>, oo
     let slot_stores = stores.iter().copied().filter(|&i| !f.insts[i].op.is_terminator());
     let dead: BTreeSet<Inst> =
         stamps.iter().chain(convs.iter()).chain(fstores.iter()).chain(loads.iter()).copied().chain(slot_stores).collect();
-    for b in f.layout.clone() {
+    for b in dead.iter().map(|i| inst_block[i]).collect::<BTreeSet<Block>>() {
         f.blocks[b].insts.retain(|i| !dead.contains(i));
     }
     for &v in vals {
-        f.values[v].def = ValueDef::Unused;
+        if !matches!(f.values[v].def, ValueDef::Param(..)) {
+            f.values[v].def = ValueDef::Unused;
+        }
     }
 }

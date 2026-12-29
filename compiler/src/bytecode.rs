@@ -100,16 +100,9 @@ impl Script {
     }
 
     pub fn parser(&self) -> BytecodeParser<'_> {
-        // Try notes are stored in emission-completion order (inner
-        // notes first), not by start offset; sort so the parser can
-        // surface them as their start PC is reached.
-        let mut try_notes = self.try_notes.clone();
-        try_notes.sort_by_key(|n| n.start);
         BytecodeParser {
             pc: Pc::new(0),
             data: &self.bytecode[..],
-            try_notes,
-            try_note_idx: 0,
             resume_offsets: &self.resume_offsets[..],
         }
     }
@@ -118,8 +111,6 @@ impl Script {
 pub struct BytecodeParser<'a> {
     pc: Pc,
     data: &'a [u8],
-    try_notes: Vec<TryNote>,
-    try_note_idx: usize,
     resume_offsets: &'a [Pc],
 }
 
@@ -143,21 +134,6 @@ impl<'a> BytecodeParser<'a> {
     pub fn next_op(&mut self) -> Option<JSOp> {
         let byte = self.read_byte()?;
         Some(JSOp::from_byte(byte).expect("Invalid bytecode"))
-    }
-
-    pub fn try_note_at_pc(&mut self) -> Option<TryNote> {
-        // Multiple notes can start at the same PC (e.g. a for-of
-        // loop's ForOf and iterator-close ranges); callers loop until
-        // None.
-        if self.try_note_idx < self.try_notes.len()
-            && self.try_notes[self.try_note_idx].start <= self.pc
-        {
-            let ret = self.try_notes[self.try_note_idx];
-            self.try_note_idx += 1;
-            Some(ret)
-        } else {
-            None
-        }
     }
 
     pub fn next_uint8(&mut self) -> Option<u8> {
@@ -864,10 +840,6 @@ impl<'a> BytecodeParser<'a> {
             let consumed = u32::try_from(before - self.data.len()).unwrap();
             assert_eq!(consumed, op.len(), "bytecode length mismatch for {op:?}");
             pc += consumed;
-
-            while let Some(note) = self.try_note_at_pc() {
-                visitor.try_note(Pc::new(pc), &note);
-            }
         }
         visitor
     }
@@ -875,7 +847,6 @@ impl<'a> BytecodeParser<'a> {
 
 pub trait OpcodeVisitor {
     fn before_op(&mut self, _pc: Pc, _op: JSOp, _nuses: usize, _ndefs: usize) {}
-    fn try_note(&mut self, _pc: Pc, _note: &TryNote) {}
     fn undefined(&mut self) {}
     fn null(&mut self) {}
     fn false_(&mut self) {}

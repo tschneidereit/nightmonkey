@@ -47,10 +47,11 @@ pub fn pea(m: &Module, f: &mut Func) -> usize {
     let mut tried: BTreeSet<Inst> = BTreeSet::new();
     // A declined object changes nothing, so the CFG (and the candidates
     // in its order) holds until one is rewritten.
-    let mut cfg: Option<Cfg> = None;
+    let mut tables: Option<Tables> = None;
     for _ in 0..MAX_TRIES {
-        let c = cfg.get_or_insert_with(|| Cfg::new(f));
+        let c = tables.get_or_insert_with(|| Tables::new(f));
         let Some(t) = c
+            .cfg
             .rpo
             .iter()
             .filter_map(|&b| f.terminator(b))
@@ -62,7 +63,7 @@ pub fn pea(m: &Module, f: &mut Func) -> usize {
         let before = f.insts.len();
         if pea_one(m, f, c, t, &mut tried) {
             n += 1;
-            cfg = None;
+            tables = None;
         }
         // The objects it materializes are real from their birth: trying
         // them again would virtualize what it just materialized.
@@ -102,55 +103,75 @@ enum UseKind {
     Escape,
 }
 
+/// What `pea_one` reads of the function. It holds until an object is rewritten.
+struct Tables {
+    cfg: Cfg,
+    preds: BTreeMap<Block, Vec<Inst>>,
+    bpreds: BTreeMap<Block, Vec<Block>>,
+    inst_block: BTreeMap<Inst, Block>,
+    uses_of: BTreeMap<Value, Vec<(Inst, usize)>>,
+    edge_uses: BTreeMap<Value, Vec<(Inst, usize, usize)>>,
+    rpo_pos: BTreeMap<Block, usize>,
+}
+
+impl Tables {
+    fn new(f: &Func) -> Tables {
+        let cfg = Cfg::new(f);
+        let mut preds: BTreeMap<Block, Vec<Inst>> = BTreeMap::new();
+        let mut bpreds: BTreeMap<Block, Vec<Block>> = BTreeMap::new();
+        for &b in &cfg.rpo {
+            if let Some(tt) = f.terminator(b) {
+                for e in &f.insts[tt].succs {
+                    let p = preds.entry(e.block).or_default();
+                    if !p.contains(&tt) {
+                        p.push(tt);
+                    }
+                    let q = bpreds.entry(e.block).or_default();
+                    if !q.contains(&b) {
+                        q.push(b);
+                    }
+                }
+            }
+        }
+        let mut inst_block: BTreeMap<Inst, Block> = BTreeMap::new();
+        for &b in &cfg.rpo {
+            for &i in &f.blocks[b].insts {
+                inst_block.insert(i, b);
+            }
+        }
+        let mut uses_of: BTreeMap<Value, Vec<(Inst, usize)>> = BTreeMap::new();
+        let mut edge_uses: BTreeMap<Value, Vec<(Inst, usize, usize)>> = BTreeMap::new();
+        for &b in &cfg.rpo {
+            for &i in &f.blocks[b].insts {
+                for (k, &a) in f.insts[i].args.iter().enumerate() {
+                    uses_of.entry(a).or_default().push((i, k));
+                }
+                for (s, e) in f.insts[i].succs.iter().enumerate() {
+                    for (k, a) in e.args.iter().enumerate() {
+                        if let EdgeArg::Value(v) = a {
+                            edge_uses.entry(*v).or_default().push((i, s, k));
+                        }
+                    }
+                }
+            }
+        }
+        let rpo_pos = cfg.rpo.iter().enumerate().map(|(i, &b)| (b, i)).collect();
+        Tables { cfg, preds, bpreds, inst_block, uses_of, edge_uses, rpo_pos }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
-fn pea_one(m: &Module, f: &mut Func, cfg: &Cfg, t: Inst, tried: &mut BTreeSet<Inst>) -> bool {
+fn pea_one(m: &Module, f: &mut Func, tables: &Tables, t: Inst, tried: &mut BTreeSet<Inst>) -> bool {
+    let Tables { cfg, preds, bpreds, inst_block, uses_of, edge_uses, rpo_pos } = tables;
     let d = f.insts[t].clone();
     let Opcode::LitNew(nslots) = d.op else { return false };
     let ok = d.succs[0].clone();
     let Some(k0) = ok.args.iter().position(|a| *a == EdgeArg::Out(0)) else { return false };
     let obj = f.blocks[ok.block].params[k0];
-    let mut preds: BTreeMap<Block, Vec<Inst>> = BTreeMap::new();
-    let mut bpreds: BTreeMap<Block, Vec<Block>> = BTreeMap::new();
-    for &b in &cfg.rpo {
-        if let Some(tt) = f.terminator(b) {
-            for e in &f.insts[tt].succs {
-                let p = preds.entry(e.block).or_default();
-                if !p.contains(&tt) {
-                    p.push(tt);
-                }
-                let q = bpreds.entry(e.block).or_default();
-                if !q.contains(&b) {
-                    q.push(b);
-                }
-            }
-        }
-    }
     if preds.get(&ok.block).map(Vec::as_slice) != Some(&[t]) {
         return false;
     }
-    let mut inst_block: BTreeMap<Inst, Block> = BTreeMap::new();
-    for &b in &cfg.rpo {
-        for &i in &f.blocks[b].insts {
-            inst_block.insert(i, b);
-        }
-    }
     // The object's aliases and their uses.
-    let mut uses_of: BTreeMap<Value, Vec<(Inst, usize)>> = BTreeMap::new();
-    let mut edge_uses: BTreeMap<Value, Vec<(Inst, usize, usize)>> = BTreeMap::new();
-    for &b in &cfg.rpo {
-        for &i in &f.blocks[b].insts {
-            for (k, &a) in f.insts[i].args.iter().enumerate() {
-                uses_of.entry(a).or_default().push((i, k));
-            }
-            for (s, e) in f.insts[i].succs.iter().enumerate() {
-                for (k, a) in e.args.iter().enumerate() {
-                    if let EdgeArg::Value(v) = a {
-                        edge_uses.entry(*v).or_default().push((i, s, k));
-                    }
-                }
-            }
-        }
-    }
     let mut vals: BTreeSet<Value> = BTreeSet::from([obj]);
     let mut work = vec![obj];
     let mut kinds: BTreeMap<Inst, UseKind> = BTreeMap::new();
@@ -277,7 +298,8 @@ fn pea_one(m: &Module, f: &mut Func, cfg: &Cfg, t: Inst, tried: &mut BTreeSet<In
         return false;
     }
     // Phases: real once any path in has escaped.
-    let rpo: Vec<Block> = cfg.rpo.iter().copied().filter(|b| region.contains(b)).collect();
+    let mut rpo: Vec<Block> = region.iter().copied().collect();
+    rpo.sort_by_key(|b| rpo_pos[b]);
     let mut real_in: BTreeMap<Block, bool> = BTreeMap::new();
     let mut real_out: BTreeMap<Block, bool> = BTreeMap::new();
     let mut changed = true;
@@ -299,7 +321,6 @@ fn pea_one(m: &Module, f: &mut Func, cfg: &Cfg, t: Inst, tried: &mut BTreeSet<In
     // Field values over the virtual part (as `sroa`'s): the row from the
     // inits, in order.
     let mut row = vec![];
-    let rpo_pos: BTreeMap<Block, usize> = cfg.rpo.iter().enumerate().map(|(i, &b)| (b, i)).collect();
     let mut inits: Vec<Inst> = kinds.iter().filter(|(_, k)| **k == UseKind::Init).map(|(&i, _)| i).collect();
     inits.sort_by_key(|i| (rpo_pos[&inst_block[i]], f.blocks[inst_block[i]].insts.iter().position(|x| x == i)));
     for &i in &inits {
@@ -562,6 +583,7 @@ fn pea_one(m: &Module, f: &mut Func, cfg: &Cfg, t: Inst, tried: &mut BTreeSet<In
     }
 
     // --- Rewrite. ---
+    let mut inst_block = inst_block.clone();
     for &b in &strays {
         f.blocks[b].insts.clear();
         f.add_inst(b, Opcode::Unreachable, vec![], &[], vec![]);
