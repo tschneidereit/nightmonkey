@@ -998,6 +998,31 @@ impl Opcode {
         }
     }
 
+    /// Whether the op may run on a magic value. The bytecode checks a binding
+    /// only at its first use in a scope, so an op moved ahead of a loop may
+    /// run before the check, on the marker of an uninitialized binding. Its
+    /// result isn't used then.
+    fn accepts_magic(&self) -> bool {
+        use Opcode::*;
+        matches!(
+            self,
+            Box | Weaken
+                | GuardUnbox(_)
+                | GuardTags(_)
+                | GetPropData(_)
+                | JsToBool
+                | JsTypeof
+                | JsTypeofEq(_)
+                | JsConstantStrictEq(_)
+        )
+    }
+
+    /// Whether the op, on operands of types `args`, may run where the program
+    /// would not have reached it.
+    pub fn may_run_early(&self, args: &[Type]) -> bool {
+        self.accepts_magic() || !args.iter().any(|t| matches!(t, Type::Val(v) if v.tags.magic))
+    }
+
     pub fn is_terminator(&self) -> bool {
         matches!(
             self,
@@ -2520,6 +2545,23 @@ impl Opcode {
             KillSite::OkEdge
         } else {
             KillSite::Op
+        }
+    }
+
+    /// What this op kills on its successor edges of role `role`. If the op can
+    /// add a property to any object, by running JS or by itself, that includes
+    /// claims on objects under construction on `ok_clean`: the stamp epoch
+    /// doesn't move for these objects.
+    pub fn kill_on(&self, fx: &Effects, role: SuccRole) -> KillPattern {
+        match (self.kill_site(fx), role) {
+            (KillSite::OkEdge, SuccRole::Ok | SuccRole::Err)
+            | (KillSite::DirtyEdge, SuccRole::OkDirty | SuccRole::Err) => fx.kill,
+            (KillSite::DirtyEdge, SuccRole::OkClean)
+                if fx.may_run_js || matches!(self, Opcode::SetPropData(_) | Opcode::SetElemData) =>
+            {
+                KillPattern::of(KillSet::CONSTRUCTING)
+            }
+            _ => KillPattern::NONE,
         }
     }
 }

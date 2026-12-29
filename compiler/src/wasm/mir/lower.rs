@@ -4959,10 +4959,11 @@ impl<'a> Lower<'a> {
                 self.guard(inst, ok, &[])?;
             }
             Opcode::MethodLoad { cell, atom, script } => {
-                // The receiver's prototype is the one the cell is armed
-                // for (an unarmed cell holds 0, an unarmable one 1): the
-                // function there. Else, if unarmed, the runtime arms it
-                // for this prototype (a leaf) and it is tested again.
+                // The receiver's base shape, which determines its prototype,
+                // is the one the cell is armed for (an unarmed cell holds 0,
+                // an unarmable one 1): the function there. Else, if unarmed,
+                // the runtime arms it for this one (a leaf) and it is
+                // tested again.
                 let sa = self
                     .mm
                     .script_addrs
@@ -4972,9 +4973,8 @@ impl<'a> Lower<'a> {
                 let c = self.i32c(cell);
                 let shape = self.load_i32(a[0], SHAPE_OFFSET);
                 let base = self.load_i32(shape, SHAPE_BASESHAPE_OFFSET);
-                let proto = self.load_i32(base, BASESHAPE_PROTO_OFFSET);
                 let p = self.load_i32(c, 0);
-                let hit = self.bin(Operator::I32Eq, proto, p, Type::I32);
+                let hit = self.bin(Operator::I32Eq, base, p, Type::I32);
                 // CLOSED (the receiver is of a published layout: its word
                 // is a stamp's).
                 let w = self.load_i32(a[0], OBJ_CLASS_IDX_OFFSET);
@@ -8016,7 +8016,7 @@ impl<'a> Lower<'a> {
     }
 
     /// The construct `this` for a direct construct:
-    /// with the site's cell describing the callee
+    /// with the site's cell describing `new_target`
     /// (its shape, under the live IC generation) and its live `.prototype`
     /// still the cached one, a nursery bump of the cached empty `this`;
     /// else `create_this`, which also fills the cell. Leaves `this` at
@@ -8046,7 +8046,7 @@ impl<'a> Lower<'a> {
     ) -> Value {
         let done = self.body.add_block();
         let ok_p = self.body.add_blockparam(done, Type::I32);
-        let (this_v, slow, cell) = self.construct_this_inline(callee, proto, word);
+        let (this_v, slow, cell) = self.construct_this_inline(new_target, proto, word);
         self.store_i64(top, 0, this_v);
         let one = self.i32c(1);
         self.terminate(Terminator::Br {
@@ -8212,17 +8212,17 @@ impl<'a> Lower<'a> {
     }
 
     /// `construct_this_with`'s inline half: with the site's cell
-    /// describing the callee (and its `.prototype`), bump-allocate the
+    /// describing `new_target` (and its `.prototype`), bump-allocate the
     /// object in the nursery and fill its header. Leaves the current
     /// block at the success point with the boxed object; returns it, the
     /// (empty) slow block every miss branches to, and the cell. Runs no
     /// code and cannot GC: the slow block's helper call can.
-    fn construct_this_inline(&mut self, callee: Value, proto: Option<Value>, word: u32) -> (Value, Block, Value) {
+    fn construct_this_inline(&mut self, new_target: Value, proto: Option<Value>, word: u32) -> (Value, Block, Value) {
         let cell = self.i32c(CONSTRUCT_CELL_ADDR_PLACEHOLDER);
         let idx = self.atoms.next_construct_cell();
         self.construct_cell_patches.push((cell, idx + 1));
         let slow = self.body.add_block();
-        let cptr = self.un(Operator::I32WrapI64, callee, Type::I32);
+        let cptr = self.un(Operator::I32WrapI64, new_target, Type::I32);
         let ashape = self.load_i32(cell, 0);
         let cshape = self.load_i32(cell, CONSTRUCT_CELL_CTORSHAPE);
         let cgen = self.load_i32(cell, CONSTRUCT_CELL_GEN);
@@ -8234,14 +8234,14 @@ impl<'a> Lower<'a> {
         let s_ok = self.bin(Operator::I32Eq, cshape, live_shape, Type::I32);
         let g_ok = self.bin(Operator::I32Eq, cgen, live_gen, Type::I32);
         // With the prototype given, the cell's shape is the object's for
-        // it, whoever the callee's shape is.
+        // it, whatever the shape of `new_target` is.
         let hit = if proto.is_some() { filled } else { self.bin(Operator::I32And, filled, s_ok, Type::I32) };
         let hit = self.bin(Operator::I32And, hit, g_ok, Type::I32);
         self.check(hit, slow);
         let pval = match proto {
             Some(p) => p,
             None => {
-                // A reassigned `.prototype` keeps the callee's shape.
+                // A reassigned `.prototype` keeps the shape of `new_target`.
                 let enc = self.load_i32(cell, CONSTRUCT_CELL_PROTOSLOTENC);
                 let one = self.i32c(1);
                 let dynamic = self.bin(Operator::I32And, enc, one, Type::I32);

@@ -92,6 +92,13 @@ pub struct ScriptPos {
 }
 
 impl Script {
+    /// The innermost scope note that covers `pc`: the last one, since notes are
+    /// nested and ordered by their start. Where `break`, `continue` or `return`
+    /// leaves a block, a note in that of the block has the scope outside of it.
+    pub fn scope_note_at(&self, pc: Pc) -> Option<&ScopeNote> {
+        self.scope_notes.iter().rev().find(|n| pc >= n.start && pc < n.start + n.length)
+    }
+
     pub fn parser(&self) -> BytecodeParser<'_> {
         // Try notes are stored in emission-completion order (inner
         // notes first), not by start offset; sort so the parser can

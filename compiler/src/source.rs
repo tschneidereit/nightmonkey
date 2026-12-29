@@ -196,22 +196,12 @@ pub fn aliased_scope_at(
     pc: crate::ids::Pc,
     hops: u16,
 ) -> Option<SourceObjectId> {
-    let mut cur: Option<SourceObjectId> = None;
-    let mut best_len = u32::MAX;
-    for n in &script.scope_notes {
-        if n.gcthing_index == u32::MAX {
-            continue;
+    let mut cur = match script.scope_note_at(pc) {
+        Some(n) if n.gcthing_index != u32::MAX => {
+            script.gcthings.get(n.gcthing_index as usize).copied().filter(|gc| !gc.is_other())
         }
-        if pc >= n.start && pc < n.start + n.length && n.length < best_len {
-            if let Some(&gc) = script.gcthings.get(n.gcthing_index as usize) {
-                if !gc.is_other() {
-                    cur = Some(gc);
-                    best_len = n.length;
-                }
-            }
-        }
-    }
-    let mut cur = cur.or(script.body_scope)?;
+        _ => script.body_scope,
+    }?;
     let mut remaining = i32::from(hops);
     loop {
         let SourceObject::Scope(ScopeData {

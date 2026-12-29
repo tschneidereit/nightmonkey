@@ -569,10 +569,11 @@ bool js::NightSnapshotCaptureHeap(JSContext* cx) {
       }
 
       // `slotsExact` (kind bit 8): the object's own properties are exactly
-      // data-atom properties at slots 0..n-1, all fixed, non-dictionary --
-      // the precondition for the compiler to stamp this image object with
-      // a SLOTS-carrying layout word (a skipped accessor or non-atom key
-      // shifts positions, so a props-list match alone is not enough).
+      // writable data-atom properties at slots 0..n-1, all fixed,
+      // non-dictionary -- the precondition for the compiler to stamp this
+      // image object with a SLOTS-carrying layout word (a skipped accessor or
+      // non-atom key shifts positions, so a props-list match alone is not
+      // enough, and compiled code writes the slots).
       bool slotsExact = !nobj->inDictionaryMode();
       js::Vector<uint32_t, 8, SystemAllocPolicy> propSlots;
       for (ShapePropertyIter<NoGC> iter(nobj->shape()); !iter.done(); iter++) {
@@ -585,7 +586,7 @@ bool js::NightSnapshotCaptureHeap(JSContext* cx) {
           slotsExact = false;
           continue;
         }
-        if (iter->slot() >= nobj->numFixedSlots()) {
+        if (iter->slot() >= nobj->numFixedSlots() || !iter->writable()) {
           slotsExact = false;
         }
         if (!propSlots.append(iter->slot())) {

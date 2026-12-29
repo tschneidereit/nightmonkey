@@ -60,10 +60,10 @@ struct NightArrayAllocCell {
 };
 
 // A construct site's row: an alloc cell for the fresh `this`, plus the guard
-// words the inline path checks before replaying it -- the constructor's own
-// shape and the property-IC generation, then a LIVE re-read of the
-// constructor's `.prototype` (a reassignment is a slot write, so the ctor
-// shape alone would not catch it).
+// words the inline path checks before replaying it -- the shape of `new.target`
+// (`ctorShape`) and the property-IC generation, then a LIVE re-read of the
+// `.prototype` of `new.target` (a reassignment is a slot write, so the shape
+// alone would not catch it).
 struct NightConstructCell {
   NightAllocCell alloc;
   uint32_t ctorShape;

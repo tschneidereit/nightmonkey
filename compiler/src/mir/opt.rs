@@ -17,7 +17,7 @@ use crate::mir::entity::{Block, Inst, Value};
 use crate::mir::func::{Edge, EdgeArg, Func, RootKind, ValueDef};
 use crate::mir::module::Module;
 use crate::mir::ops::{effects, signature, ArithOp, Effects, KillSite, Opcode, SuccRole};
-use crate::mir::types::{is_subtype, IRange, Type};
+use crate::mir::types::{is_subtype, IRange, KillPattern, Type};
 
 /// A guard's identity: its op (with its static params) and its operand.
 type GuardKey = (Opcode, Value);
@@ -28,14 +28,11 @@ fn fence_kills(m: &Module, f: &Func, t: Inst, k: usize, v: Value) -> bool {
     let d = &f.insts[t];
     let tys: Vec<Type> = d.args.iter().map(|&a| f.values[a].ty).collect();
     let fx = effects(&d.op, &tys, m);
-    let fence_role = match d.op.kill_site(&fx) {
-        KillSite::OkEdge => SuccRole::Ok,
-        KillSite::DirtyEdge => SuccRole::OkDirty,
-        KillSite::Op => return fx.kill.matches(&f.values[v].ty),
-        KillSite::None => return false,
+    let kill = match d.op.kill_site(&fx) {
+        KillSite::Op => fx.kill,
+        _ => d.op.roles().get(k).map_or(KillPattern::NONE, |&r| d.op.kill_on(&fx, r)),
     };
-    let role = d.op.roles().get(k).copied();
-    (role == Some(fence_role) || role == Some(SuccRole::Err)) && fx.kill.matches(&f.values[v].ty)
+    kill.matches(&f.values[v].ty)
 }
 
 /// A guard's operand up to unboxing: `unbox` is a pure function of its
@@ -71,6 +68,8 @@ pub(super) fn is_guard(op: &Opcode) -> bool {
 fn check_implies(a: &Opcode, b: &Opcode) -> bool {
     match (a, b) {
         (Opcode::CheckBinding(x, ka), Opcode::CheckBinding(y, kb)) => x == y && ka.implies(*kb),
+        // The type names the function's script only, which two methods can share.
+        (Opcode::MethodLoad { .. }, _) => a == b,
         _ => true,
     }
 }
@@ -1202,6 +1201,11 @@ pub fn thread_jumps(f: &mut Func) -> usize {
                 if !ok || (!quiet && copies.iter().any(|&(i, _)| f.insts[i].op == Opcode::Weaken)) {
                     break;
                 }
+                // A value made in the block of an `exit.inline` can't be passed
+                // on its edges (`verify::inline_exits`).
+                if matches!(f.insts[t].op, Opcode::ExitInline { .. }) && !copies.is_empty() {
+                    break;
+                }
                 copies.reverse();
                 for (i, r) in copies {
                     let d = f.insts[i].clone();
@@ -1494,50 +1498,59 @@ pub fn fold_guards(m: &Module, f: &mut Func) -> usize {
     for r in &f.roots {
         avail_in.insert(r.block, Some(HashMap::new()));
     }
+    // Drops the facts that `i` ends wherever it goes on, and returns its
+    // effects.
+    let pass = |f: &Func, i: Inst, cur: &mut HashMap<GuardKey, Value>| {
+        let d = &f.insts[i];
+        let tys: Vec<Type> = d.args.iter().map(|&v| f.values[v].ty).collect();
+        let fx = effects(&d.op, &tys, m);
+        if d.op.kill_site(&fx) == KillSite::Op {
+            cur.retain(|_, v| !fx.kill.matches(&f.values[*v].ty));
+        }
+        // A fuse can blow wherever JS runs, and blowing one bumps no
+        // epoch: its check is not kept across such an op, clean edge
+        // or not.
+        if fx.may_run_js {
+            cur.retain(|(op, _), _| !matches!(op, Opcode::CheckFuse(_) | Opcode::CheckBinding(..)));
+        }
+        // A method's holder property may change by any write, script or
+        // not (a data store to the holder runs none).
+        if fx.may_run_js || !fx.writes.is_empty() || !fx.kill.is_empty() {
+            cur.retain(|(op, _), _| !matches!(op, Opcode::MethodLoad { .. }));
+        }
+        if let Opcode::Restamp(r) = d.op {
+            cur.retain(|_, v| !m.restamp_ends(r, &f.values[*v].ty));
+        }
+        fx
+    };
+    // The facts at the terminator of `b`.
+    let at_end = |f: &Func, b: Block, mut cur: HashMap<GuardKey, Value>| {
+        if let Some((_, before)) = f.blocks[b].insts.split_last() {
+            for &i in before {
+                pass(f, i, &mut cur);
+            }
+        }
+        cur
+    };
     let edge_out = |f: &Func, b: Block, avail: &HashMap<GuardKey, Value>| {
         // What each successor edge of `b` hands on.
         let mut out: Vec<(Block, HashMap<GuardKey, Value>)> = vec![];
-        let mut cur = avail.clone();
-        let insts = &f.blocks[b].insts;
-        for (idx, &i) in insts.iter().enumerate() {
-            let d = &f.insts[i];
-            let tys: Vec<Type> = d.args.iter().map(|&v| f.values[v].ty).collect();
-            let fx = effects(&d.op, &tys, m);
-            let site = d.op.kill_site(&fx);
-            if site == KillSite::Op {
-                cur.retain(|_, v| !fx.kill.matches(&f.values[*v].ty));
+        let mut cur = at_end(f, b, avail.clone());
+        let Some(&i) = f.blocks[b].insts.last() else { return out };
+        let d = &f.insts[i];
+        let fx = pass(f, i, &mut cur);
+        for (role, e) in f.succ_edges(i) {
+            let mut a = cur.clone();
+            let kill = d.op.kill_on(&fx, role);
+            if !kill.is_empty() {
+                a.retain(|_, v| !kill.matches(&f.values[*v].ty));
             }
-            // A fuse can blow wherever JS runs, and blowing one bumps no
-            // epoch: its check is not kept across such an op, clean edge
-            // or not.
-            if fx.may_run_js {
-                cur.retain(|(op, _), _| !matches!(op, Opcode::CheckFuse(_) | Opcode::CheckBinding(..)));
-            }
-            // A method's holder property may change by any write, script or
-            // not (a data store to the holder runs none).
-            if fx.may_run_js || !fx.writes.is_empty() || !fx.kill.is_empty() {
-                cur.retain(|(op, _), _| !matches!(op, Opcode::MethodLoad { .. }));
-            }
-            if idx + 1 != insts.len() {
-                continue;
-            }
-            for (role, e) in f.succ_edges(i) {
-                let mut a = cur.clone();
-                let fence = matches!(
-                    (site, role),
-                    (KillSite::OkEdge, SuccRole::Ok | SuccRole::Err)
-                        | (KillSite::DirtyEdge, SuccRole::OkDirty | SuccRole::Err)
-                );
-                if fence {
-                    a.retain(|_, v| !fx.kill.matches(&f.values[*v].ty));
+            if role == SuccRole::Ok && is_guard(&d.op) {
+                if let Some(v) = ok_output(f, e) {
+                    a.insert((d.op, guard_arg(f, d)), v);
                 }
-                if role == SuccRole::Ok && is_guard(&d.op) {
-                    if let Some(v) = ok_output(f, e) {
-                        a.insert((d.op, guard_arg(f, d)), v);
-                    }
-                }
-                out.push((e.block, a));
             }
+            out.push((e.block, a));
         }
         out
     };
@@ -1600,12 +1613,10 @@ pub fn fold_guards(m: &Module, f: &mut Func) -> usize {
         let known: Option<(Option<Opcode>, Value, Type)> = match (by_type, x) {
             (Some((op, t)), Some(x)) => Some((op, x, t)),
             _ => {
-                // A guard ends its block, so what reaches it is the
-                // block's entry set.
                 // The same guard, or one of its kind on the same value
                 // whose output implies this one's (a layout within the
                 // range guarded here).
-                let avail = avail_in.get(&b).cloned().flatten().unwrap_or_default();
+                let avail = at_end(f, b, avail_in.get(&b).cloned().flatten().unwrap_or_default());
                 let cx = guard_arg(f, &d);
                 let mut hits: Vec<Value> = avail
                     .iter()
@@ -1986,8 +1997,8 @@ const LICM: bool = true;
 /// defined outside the loop (or hoisted), moves to the end of the loop's
 /// preheader. Such an op is safe to run once before the loop even where
 /// the loop would not have reached it (a `load_slot`'s receiver type
-/// proves the slot). Constants stay (nothing to save). Returns how many
-/// moved.
+/// proves the slot; `Opcode::may_run_early`). Constants stay (nothing to
+/// save). Returns how many moved.
 pub fn licm(m: &Module, f: &mut Func) -> usize {
     let cfg = Cfg::new(f);
     let mut preds: BTreeMap<Block, Vec<Block>> = BTreeMap::new();
@@ -2082,7 +2093,9 @@ pub fn licm(m: &Module, f: &mut Func) -> usize {
                 let tys: Vec<Type> = d.args.iter().map(|&v| f.values[v].ty).collect();
                 let fx = effects(&d.op, &tys, m);
                 let quiet = fx.writes.is_empty() && !fx.may_gc && !fx.may_throw && !fx.may_run_js && fx.kill.is_empty();
-                if !quiet || fx.reads.iter().any(|r| writes.iter().any(|w| w.overlaps(r))) {
+                if !quiet
+                    || !d.op.may_run_early(&tys)
+                    || fx.reads.iter().any(|r| writes.iter().any(|w| w.overlaps(r))) {
                     continue;
                 }
                 if !matches!(fx.flags, crate::mir::ops::FlagsEffect::Bits(b) if b == crate::mir::ops::FlagBits::NONE) {
@@ -2210,6 +2223,9 @@ pub fn hoist_guards(m: &Module, f: &mut Func) -> usize {
                 continue;
             }
             let tys: Vec<Type> = d.args.iter().map(|&v| f.values[v].ty).collect();
+            if !d.op.may_run_early(&tys) {
+                continue;
+            }
             let Ok(sig) = signature(&d.op, &tys, m) else { continue };
             cands.push((t, sig.outputs));
         }
@@ -2243,18 +2259,15 @@ pub fn hoist_guards(m: &Module, f: &mut Func) -> usize {
                     let fx = effects(&d.op, &tys, m);
                     // A kill on an edge that leaves the loop (an exit)
                     // ends nothing the loop goes on with.
-                    let stays = |roles: &[SuccRole]| {
-                        f.succ_edges(i).any(|(r, e)| roles.contains(&r) && live.contains(&e.block))
-                    };
-                    let kills_here = match d.op.kill_site(&fx) {
-                        KillSite::None => false,
-                        KillSite::Op => true,
-                        KillSite::OkEdge => stays(&[SuccRole::Ok, SuccRole::Err]),
-                        KillSite::DirtyEdge => stays(&[SuccRole::OkDirty, SuccRole::Err]),
-                    };
-                    if kills_here {
+                    if d.op.kill_site(&fx) == KillSite::Op {
                         kills.push(fx.kill);
                     }
+                    kills.extend(
+                        f.succ_edges(i)
+                            .filter(|(_, e)| live.contains(&e.block))
+                            .map(|(r, _)| d.op.kill_on(&fx, r))
+                            .filter(|kill| !kill.is_empty()),
+                    );
                     runs_js |= fx.may_run_js;
                 }
             }
@@ -2497,7 +2510,9 @@ pub fn hoist_reads(m: &Module, f: &mut Func) -> usize {
                 _ => return false,
             }
             let fx = effects(&d.op, &tys, m);
-            quiet(&fx) && !fx.reads.iter().any(|r| writes.iter().any(|w| w.overlaps(r)))
+            quiet(&fx)
+                && d.op.may_run_early(&tys)
+                && !fx.reads.iter().any(|r| writes.iter().any(|w| w.overlaps(r)))
         };
         for &e in cfg.rpo.iter().filter(|b| body.contains(b)) {
             let Some(t) = f.terminator(e) else { continue };

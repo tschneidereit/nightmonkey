@@ -54,6 +54,28 @@ uint32_t NightObjectSlotSpanIfShared(JSObject* obj) {
   return obj->shape()->asShared().slotSpan();
 }
 
+// Whether a set of `id` on `obj` would add it as a plain store does. A setter,
+// the object's own or inherited, can define the property itself: that adds the
+// same property, but a set on another object has to call the setter again. Leaf.
+bool NightSetAddsPlainly(JSObject* obj, jsid id) {
+  if (!obj->is<NativeObject>() ||
+      obj->as<NativeObject>().lookupPure(id).isSome()) {
+    return false;
+  }
+  for (JSObject* proto = obj->staticPrototype(); proto;
+       proto = proto->staticPrototype()) {
+    if (!proto->is<NativeObject>() || !proto->hasStaticPrototype()) {
+      return false;
+    }
+    mozilla::Maybe<PropertyInfo> prop =
+        proto->as<NativeObject>().lookupPure(id);
+    if (prop.isSome()) {
+      return prop->isDataProperty() && prop->writable();
+    }
+  }
+  return true;
+}
+
 // Add-transition cache, populate side. Called by the set-IC miss helper
 // after a generic set CHANGED the receiver's shape (a property ADD). Cacheable
 // iff the add was a plain own writable data slot on a non-dictionary

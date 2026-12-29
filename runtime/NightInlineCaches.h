@@ -46,10 +46,13 @@ static inline uint32_t NightSlotEncIndex(uint32_t enc) {
 uint32_t NightObjectShape(JSObject* obj);
 uint32_t NightObjectSlotSpanIfShared(JSObject* obj);
 
+bool NightSetAddsPlainly(JSObject* obj, jsid id);
+
 // Add-transition cache. Populate runs after a generic set CHANGED the
 // receiver's shape; the replays apply the cached (oldShape, id) -> newShape
 // transition to another object of oldShape. `nurseryOut` asks the caller to
-// zero the row at the next minor-GC end.
+// zero the row at the next minor-GC end. A caller that made a set must have
+// checked `NightSetAddsPlainly` before it, and no GC may have run since then.
 // `*skipOut`: the transition raises the span past the new slot's own
 // (analysis-chosen slot layouts leave the slots between as holes), so a
 // replay must also initialize those; only the C++ replays below do, so such

@@ -278,7 +278,8 @@ frame-introspection / interrupt classes -- plus an annotated artifact class
 allocation profile; each carries a comment). The SpiderMonkey tree carries
 no test annotations for NightMonkey. NightMonkey's own regression tests
 (`tests/jit-test/`) run in the compiled and interp lanes with
-`scripts/run-night-tests.sh`.
+`scripts/run-night-tests.sh`. The tests for the snapshot flow
+(`tests/snapshot/`) run with `scripts/run-snapshot-tests.sh`.
 
 ## Build-system notes
 

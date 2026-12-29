@@ -26,12 +26,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::ids::LayoutKey;
 use crate::mir::entity::{Block, EntityMap, Inst, Value};
 use crate::mir::func::{EdgeArg, Func, RootKind, ValueDef};
 use crate::mir::module::Module;
 use crate::mir::ops::{effects, signature, Effects, KillSite, Opcode, Sig, SuccRole};
 use crate::mir::print::{kill_str, mnemonic, type_str_in};
-use crate::mir::types::{is_subtype, ObjInfo, ObjKind, Type};
+use crate::mir::types::{is_subtype, KeyRange, LayoutState, ObjInfo, ObjKind, Type};
 
 /// Which family of check an error comes from.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -86,6 +87,8 @@ struct Verifier<'a> {
     /// wherever the throw block is, behind an `exit.inline`'s `err` edge
     /// too.
     live_in_fence: BTreeMap<Block, BTreeSet<Value>>,
+    /// The blocks for which `is_throw_block` holds.
+    throw_blocks: BTreeSet<Block>,
 }
 
 impl<'a> Verifier<'a> {
@@ -687,12 +690,12 @@ impl<'a> Verifier<'a> {
     /// block's live-in empty.
     fn fence_liveness(&mut self) {
         let f = self.f;
-        let throw: BTreeSet<Block> = self.rpo.iter().copied().filter(|&b| self.is_throw_block(b)).collect();
+        self.throw_blocks = self.rpo.iter().copied().filter(|&b| self.is_throw_block(b)).collect();
         let mut changed = true;
         while changed {
             changed = false;
             for &b in self.rpo.iter().rev() {
-                if throw.contains(&b) {
+                if self.throw_blocks.contains(&b) {
                     continue;
                 }
                 let mut live = self.live_out_fence(b);
@@ -732,32 +735,79 @@ impl<'a> Verifier<'a> {
 
     // --- 5, 6, 7. fences, predictions, GC -------------------------------------
 
-    /// A shared throw block: no params, only upcasts and constants, ending
-    /// in `exit.throw` (or, spliced into a caller, `exit.inline.throw`).
-    /// Nothing in one relies on a killable component, so an `err` edge
-    /// into one need not weaken (§5.3: it has no params).
+    /// A shared throw block: no params with a killable component, and only
+    /// upcasts, constants, the global and frame stores on the way to
+    /// `exit.throw` (or, spliced into a caller, `exit.inline.throw`). It may first make the objects that baseline's
+    /// frame has and this one doesn't, each allocation continuing in another
+    /// block: the arguments object, and literals that `sroa` or `pea` left
+    /// out. A `lit.init` or guard must be of a literal made on the way, whose layout
+    /// the throwing op can't have changed. Nothing here relies on a killable
+    /// component, so an `err` edge into such a block need not weaken
+    /// (§5.3).
     fn is_throw_block(&self, b: Block) -> bool {
-        let bd = &self.f.blocks[b];
-        bd.params.is_empty()
-            && bd.insts.iter().enumerate().all(|(i, &inst)| {
-                let op = &self.f.insts[inst].op;
-                if i + 1 == bd.insts.len() {
-                    matches!(op, Opcode::ExitThrow { .. } | Opcode::ExitInline { throw: true, .. })
-                } else {
-                    matches!(
-                        op,
-                        Opcode::Box
-                            | Opcode::BoxDouble
-                            | Opcode::Weaken
-                            | Opcode::ConstVal(_)
-                            | Opcode::ConstI32(_)
-                            | Opcode::ConstF64(_)
-                            | Opcode::ConstBool(_)
-                            | Opcode::ConstObj(_)
-                            | Opcode::ConstStr(_)
-                    )
+        let f = self.f;
+        if f.blocks[b].params.iter().any(|&p| !self.ty(p).killable_components().is_empty()) {
+            return false;
+        }
+        let mut fresh: BTreeSet<Value> = BTreeSet::new();
+        let mut seen = BTreeSet::from([b]);
+        let mut work = vec![b];
+        while let Some(b) = work.pop() {
+            let Some((&last, rest)) = f.blocks[b].insts.split_last() else {
+                return false;
+            };
+            let only_boxes = rest.iter().all(|&i| match f.insts[i].op {
+                Opcode::Unbox(_) => {
+                    let made = fresh.contains(&f.insts[i].args[0]);
+                    fresh.extend(f.insts[i].results.iter().filter(|_| made));
+                    made
                 }
-            })
+                Opcode::Box
+                | Opcode::BoxDouble
+                | Opcode::Weaken
+                | Opcode::FrameStore(_)
+                | Opcode::ConstVal(_)
+                | Opcode::ConstI32(_)
+                | Opcode::ConstF64(_)
+                | Opcode::ConstBool(_)
+                | Opcode::ConstObj(_)
+                | Opcode::ConstStr(_)
+                | Opcode::GlobalObject => true,
+                Opcode::StampFresh(_) => fresh.contains(&f.insts[i].args[0]),
+                _ => false,
+            });
+            let d = &f.insts[last];
+            let allowed = match d.op {
+                Opcode::ExitThrow { .. } | Opcode::ExitInline { throw: true, .. } => true,
+                Opcode::ArgsObject | Opcode::RestArray(_) | Opcode::LitNew(_) | Opcode::Jump => true,
+                Opcode::LitInit(..) | Opcode::GuardUnbox(_) | Opcode::GuardKind(_) | Opcode::GuardLayout { .. } => {
+                    fresh.contains(&d.args[0])
+                }
+                Opcode::Unreachable => true,
+                _ => false,
+            };
+            if !only_boxes || !allowed {
+                return false;
+            }
+            if matches!(d.op, Opcode::ExitThrow { .. } | Opcode::ExitInline { .. }) {
+                continue;
+            }
+            for e in &d.succs {
+                // Guards pass on the object they were given.
+                let object = matches!(
+                    d.op,
+                    Opcode::LitNew(_) | Opcode::GuardUnbox(_) | Opcode::GuardKind(_) | Opcode::GuardLayout { .. }
+                );
+                if object && self.preds[&e.block].len() == 1 {
+                    let made = e.args.iter().zip(&f.blocks[e.block].params);
+                    fresh.extend(made.filter(|(a, _)| matches!(a, EdgeArg::Out(0))).map(|(_, &p)| p));
+                }
+                if seen.insert(e.block) {
+                    work.push(e.block);
+                }
+            }
+        }
+        true
     }
 
     fn fences(&mut self) {
@@ -774,6 +824,7 @@ impl<'a> Verifier<'a> {
                 let arg_tys: Vec<Type> = d.args.iter().map(|&v| self.ty(v)).collect();
                 let fx = effects(&d.op, &arg_tys, self.m);
                 let site = d.op.kill_site(&fx);
+                self.stale_views(b, inst, &flive);
                 if site == KillSite::None && !fx.may_gc {
                     // Neither a fence nor a GC point: nothing to check
                     // (and no need to build the live set's copy).
@@ -805,7 +856,7 @@ impl<'a> Verifier<'a> {
                     }
                 }
                 if matches!(site, KillSite::OkEdge | KillSite::DirtyEdge) {
-                    self.fence_edges(b, inst, &fx, site);
+                    self.fence_edges(b, inst, &fx);
                 }
                 if matches!(site, KillSite::Op | KillSite::OkEdge) {
                     let covered = f.witness(inst).is_some_and(|w| w.may_kill.covers(&fx.kill));
@@ -832,41 +883,92 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn fence_edges(&mut self, b: Block, inst: Inst, fx: &Effects, site: KillSite) {
+    /// Ops that change the class word of an object they are given without
+    /// killing a claim: no value live after one may still claim what the word
+    /// was. For a `restamp`, see `Module::restamp_ends`. An op that adds a field
+    /// or stamps an object ends the state that its operand's other copies are
+    /// typed with.
+    fn stale_views(&mut self, b: Block, inst: Inst, live: &BTreeSet<Value>) {
         let f = self.f;
-        let fence_role = if site == KillSite::DirtyEdge {
-            SuccRole::OkDirty
-        } else {
-            SuccRole::Ok
+        let d = &f.insts[inst];
+        let claim = |v: Value| self.ty(v).obj_info().and_then(|o| o.layout);
+        let constructing = |v: Value| {
+            claim(v).filter(|c| matches!(c.state, LayoutState::Constructing(_))).map(|c| c.keys)
         };
+        let stale: Vec<Value> = match d.op {
+            Opcode::Restamp(r) => live.iter().copied().filter(|&v| self.m.restamp_ends(r, &self.ty(v))).collect(),
+            // They only stamp an object that has every field.
+            Opcode::CtorStamp(k, n, _) | Opcode::CtorPublish(k, n, _) => {
+                let k = KeyRange::one(LayoutKey::new(k));
+                let complete = |v: Value| {
+                    claim(v).and_then(|c| c.state.fields()).is_some_and(|s| s.0.count_ones() >= n)
+                };
+                live.iter().copied().filter(|&v| constructing(v) == Some(k) && complete(v)).collect()
+            }
+            Opcode::InitField(_) | Opcode::PublishLayout => {
+                let o = self.object(d.args[0]);
+                // If the add fails, the object is as it was.
+                let after: BTreeSet<Value> = match d.succs.first() {
+                    Some(ok) => {
+                        let passed = ok.args.iter().filter_map(|a| match a {
+                            EdgeArg::Value(v) => Some(*v),
+                            EdgeArg::Out(_) => None,
+                        });
+                        self.live_in_fence.get(&ok.block).into_iter().flatten().copied().chain(passed).collect()
+                    }
+                    None => live.clone(),
+                };
+                after.into_iter().filter(|&v| constructing(v).is_some() && self.object(v) == o).collect()
+            }
+            _ => return,
+        };
+        let name = mnemonic(&d.op);
+        for v in stale.into_iter().filter(|v| !d.results.contains(v)) {
+            let msg = format!("{} is live after {name}, which changes the class word it claims", self.vt(v));
+            self.err(Check::Fence, Some(b), msg);
+        }
+    }
+
+    /// The value that `v` is a conversion of.
+    fn object(&self, mut v: Value) -> Value {
+        while let Some(ValueDef::Result(i, 0)) = self.f.values.get(v).map(|d| d.def) {
+            if !matches!(self.f.insts[i].op, Opcode::Box | Opcode::Unbox(_) | Opcode::Weaken) {
+                break;
+            }
+            v = self.f.insts[i].args[0];
+        }
+        v
+    }
+
+    fn fence_edges(&mut self, b: Block, inst: Inst, fx: &Effects) {
+        let f = self.f;
         let name = mnemonic(&f.insts[inst].op);
         for (role, e) in f.succ_edges(inst) {
-            let is_fence =
-                role == fence_role || (role == SuccRole::Err && !self.is_throw_block(e.block));
-            if !is_fence {
+            let kill = f.insts[inst].op.kill_on(fx, role);
+            if kill.is_empty() || (role == SuccRole::Err && self.throw_blocks.contains(&e.block)) {
                 continue;
             }
             let live_in = self.live_in_fence.get(&e.block).cloned().unwrap_or_default();
             for v in live_in {
-                if fx.kill.matches(&self.ty(v)) {
+                if kill.matches(&self.ty(v)) {
                     let msg = format!(
                         "{} is live into {} across the {} edge of {name}, which kills {{{}}}",
                         self.vt(v),
                         e.block,
                         role.name(),
-                        kill_str(&fx.kill)
+                        kill_str(&kill)
                     );
                     self.err(Check::Fence, Some(b), msg);
                 }
             }
             for (a, &p) in e.args.iter().zip(&f.blocks[e.block].params) {
                 if let EdgeArg::Value(v) = a {
-                    if fx.kill.matches(&self.ty(p)) {
+                    if kill.matches(&self.ty(p)) {
                         let msg = format!(
                             "{v} flows across the {} edge of {name} into param {}, which keeps a component it kills ({{{}}}); weaken the param",
                             role.name(),
                             self.vt(p),
-                            kill_str(&fx.kill)
+                            kill_str(&kill)
                         );
                         self.err(Check::Fence, Some(b), msg);
                     }
@@ -899,6 +1001,25 @@ impl<'a> Verifier<'a> {
         for v in bad {
             let msg = format!("raw pointer {} is live across may-GC {name}", self.vt(v));
             self.err(Check::RawGc, Some(b), msg);
+        }
+    }
+
+    /// The lowering joins all `exit.inline`s of a frame in one block before they
+    /// go on. A raw value isn't in a rooting slot, so it has to dominate that block:
+    /// one made in the exit's own block can't be passed on the exit's edges.
+    fn inline_exits(&mut self) {
+        let f = self.f;
+        for &b in &self.rpo.clone() {
+            let Some(t) = f.terminator(b).filter(|&t| matches!(f.insts[t].op, Opcode::ExitInline { .. })) else {
+                continue;
+            };
+            for v in self.edge_uses(t) {
+                let own = matches!(f.values[v].def, ValueDef::Result(i, _) if self.inst_block[i] == Some(b));
+                if own && !self.ty(v).repr().is_managed() {
+                    let msg = format!("{} is made in the block of an exit.inline and passed on its edge", self.vt(v));
+                    self.err(Check::Boundary, Some(b), msg);
+                }
+            }
         }
     }
 
@@ -1106,6 +1227,7 @@ pub fn verify(m: &Module, f: &Func) -> Result<(), Vec<VerifyError>> {
         sigs: EntityMap::new(),
         live_in: BTreeMap::new(),
         live_in_fence: BTreeMap::new(),
+        throw_blocks: BTreeSet::new(),
     };
     v.structure();
     if v.errors.is_empty() {
@@ -1117,6 +1239,7 @@ pub fn verify(m: &Module, f: &Func) -> Result<(), Vec<VerifyError>> {
         v.types();
         v.liveness();
         v.fences();
+        v.inline_exits();
         v.inline_frames();
         v.boundary();
     }

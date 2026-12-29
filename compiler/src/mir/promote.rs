@@ -24,7 +24,7 @@ use crate::mir::entity::{AtomId, Block, Inst, Value};
 use crate::mir::func::{Edge, EdgeArg, Func};
 use crate::mir::mem::{root, writes_on};
 use crate::mir::module::{Module, Region};
-use crate::mir::ops::{effects, signature, KillSite, Opcode, SuccRole};
+use crate::mir::ops::{effects, signature, KillSite, Opcode};
 use crate::mir::opt::{def_block, replace_values, Cfg};
 use crate::mir::types::{is_subtype, Type};
 
@@ -270,15 +270,8 @@ fn promote_one(
                 if fx.kill.is_empty() || !fx.kill.matches(&aty) {
                     continue;
                 }
-                let stays = |roles: &[SuccRole]| {
-                    f.succ_edges(i).any(|(r, e)| roles.contains(&r) && body.contains(&e.block))
-                };
-                let kills = match d.op.kill_site(&fx) {
-                    KillSite::None => false,
-                    KillSite::Op => true,
-                    KillSite::OkEdge => stays(&[SuccRole::Ok, SuccRole::Err]),
-                    KillSite::DirtyEdge => stays(&[SuccRole::OkDirty, SuccRole::Err]),
-                };
+                let kills = d.op.kill_site(&fx) == KillSite::Op
+                    || f.succ_edges(i).any(|(r, e)| body.contains(&e.block) && d.op.kill_on(&fx, r).matches(&aty));
                 if kills {
                     return false;
                 }
@@ -346,6 +339,7 @@ fn promote_one(
             }
             let fx = fx_of(f, i);
             fx.reads.iter().chain(&fx.writes).any(|r| r.overlaps(&region))
+                || f.succ_edges(i).any(|(r, _)| d.op.kill_on(&fx, r).matches(&f.values[acc].ty))
         })
         .count();
     if barriers >= nr + nw {
@@ -353,6 +347,9 @@ fn promote_one(
     }
     // Whether an op (other than ours) may read the location: its reads,
     // and every exit (baseline resumes and may read anything).
+    // So does an op with an edge that ends the receiver's claim: nothing can be
+    // written back through it there.
+    let acc_ty = f.values[acc].ty;
     let may_read = |f: &Func, i: Inst| -> bool {
         let d = &f.insts[i];
         if matches!(
@@ -362,7 +359,9 @@ fn promote_one(
             return true;
         }
         let fx = fx_of(f, i);
-        fx.reads.iter().any(|r| r.overlaps(&region)) || fx.writes.iter().any(|r| r.overlaps(&region))
+        fx.reads.iter().any(|r| r.overlaps(&region))
+            || fx.writes.iter().any(|r| r.overlaps(&region))
+            || f.succ_edges(i).any(|(r, _)| d.op.kill_on(&fx, r).matches(&acc_ty))
     };
     let base = acc;
     // The frame of the loop's code (write-backs take each site's own).
@@ -479,9 +478,16 @@ fn promote_one(
             let writes = writes_on(f, m, t, &fx, Some(r)).iter().any(|w| w.overlaps(&region));
             if body.contains(&target) {
                 if writes {
-                    // Split: reload on the edge.
+                    // Split: reload on the edge, past a write-back if the op
+                    // itself doesn't access the location.
                     let nb = split_edge(f, t, k);
                     let j = f.terminator(nb).unwrap();
+                    if d {
+                        let (wb, _) = f.add_inst(nb, loc.store(), vec![base, cur], &[], vec![]);
+                        f.inst_frame[wb] = frame;
+                        let jl = f.blocks[nb].insts.len();
+                        f.blocks[nb].insts.swap(jl - 1, jl - 2);
+                    }
                     let (rl, rr) = f.add_inst(nb, loc.load(), vec![base], &[ty], vec![]);
                     f.inst_frame[rl] = frame;
                     let jl = f.blocks[nb].insts.len();
@@ -490,10 +496,11 @@ fn promote_one(
                 } else {
                     f.insts[t].succs[k].args.push(EdgeArg::Value(cur));
                 }
-            } else if d && !writes {
+            } else if d {
                 // Leaving the loop with a dirty value: write it back on the
-                // edge (a write of the location by the op itself, on this
-                // edge, supersedes it).
+                // edge. An op that accesses the location itself, or ends the
+                // claim it is written through, had it written back before
+                // (`may_read`).
                 let nb = split_edge(f, t, k);
                 let (wb, _) = f.add_inst(nb, loc.store(), vec![base, cur], &[], vec![]);
                 f.inst_frame[wb] = frame;

@@ -91,11 +91,13 @@ waffle.
   3. subtyping on edges;
   4. operand types, and that a declared result type is a supertype of
      the op's rule;
-  5. fences (§4.1);
+  5. fences (§4.1), and that no value keeps a claim on a class word that
+     `init_field`, a stamp or a `restamp` changed;
   6. that every static kill is predicted (§4.5);
   7. that no raw pointer crosses a may-GC op (§4.4);
   8. the boundary: exits and onramp roots carry exactly the script's
-     frame, and each loop has one preheader (§5).
+     frame, each loop has one preheader (§5), and an `exit.inline` passes no raw
+     value made in its own block.
 
 ## 2. Type lattice
 
@@ -281,12 +283,18 @@ change, without moving the stamp epoch.
   after it. On a fence edge, a param of the weaker type does the same.
 - A generic op or call that can report its effect is a terminator with
   `ok_clean`, `ok_dirty` and `err` edges:
-  - `ok_clean` is not a fence edge: every claim survives.
+  - `ok_clean` ends only the claims on objects under construction (below).
   - `ok_dirty` is a fence edge with the op's kill pattern.
   - `err` goes to a throw exit (§5.3).
 - **The report is the stamp epoch**, which every demotion of a class
   word bumps. The lowering compares it before and after the helper or
-  call; unmoved means no claim on an existing object was invalidated.
+  call. If it didn't move, no claim on a published object was invalidated.
+- **Objects under construction** have no such report: an op can add a
+  property to one without moving the epoch. If an op runs JS or can add a
+  property itself (`setprop.data`, `setelem.data`), it ends every
+  `Constructing` claim on `ok_clean` too (`Opcode::kill_on`). The builder
+  demotes the object before such an op or an inlined callee, and guards its
+  state again (`guard.ctor`) at the next add.
 - **The builder's use** (`js_keep`, `dirty_exit`). Where the state at
   the next pc is this op's result on the current frame, `ok_dirty` exits
   there with the result, so the clean path keeps its facts unguarded.
@@ -372,7 +380,9 @@ SLOTS on every allocation.
 
 **Restamps.** A `restamp` at the return of an init delegate or fill
 script advances an object from a prefix layout to its full one. Slots
-stay put, so facts about the prefix stay true.
+stay put, so facts about the prefix stay true. The stores to the other fields
+were only checked against the prefix's class, so TYPES needs a check of their
+values. A published object with a value of another type isn't advanced.
 
 **CLOSED and predicted methods.** A predicted method read
 (`method_sites`) is one whose receivers' rows all lack the name and
@@ -385,8 +395,9 @@ whose value is exactly one scripted function.
 - Any add to a CLOSED object clears it and bumps the epoch, since all
   its row is already there. SLOTS's clear takes CLOSED with it, so CLOSED
   implies SLOTS.
-- `method.load` tests CLOSED and that the receiver's prototype is the
-  one its method cell is armed for, and yields the function, typed
+- `method.load` tests CLOSED and that the receiver's `BaseShape`, which
+  has its prototype, is the one its method cell is armed for, and yields
+  the function, typed
   `Function(script)`. On a miss, the runtime may arm the cell
   (`night_runtime_method_arm`); failing that, the read goes through the
   IC and guards the script, exiting after the read. Both arms join typed,
@@ -620,7 +631,9 @@ binding is not kept alive), saves it into the generator as baseline's
 - **Any op that can throw has an `err` successor.** Those of one
   bytecode op share one throw block, ending in `exit.throw` with the
   state from *before* the op, which dominates every throwing point in
-  it. The block needs no params.
+  it. The block needs no params. It first makes the objects that
+  baseline's frame has and this one doesn't: the arguments object, and
+  literals that `sroa` or `pea` left out.
 - It lowers like `exit`, with the resume word in mode throw. Baseline
   runs its own landing for the pc: iterator closes, env unwinding, then
   the handler or the error return.

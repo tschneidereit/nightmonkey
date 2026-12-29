@@ -464,7 +464,7 @@ location.
   agree. Reads are the carried value; writes replace it.
 - A dirty value is written back before any op that may read or write the
   location, by its effects, including every exit, and on edges leaving
-  the loop.
+  the loop, also those of an op that throws.
 - The value is reloaded after any op that may write the location, and on
   the edges of terminators that write it.
 - An access through a differently typed view of the object stays a

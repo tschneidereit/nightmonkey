@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::mir::entity::{Block, Inst, Value};
 use crate::mir::func::{Edge, EdgeArg, Func, ValueDef};
 use crate::mir::module::Module;
-use crate::mir::ops::{effects, signature, slot_of, KillSite, Opcode, SuccRole, UnboxKind};
+use crate::mir::ops::{effects, signature, slot_of, KillSite, Opcode, UnboxKind};
 use crate::mir::opt::{ok_output, replace_values, Cfg};
 use crate::mir::types::{is_subtype, KeyRange, KillPattern, LayoutClaim, LayoutState, ObjKind, TagSet, Type};
 
@@ -645,8 +645,12 @@ fn pea_one(m: &Module, f: &mut Func, cfg: &Cfg, t: Inst, tried: &mut BTreeSet<In
             inst_block.insert(x, tb);
         }
         cur_out.insert(tb, (mv, views));
+        for l in f.loops.iter_mut().filter(|l| l.preheader == *b) {
+            l.preheader = tb;
+        }
     }
     // Virtual-to-real edges: materialize on the edge.
+    let mut made_before: BTreeMap<Block, Value> = BTreeMap::new();
     for (i, s, fv) in &mats_edge {
         let e = f.insts[*i].succs[*s].clone();
         let nb = f.add_block();
@@ -683,6 +687,11 @@ fn pea_one(m: &Module, f: &mut Func, cfg: &Cfg, t: Inst, tried: &mut BTreeSet<In
         let (j, _) = f.add_inst(tb, Opcode::Jump, vec![], &[], vec![Edge { block: e.block, args }]);
         f.inst_frame[j] = frame;
         f.insts[*i].succs[*s] = Edge { block: nb, args: new_args };
+        let from = inst_block[i];
+        for l in f.loops.iter_mut().filter(|l| l.preheader == from && l.header == e.block) {
+            l.preheader = tb;
+            made_before.insert(tb, mv);
+        }
         // An alias passed on that edge (a virtual param's arg) is now
         // real: through `fwd`'s params into an alias param, which the
         // real part rewrites below.
@@ -792,6 +801,19 @@ fn pea_one(m: &Module, f: &mut Func, cfg: &Cfg, t: Inst, tried: &mut BTreeSet<In
             crate::mir::mem::drop_param(f, b, k);
         }
     }
+    // An exit at a loop's header writes the loop's entry state: with the
+    // object if it is made by then. Otherwise there is no such exit.
+    for l in &mut f.loops {
+        let Some(e) = &mut l.entry else { continue };
+        if !e.state.iter().any(|v| vvals.contains(v)) {
+            continue;
+        }
+        let made = made_before.get(&l.preheader).or(cur_out.get(&l.preheader).map(|(mv, _)| mv));
+        match made {
+            Some(&mv) => e.state.iter_mut().filter(|v| vvals.contains(v)).for_each(|v| *v = mv),
+            None => l.entry = None,
+        }
+    }
     for &v in &vvals {
         f.values[v].def = ValueDef::Unused;
     }
@@ -854,23 +876,20 @@ fn rewrite_real(m: &Module, f: &mut Func, b: Block, vvals: &BTreeSet<Value>, mv:
     out
 }
 
-/// Whether `i` kills a component of `ty`: at the op (for everything after
-/// it), and per edge (a fence: the edge its kill site names, and err).
+/// Whether `i` kills a component of `ty`, or ends its layout claim: at the op
+/// (for everything after it), and on each edge.
 fn kills(m: &Module, f: &Func, i: Inst, ty: &Type) -> (bool, Vec<bool>) {
     let d = &f.insts[i];
     let tys: Vec<Type> = d.args.iter().map(|&a| f.values[a].ty).collect();
     let fx = effects(&d.op, &tys, m);
     let n = d.succs.len();
-    if !fx.kill.matches(ty) {
-        return (false, vec![false; n]);
+    if let Opcode::Restamp(r) = d.op {
+        return (m.restamp_ends(r, ty), vec![false; n]);
     }
-    let fence = match d.op.kill_site(&fx) {
-        KillSite::Op => return (true, vec![false; n]),
-        KillSite::None => return (false, vec![false; n]),
-        KillSite::OkEdge => SuccRole::Ok,
-        KillSite::DirtyEdge => SuccRole::OkDirty,
-    };
+    if d.op.kill_site(&fx) == KillSite::Op {
+        return (fx.kill.matches(ty), vec![false; n]);
+    }
     let roles = d.op.roles();
-    let edges = (0..n).map(|s| roles.get(s).is_some_and(|&r| r == fence || r == SuccRole::Err)).collect();
+    let edges = (0..n).map(|s| roles.get(s).is_some_and(|&r| d.op.kill_on(&fx, r).matches(ty))).collect();
     (false, edges)
 }

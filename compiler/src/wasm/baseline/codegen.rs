@@ -860,14 +860,21 @@ impl<'a> Gen<'a> {
     }
 
     fn env_depth_at(&self, pc: Pc) -> u32 {
-        let n = self
+        let gcthing = |i: u32| self.script.gcthings.get(i as usize).copied();
+        let mut scope = self
             .script
-            .scope_notes
-            .iter()
-            .filter(|n| pc >= n.start && pc < n.start + n.length)
-            .filter(|n| self.env_scopes.contains(&n.gcthing_index))
-            .count();
-        u32::try_from(n).unwrap()
+            .scope_note_at(pc)
+            .filter(|n| n.gcthing_index != u32::MAX)
+            .and_then(|n| gcthing(n.gcthing_index));
+        let mut depth = 0;
+        while let Some(id) = scope.filter(|id| !id.is_other()) {
+            let SourceObject::Scope(data) = self.ctx.source.object(id) else {
+                break;
+            };
+            depth += u32::from(self.env_scopes.iter().any(|&i| gcthing(i) == Some(id)));
+            scope = data.enclosing;
+        }
+        depth
     }
 
     /// The exceptional entry to a finally block: push the pending

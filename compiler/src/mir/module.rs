@@ -120,6 +120,8 @@ impl Region {
             (Elements(a), Elements(b)) | (ArrayLength(a), ArrayLength(b)) => {
                 a.is_none() || b.is_none() || a == b
             }
+            // Views of different kinds can share a buffer.
+            (TypedArrayData(_), TypedArrayData(_)) => true,
             (a, b) => a == b,
         }
     }
@@ -146,6 +148,17 @@ pub struct Module {
 }
 
 impl Module {
+    /// Whether the claim of `ty` can be false after `restamp r`. It moves an
+    /// object from a layout to a longer one, so a claim that admits the shorter
+    /// one has to admit both, also because the field regions of claims are told
+    /// apart by their keys.
+    pub fn restamp_ends(&self, r: u32, ty: &Type) -> bool {
+        let Some(r) = self.restamps.get(r as usize) else { return false };
+        let Some(claim) = ty.obj_info().and_then(|o| o.layout) else { return false };
+        let admits = |k: u32| claim.keys.contains(&KeyRange::one(LayoutKey::new(k)));
+        !admits(r[0]) && r[3..].iter().any(|&p| p != 0 && admits(p - 1))
+    }
+
     pub fn intern_atom(&mut self, s: &[u16]) -> AtomId {
         if let Some((id, _)) = self.atoms.iter().find(|(_, a)| a.chars() == s) {
             return id;
@@ -190,6 +203,7 @@ mod tests {
         assert!(!r(1).overlaps(&r(2)));
         assert!(Region::Elements(None).overlaps(&r(2)));
         assert!(!Region::Elements(None).overlaps(&Region::ArrayLength(None)));
+        assert!(Region::TypedArrayData(TaKind::Int8).overlaps(&Region::TypedArrayData(TaKind::Uint8)));
         assert!(Region::Unknown.overlaps(&Region::Env(EnvSlot::new(0))));
         // Only the frame's own scope ops write its env slot.
         assert!(!Region::Unknown.overlaps(&Region::FrameEnv));

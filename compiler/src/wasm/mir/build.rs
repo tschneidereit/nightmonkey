@@ -1080,7 +1080,7 @@ impl<'a> Shape<'a> {
             .bytecode
             .get(next)
             .and_then(|&b| JSOp::from_byte(b))
-            .is_some_and(|o| matches!(o, JSOp::Typeof | JSOp::TypeofEq | JSOp::TypeofExpr))
+            .is_some_and(|o| matches!(o, JSOp::Typeof | JSOp::TypeofEq))
     }
 
     /// The entry type the analysis predicts for formal `i` (guard-at-defs).
@@ -1447,13 +1447,18 @@ impl<'s, 'a> Run<'s, 'a> {
     }
 
     fn repush(&mut self, x: Slot) {
-        let y = self
-            .renames
-            .iter()
-            .rev()
-            .find(|(v, _)| *v == x.v)
-            .map_or(x, |&(_, y)| y);
-        self.st.push(y);
+        self.st.push(self.renamed(x));
+    }
+
+    /// The slot that replaced `x` in this op, or `x`. An op can replace a slot
+    /// more than once: a guard of `this` and then the add of a field.
+    fn renamed(&self, mut x: Slot) -> Slot {
+        let mut later = &self.renames[..];
+        while let Some(i) = later.iter().rposition(|(v, _)| *v == x.v) {
+            x = later[i].1;
+            later = &later[i + 1..];
+        }
+        x
     }
 
     /// `x`, as `ObjHint` if it is an `Obj`; boxed if it is a `Ctor` (an
@@ -1785,31 +1790,22 @@ impl<'s, 'a> Run<'s, 'a> {
     /// would demote on its own arm, demoted here for every arm, so the arms
     /// meet with one state (a fence on one arm alone renames its slots
     /// there, and a use after the join is then not dominated by the new
-    /// name). Where the arm cannot keep (no dirty exit), every `Obj` and
-    /// `Ctor` slot; where it can, `js_keep` still declines, and so fences,
-    /// with no `Obj` slot live at the top level, demoting the `Ctor` slots.
+    /// name). These are the `Ctor` slots, and the `Obj` slots if the arm can't
+    /// keep them (no dirty exit).
     fn demote_for_generic_arm(&mut self, results: usize) {
-        if !self.keepable(results) {
-            self.demote_objs();
-        } else if self.s.inline_depth == 0 && !self.st.iter().chain(&self.pre).any(|x| matches!(x.ty, Ty::Obj(..))) {
+        if self.keepable(results) {
             self.demote_ctors();
+        } else {
+            self.demote_objs();
         }
     }
 
     /// As `demote_for_generic_arm`, for an op that pops `v` and pushes it
     /// back (a store): `v` too, as it is demoted.
     fn demote_value_for_generic_arm(&mut self, v: Slot) -> Slot {
-        let objs = self.st.iter().chain(&self.pre).any(|x| matches!(x.ty, Ty::Obj(..)));
-        if !self.keepable(1) {
-            self.demote_objs();
+        self.demote_for_generic_arm(1);
+        if !self.keepable(1) || matches!(v.ty, Ty::Ctor(..)) {
             self.demote(v)
-        } else if self.s.inline_depth == 0 && !objs {
-            self.demote_ctors();
-            if matches!(v.ty, Ty::Ctor(..)) {
-                self.demote(v)
-            } else {
-                v
-            }
         } else {
             v
         }
@@ -2415,12 +2411,13 @@ impl<'s, 'a> Run<'s, 'a> {
     }
 
     /// At a return, the construction state `this` is left in
-    /// (`this_out`).
+    /// (`this_out`), or was in before an op that can add properties to it.
     fn note_this_out(&mut self) {
-        let now = match self.st.first().map(|x| x.ty) {
-            Some(Ty::Ctor(k, n, t)) => Some((k, n, t)),
+        let now = self.st.first().and_then(|x| match x.ty {
+            Ty::Ctor(k, n, t) => Some((k, n, t)),
+            Ty::Val(_) => self.ctor_hint.get(&x.v).copied(),
             _ => None,
-        };
+        });
         self.this_out = Some(match self.this_out {
             None => now,
             Some(prev) if prev == now => now,
@@ -3204,6 +3201,8 @@ impl<'s, 'a> Run<'s, 'a> {
     fn set_elem(&mut self, strict: bool, x: mir::Value, k: mir::Value, y: mir::Value, post: Slot) {
         let int_key = matches!(self.f.ty(k), MType::Val(v) if v.tags.is_nonempty_subset_of(TagSet::INT32));
         if ELEM_DATA && int_key {
+            self.demote_ctors();
+            let post = self.renamed(post);
             if let Some(dirty) = self.dirty_exit(None, Some(post)) {
                 let ok = self.new_block();
                 let fail = self.exit_block(false);
@@ -3293,6 +3292,8 @@ impl<'s, 'a> Run<'s, 'a> {
     /// do it; else the generic set.
     fn set_prop(&mut self, a: mir::entity::AtomId, strict: bool, x: mir::Value, y: mir::Value, post: Slot) {
         if self.data_get_ok(a) {
+            self.demote_ctors();
+            let post = self.renamed(post);
             if let Some(dirty) = self.dirty_exit(None, Some(post)) {
                 let ok = self.new_block();
                 let fail = self.exit_block(false);
@@ -3806,10 +3807,10 @@ impl<'s, 'a> Run<'s, 'a> {
     /// A generic op that keeps the frame's proven layouts on its clean
     /// edge (the epoch keep: the lowering takes `ok_clean` when the
     /// stamp epoch did not move across the op's helper, so no class word
-    /// was demoted), its dirty edge exiting at the next pc with the op's
-    /// result (`out`) or the value it leaves (`post`). Only where there is
-    /// something to keep and the stack at the next pc is this op's
-    /// result; else `None`, and the caller fences as before.
+    /// was demoted), but no `Ctor` slot (`Opcode::kill_on`), its dirty edge
+    /// exiting at the next pc with the op's result (`out`) or the value it
+    /// leaves (`post`). Returns `None` if there is nothing to keep or the stack
+    /// at the next pc isn't this op's result. The caller then fences.
     fn js_keep(
         &mut self,
         op: Opcode,
@@ -3828,6 +3829,8 @@ impl<'s, 'a> Run<'s, 'a> {
         if op.kill_site(&fx) != KillSite::DirtyEdge {
             return None;
         }
+        self.demote_ctors();
+        let post = post.map(|x| self.renamed(x));
         let dirty = self.dirty_exit(out, post)?;
         let ok = self.new_block();
         let p = out.map(|t| self.f.add_param(ok, t));
@@ -3961,9 +3964,12 @@ impl<'s, 'a> Run<'s, 'a> {
         // Facts are fixed: with every kill in the callees exiting (none
         // fenced), a kill leaves for baseline at the call's next pc, and
         // this frame's `Obj` slots keep their facts through the splice.
-        // A fenced callee's continue as `ObjHint`.
+        // A fenced callee's continue as `ObjHint`. No `Ctor` slot does: the
+        // callee can add properties to the object.
         let keep = !targets.iter().any(|(_, c)| c.fenced) && self.keepable(1);
-        if !keep {
+        if keep {
+            self.demote_ctors();
+        } else {
             self.demote_objs();
         }
         let dirty = if keep {
@@ -4367,9 +4373,10 @@ impl<'s, 'a> Run<'s, 'a> {
         let raw = this_ctor.map(|(_, x)| self.ctor_pass(x, vals[2]));
         // Arms with fences meet at `join`: `Obj` slots go in as `ObjHint`.
         // Without one (both arms keep), they keep their facts.
-        if targets.iter().any(|(_, c)| c.fenced) || !self.keepable(1) {
+        if targets.iter().any(|(_, c)| c.fenced) {
             self.demote_objs();
         }
+        self.demote_for_generic_arm(1);
         let join = self.new_block();
         let result = self.f.add_param(join, MType::VAL_TOP);
         let (fast, slow) = (self.new_block(), self.new_block());
@@ -4491,9 +4498,10 @@ impl<'s, 'a> Run<'s, 'a> {
         let raw = this_ctor.map(|(_, x, boxed)| self.ctor_pass(x, boxed));
         let generic = (Opcode::Call, vals.to_vec());
         // Arms with fences meet at `join`: `Obj` slots go in as `ObjHint`.
-        if targets.iter().any(|(_, c)| c.fenced) || !self.keepable(1) {
+        if targets.iter().any(|(_, c)| c.fenced) {
             self.demote_objs();
         }
+        self.demote_for_generic_arm(1);
         let join = self.new_block();
         let result = self.f.add_param(join, MType::VAL_TOP);
         let (fast, slow) = (self.new_block(), self.new_block());
@@ -5519,7 +5527,10 @@ impl<'s, 'a> Run<'s, 'a> {
                     continue;
                 }
                 let v = v.expect("a slot live at a block is live on each edge into it");
-                if matches!((from_ty, to_ty), (Ty::Val(_), Ty::Native | Ty::Ta(_))) {
+                // The block takes the narrow type of a check that moved ahead of
+                // its loop. A slot can enter with another type, also a raw object.
+                if from_ty != to_ty && matches!(to_ty, Ty::Native | Ty::Ta(_)) {
+                    let v = self.boxed(Slot { v, ty: from_ty });
                     let fail = *exit_b.get_or_insert_with(|| {
                         let here = self.cur;
                         let b = self.new_block();
@@ -7507,6 +7518,7 @@ impl<'s, 'a> Run<'s, 'a> {
                     let is_next = self.inst(Opcode::Cmp(NumRepr::I32, Cc::Eq), vec![ki, zero], Some(MType::Bool));
                     let (cont, raise) = (self.new_block(), self.new_block());
                     self.term(Opcode::Br, vec![is_next], vec![Self::goto(cont), Self::goto(raise)]);
+                    let saved = (self.st.clone(), self.pre.clone(), self.renames.len());
                     self.at(raise);
                     let v = self.top();
                     let vals = vec![self.boxed(v), self.boxed(g), self.boxed(k)];
@@ -7517,6 +7529,12 @@ impl<'s, 'a> Run<'s, 'a> {
                     self.pre[ix] = Slot::dead();
                     self.js_void(Opcode::JsRt(RtOp::GenCheckResume), vals);
                     self.term(Opcode::Unreachable, vec![], vec![]);
+                    // The slots weakened for the helper are defined in
+                    // `raise`, which doesn't dominate `cont`.
+                    self.st = saved.0;
+                    self.pre = saved.1;
+                    self.renames.truncate(saved.2);
+                    (self.exit_blk, self.throw_blk) = (None, None);
                     self.at(cont);
                 }
             }

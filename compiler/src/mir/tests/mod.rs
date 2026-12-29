@@ -389,6 +389,59 @@ fn fences() {
         Check::Fence,
         "is live into b97 across the err edge of call",
     );
+    // One that makes the arguments object first is still a throw block,
+    // unless a block after that does more than box.
+    let args_then = |ok: &str| {
+        with_module(
+            m,
+            &format!(
+                "{guarded}b2(v3: obj{{L3 types}}):\n  v4 = const.val undefined\n  \
+                 call v1, v4 -> ok_clean b3(v3), ok_dirty b3(v3), err b97\n\
+                 b3(v5: obj):\n  v6 = box v5\n  return v6\n{EXIT0}\
+                 b98:\n  exit.throw pc=4 this=v1 args=[] locals=[] rval=v1 stack=[v3]\n\
+                 b97:\n  frame.store v3 1\n  args.object -> ok b96(v7: val{{object}}), err b98\n\
+                 b96(v7: val{{object}}):\n  {ok}\n"
+            ),
+        )
+    };
+    verify_ok(&args_then("exit.throw pc=4 this=v1 args=[] locals=[] rval=v7 stack=[v3]"));
+    verify_err(
+        &args_then("guard.layout v3 L3 -> ok b98, fail b98"),
+        Check::Fence,
+        "is live into b97 across the err edge of call",
+    );
+    // It may continue in another block, to which the same applies.
+    verify_ok(&args_then("jump b98"));
+    verify_err(
+        &args_then("jump b95\nb95:\n  guard.layout v3 L3 -> ok b98, fail b98"),
+        Check::Fence,
+        "is live into b97 across the err edge of call",
+    );
+    // Likewise one that gets the global object, which baseline's stack has.
+    verify_ok(&args_then("v8 = global.object\n  exit.throw pc=4 this=v1 args=[] locals=[] rval=v7 stack=[v8]"));
+    // Likewise one that makes a literal first. An older object may not get a
+    // literal's field there: the op may have changed its layout.
+    let literal_then = |object: &str| {
+        args_then(&format!(
+            "lit.new 1 -> ok b95(v8: val{{object}}), err b98\n\
+             b95(v8: val{{object}}):\n  stamp.fresh v8 0x20003\n  lit.init {object}, v7 x, L3 -> ok b94, err b98\n\
+             b94:\n  exit.throw pc=4 this=v1 args=[] locals=[] rval=v8 stack=[v3]"
+        ))
+    };
+    verify_ok(&literal_then("v8"));
+    verify_err(&literal_then("v7"), Check::Fence, "is live into b97 across the err edge of call");
+    // The literal's layout may be guarded, but not that of an older object.
+    let guard_then = |object: &str| {
+        args_then(&format!(
+            "lit.new 1 -> ok b95(v8: val{{object}}), err b98\n\
+             b95(v8: val{{object}}):\n  stamp.fresh v8 0x20003\n  v9 = unbox.obj {object}\n  \
+             guard.layout v9 L3 -> ok b94(v10: obj{{L3}}), fail b93\n\
+             b94(v10: obj{{L3}}):\n  exit.throw pc=4 this=v1 args=[] locals=[] rval=v8 stack=[v3]\n\
+             b93:\n  unreachable"
+        ))
+    };
+    verify_ok(&guard_then("v8"));
+    verify_err(&guard_then("v7"), Check::Fence, "is live into b97 across the err edge of call");
     // A single-successor fence: the fuse fact may not live across a store
     // to a global.
     verify_err(
@@ -406,25 +459,57 @@ fn fences() {
     );
 }
 
+/// A claim on an object under construction ends on `ok_clean` too if the op can
+/// add a property to the object. A typed field access can't.
+#[test]
+fn constructing_claims_end_on_clean_edges() {
+    let src = |op: &str| {
+        with_module(
+            "  layout L6 = { a: val, b: val }",
+            &format!(
+                "b0(v0: obj{{Function(s1)}}, v1: val):\n  guard.unbox.obj v1 -> ok b1(v2: obj), fail b99\n\
+                 b1(v2: obj):\n  guard.ctor v2 L6, 1 types -> ok b2(v3: obj{{L6 types constructing(1)}}), fail b99\n\
+                 b2(v3: obj{{L6 types constructing(1)}}):\n  {op}, err b98\n\
+                 b3:\n  init_field v3, v1 b -> ok b4(v4: obj{{L6 types constructing(2)}}), fail b99\n\
+                 b4(v4: obj{{L6 types constructing(2)}}):\n  return v1\n{EXIT0}\
+                 b98:\n  exit.throw pc=0 this=v1 args=[] locals=[] rval=v1 stack=[]\n"
+            ),
+        )
+    };
+    verify_ok(&src("store_field v3, v1 a -> ok_clean b3, ok_dirty b99"));
+    for op in [
+        "call v1, v1 -> ok_clean b3, ok_dirty b99",
+        "setprop.data v1, v1 b -> ok_clean b3, ok_dirty b99, fail b99",
+    ] {
+        verify_err(&src(op), Check::Fence, "across the ok_clean edge of");
+    }
+}
+
 #[test]
 fn dead_params_leave_throw_blocks() {
     // A throw block that boxes `v3` (whose TYPES the calls kill) and has a
-    // param nothing reads, fed different values by its two `err` edges
-    // (`pea` puts its object on every block of its real part): with the
-    // param it is not a throw block, so `v3` is live across both fences.
-    // `optimize` drops the param, and the block is a throw block again.
-    let src = with_module(
-        "  layout L3 = { x: val{int32} }",
-        &format!(
-            "b0(v0: obj{{Function(s1)}}, v1: val):\n  guard.unbox.obj v1 -> ok b1(v2: obj), fail b99\n\
-             b1(v2: obj):\n  guard.layout v2 L3 types -> ok b2(v3: obj{{L3 types}}), fail b99\n\
-             b2(v3: obj{{L3 types}}):\n  v4 = const.val undefined\n  \
-             call v1, v4 -> ok_clean b3(v3), ok_dirty b3(v3), err b98(v2)\n\
-             b3(v5: obj):\n  call v1, v4 -> ok_clean b4, ok_dirty b4, err b98(v5)\n\
-             b4:\n  v6 = box v5\n  return v6\n{EXIT0}\
-             b98(v9: obj):\n  v7 = box v3\n  v8: val = weaken v7\n  exit.throw pc=4 this=v1 args=[] locals=[] rval=v1 stack=[v8]\n"
-        ),
-    );
+    // param that nothing reads, fed different values by its two `err` edges
+    // (`pea` puts its object on every block of its real part). If the param
+    // has a layout, the block isn't a throw block, so `v3` is live across
+    // both fences. `optimize` drops the param, and the block is a throw block
+    // again. A param without a killable component is fine.
+    let src = |param: &str| {
+        with_module(
+            "  layout L3 = { x: val{int32} }",
+            &format!(
+                "b0(v0: obj{{Function(s1)}}, v1: val):\n  guard.unbox.obj v1 -> ok b1(v2: obj), fail b99\n\
+                 b1(v2: obj):\n  guard.layout v2 L3 types -> ok b2(v3: obj{{L3 types}}), fail b99\n\
+                 b2(v3: obj{{L3 types}}):\n  guard.layout v2 L3 types -> ok b5(v10: obj{{L3 types}}), fail b99\n\
+                 b5(v10: obj{{L3 types}}):\n  v4 = const.val undefined\n  \
+                 call v1, v4 -> ok_clean b3(v10), ok_dirty b99, err b98(v3)\n\
+                 b3(v5: obj{{L3 types}}):\n  call v1, v4 -> ok_clean b4, ok_dirty b4, err b98(v5)\n\
+                 b4:\n  return v1\n{EXIT0}\
+                 b98(v9: {param}):\n  v7 = box v3\n  v8: val = weaken v7\n  exit.throw pc=4 this=v1 args=[] locals=[] rval=v1 stack=[v8]\n"
+            ),
+        )
+    };
+    verify_ok(&src("obj"));
+    let src = src("obj{L3 types}");
     verify_err(&src, Check::Fence, "v3 (obj{L3 types}) is live into b98 across the err edge of call");
     let mut m = parse_ok(&src);
     let mut f = m.funcs.pop().unwrap();
@@ -622,6 +707,29 @@ fn dump_fixtures() {
 }
 
 // --- passes -------------------------------------------------------------
+
+#[test]
+fn guard_after_a_store_in_its_block_is_kept() {
+    // The store ends the fuse's fact in the middle of the second check's
+    // block, after the block was entered with it.
+    let src = with_module(
+        "  binding G0 = g : val\n  fuse F0 = f",
+        &format!(
+            "b0(v0: obj{{Function(s1)}}, v1: val):\n  check.fuse F0 -> ok b1(v2: fact.fuse(F0)), fail b99\n\
+             b1(v2: fact.fuse(F0)):\n  check.binding G0 -> ok b2(v3: fact.binding(G0)), fail b99\n\
+             b2(v3: fact.binding(G0)):\n  store_gname v3, v1 G0 !pred{{fuse}}\n  \
+             check.fuse F0 -> ok b3(v4: fact.fuse(F0)), fail b99\n\
+             b3(v4: fact.fuse(F0)):\n  return v1\n{EXIT0}"
+        ),
+    );
+    let mut m = parse_ok(&src);
+    let mut f = m.funcs.pop().unwrap();
+    crate::mir::opt::fold_guards(&m, &mut f);
+    m.funcs.push(f);
+    let text = print_module(&m);
+    verify_module(&m).unwrap_or_else(|es| panic!("invalid after folding: {es:?}\n{text}"));
+    assert_eq!(text.matches("check.fuse").count(), 2, "{text}");
+}
 
 /// Guard folding (§10.1): the second receiver guard pair folds against the
 /// first; after a call, object-ness still folds (it is invariant), but the
@@ -883,6 +991,30 @@ b11:\n  exit pc=5 this=v1 args=[v2] locals=[] rval=v1 stack=[v5]\n}\n",
     let (target, _) = text.split_once(":\n  v14 = const.val dead\n  exit.throw pc=0").expect(&text);
     let target = target.rsplit('\n').next().unwrap();
     assert_eq!(text.matches(&format!("err {target}\n")).count(), 2, "{text}");
+}
+
+#[test]
+fn literal_used_in_a_loop_is_made_before_it() {
+    // The object is made on the way into the loop, in a new preheader.
+    let text = optimized(
+        "module {\n  layout L3 = { x: val{int32} }\n}\n\
+func @s1 (formals=1, locals=0, depths={0:0, 5:1}) {\n  root entry b0\n  loop b4 preheader=b3\n\
+b0(v0: obj{Function(s1)}, v1: val, v2: val):\n  lit.new 2 -> ok b1(v5: val{object}), err b10\n\
+b1(v5: val{object}):\n  stamp.fresh v5 0x20004\n  v6 = const.i32 7\n  v7 = box v6\n  v8: val{int32} = weaken v7\n\
+  lit.init v5, v8 x, L3 -> ok b2, err b10\n\
+b2:\n  guard.unbox.i32 v2 -> ok b3(v9: i32), fail b11\n\
+b3(v9: i32):\n  v10 = const.i32 0\n  jump b4(v10)\n\
+b4(v11: i32):\n  call v1, v5 -> ok_clean b5(v12: val), ok_dirty b5(v12: val), err b10 \
+!pred{layout,types,constructing,fuse,binding,native,closed}\n\
+b5(v12: val):\n  v13 = const.i32 1\n  i32.add.ovf v11, v13 -> ok b6(v14: i32), fail b9\n\
+b6(v14: i32):\n  v15 = i32.cmp.lt v14, v9\n  br v15 -> then b4(v14), else b7\n\
+b7:\n  return v1\n\
+b9:\n  exit pc=0 this=v1 args=[v2] locals=[] rval=v1 stack=[]\n\
+b10:\n  exit.throw pc=0 this=v1 args=[v2] locals=[] rval=v1 stack=[]\n\
+b11:\n  exit pc=5 this=v1 args=[v2] locals=[] rval=v1 stack=[v5]\n}\n",
+    );
+    // Once for the loop, and once for the exit before it.
+    assert_eq!(text.matches("lit.new").count(), 2, "{text}");
 }
 
 #[test]

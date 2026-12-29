@@ -44,6 +44,8 @@
 #include "js/GCVector.h"            // JS::RootedValueVector
 #include "js/Id.h"                  // JS_ValueToId
 #include "js/PropertyAndElement.h"  // JS_GetUCProperty, JS_GetPropertyById, ...
+#include "js/PropertyDescriptor.h"  // JS_GetOwnPropertyDescriptorById
+#include "js/PropertySpec.h"        // JSFunctionSpec
 #include "js/Realm.h"               // JS::CurrentGlobalOrNull
 #include "js/RootingAPI.h"          // JS::Rooted
 #include "js/String.h"              // JS_NewUCStringCopyN
@@ -1495,6 +1497,76 @@ extern "C" void night_runtime_arm_gname_fuses_from_live(JSContext* cx) {
   }
 }
 
+#ifdef ENABLE_JS_NIGHTMONKEY
+// The engine's definition of method `name` of the standard class `key`: a
+// static method, or one of its prototype. Null if there is none.
+static const JSFunctionSpec* BuiltinSpec(JSProtoKey key, bool isStatic,
+                                         const char* name) {
+  const JSClass* clasp = js::ProtoKeyToClass(key);
+  if (!clasp || !clasp->specDefined()) {
+    return nullptr;
+  }
+  const JSFunctionSpec* fs = isStatic ? clasp->specConstructorFunctions()
+                                      : clasp->specPrototypeFunctions();
+  for (; fs && fs->name; fs++) {
+    if (!fs->name.isSymbol() && strcmp(fs->name.string(), name) == 0) {
+      return fs;
+    }
+  }
+  return nullptr;
+}
+
+// The function that `holder` has in its own data property `name`, or null.
+// Doesn't run user code and doesn't leave an exception pending.
+static JSFunction* GetOwnFunction(JSContext* cx, JS::HandleObject holder,
+                                  const char* name) {
+  if (!holder->is<js::NativeObject>()) {
+    return nullptr;
+  }
+  JS::RootedString str(cx, JS_AtomizeString(cx, name));
+  JS::RootedId id(cx);
+  JS::Rooted<mozilla::Maybe<JS::PropertyDescriptor>> desc(cx);
+  if (!str || !JS_StringToId(cx, str, &id) ||
+      !JS_GetOwnPropertyDescriptorById(cx, holder, id, &desc)) {
+    JS_ClearPendingException(cx);
+    return nullptr;
+  }
+  if (desc.isNothing() || !desc->isDataDescriptor() ||
+      !desc->value().isObject() ||
+      !desc->value().toObject().is<JSFunction>()) {
+    return nullptr;
+  }
+  return &desc->value().toObject().as<JSFunction>();
+}
+
+// Read the builtin that `BuiltinSpec` describes from `holder`. Returns false if
+// the property no longer holds the original function. In the snapshot flow, the
+// program's top level has already run and may have replaced it.
+static bool GetPristineBuiltin(JSContext* cx, JSProtoKey key, bool isStatic,
+                               JS::HandleObject holder, const char* name,
+                               JS::MutableHandleValue out) {
+  const JSFunctionSpec* fs = BuiltinSpec(key, isStatic, name);
+  JSFunction* fun = GetOwnFunction(cx, holder, name);
+  if (!fs || !fun) {
+    return false;
+  }
+  if (fs->selfHostedName) {
+    if (!fun->isSelfHostedBuiltin()) {
+      return false;
+    }
+    js::PropertyName* selfHosted = js::GetClonedSelfHostedFunctionName(fun);
+    if (!selfHosted ||
+        !js::StringEqualsAscii(selfHosted, fs->selfHostedName)) {
+      return false;
+    }
+  } else if (!fun->isNativeFun() || fun->native() != fs->call.op) {
+    return false;
+  }
+  out.setObject(*fun);
+  return true;
+}
+#endif  // ENABLE_JS_NIGHTMONKEY
+
 // The context the process's one environment was installed for. Compiled code
 // addresses its regions absolutely, so a second environment, or a second
 // context running on the first one's, would share state keyed by the wrong
@@ -1688,9 +1760,8 @@ bool night_runtime_install_env(JSContext* cx,
     return false;
   }
   // Inline string-method call guard cells (+32/+40/+48): the boxed bits of
-  // the PRISTINE String.prototype.charCodeAt / charAt / String.fromCharCode
-  // (user code has not run yet, so these are the originals whose behavior
-  // the inline arms mirror). +56 holds the ADDRESS of the engine's
+  // the PRISTINE String.prototype.charCodeAt / charAt / String.fromCharCode,
+  // whose behavior the inline arms mirror. +56 holds the ADDRESS of the engine's
   // OptimizeStringCharOpsFuse guard word: Watchtower pops it on any mutation
   // of those properties, so `word == 0` proves a GetProp of them on a string
   // receiver yields the cached original -- the lookup is elided entirely.
@@ -1840,16 +1911,19 @@ bool night_runtime_install_env(JSContext* cx,
   {
     JS::RootedObject strProto(cx);
     JS::RootedValue ccat(cx), cat(cx), fcc(cx);
-    JS::RootedValue strCtor(cx);
+    JS::RootedObject strCtor(cx);
     if (JS_GetClassPrototype(cx, JSProto_String, &strProto) && strProto &&
-        JS_GetProperty(cx, strProto, "charCodeAt", &ccat) &&
-        JS_GetProperty(cx, strProto, "charAt", &cat) &&
-        JS_GetProperty(cx, strProto, "constructor", &strCtor) &&
-        ccat.isObject() && cat.isObject() && strCtor.isObject()) {
-      RtFns(cx).strCharCodeAt = new JS::PersistentRootedValue(cx, ccat);
-      RtFns(cx).strCharAt = new JS::PersistentRootedValue(cx, cat);
-      JS::RootedObject ctorObj(cx, &strCtor.toObject());
-      if (JS_GetProperty(cx, ctorObj, "fromCharCode", &fcc) && fcc.isObject()) {
+        JS_GetClassObject(cx, JSProto_String, &strCtor) && strCtor) {
+      if (GetPristineBuiltin(cx, JSProto_String, false, strProto, "charCodeAt",
+                             &ccat)) {
+        RtFns(cx).strCharCodeAt = new JS::PersistentRootedValue(cx, ccat);
+      }
+      if (GetPristineBuiltin(cx, JSProto_String, false, strProto, "charAt",
+                             &cat)) {
+        RtFns(cx).strCharAt = new JS::PersistentRootedValue(cx, cat);
+      }
+      if (GetPristineBuiltin(cx, JSProto_String, true, strCtor, "fromCharCode",
+                             &fcc)) {
         RtFns(cx).strFromCharCode = new JS::PersistentRootedValue(cx, fcc);
       }
       RearmStringMethodCells();
@@ -1865,44 +1939,42 @@ bool night_runtime_install_env(JSContext* cx,
   // includes, then the Array constructor, Function.prototype.apply,
   // Function.prototype.call, Object.prototype.hasOwnProperty, and
   // RegExp.prototype.exec and .test, armed with their capture below): capture
-  // the pristine builtins (user code has not run yet); the boxed bits of
-  // each are re-written after every GC (functions move under compaction and
-  // tenure out of the nursery; the PersistentRooted values track them).
-  // Keep in sync with translate::BC_COUNT. A fetch failure just leaves that
-  // cell unarmed.
+  // the pristine builtins. A builtin that the program has replaced is left
+  // unarmed. The boxed bits of each are re-written after every GC (functions
+  // move under compaction and tenure out of the nursery; the PersistentRooted
+  // values track them).
+  // Keep in sync with translate::BC_COUNT.
   {
     RtState(cx).builtinCellsBase =
         env.propicGenPtr + js::night::Night_hostBuiltinCellsOff;
     JS::RootedValue v(cx);
-    // Only arm cells whose pristine value is a genuine C++ native: the
-    // direct-dispatch arm calls `fun->native()` in place, which would trap for
-    // a self-hosted builtin (e.g. some String.prototype methods). A skipped
-    // (unarmed, 0) cell can never match a runtime callee, so those calls take
-    // the generic path -- correct, just not inlined.
+    // A skipped (unarmed, 0) cell can never match a runtime callee, so those
+    // calls take the generic path -- correct, just not inlined.
     // Self-hosted builtins count (`Object.prototype.hasOwnProperty`): the
     // cells compare value identity, not the implementation.
     auto arm = [&](int idx) {
-      if (v.isObject() && v.toObject().is<JSFunction>() &&
-          (v.toObject().as<JSFunction>().isNativeFun() ||
-           v.toObject().as<JSFunction>().isSelfHostedBuiltin())) {
-        RtFns(cx).builtins[idx] = new JS::PersistentRootedValue(cx, v);
+      RtFns(cx).builtins[idx] = new JS::PersistentRootedValue(cx, v);
+    };
+    auto armMethod = [&](int idx, JSProtoKey key, bool isStatic,
+                         JS::HandleObject holder, const char* name) {
+      if (GetPristineBuiltin(cx, key, isStatic, holder, name, &v)) {
+        arm(idx);
       }
     };
     JS::RootedObject g(cx, JS::CurrentGlobalOrNull(cx));
     {
       JS::RootedObject arrProto(cx);
-      if (JS_GetClassPrototype(cx, JSProto_Array, &arrProto) && arrProto &&
-          JS_GetProperty(cx, arrProto, "push", &v)) {
-        arm(0);
-        if (JS_GetProperty(cx, arrProto, "pop", &v)) {
-          arm(1);
-        }
+      if (JS_GetClassPrototype(cx, JSProto_Array, &arrProto) && arrProto) {
+        armMethod(0, JSProto_Array, false, arrProto, "push");
+        armMethod(1, JSProto_Array, false, arrProto, "pop");
         // The pristine Array CONSTRUCTOR (BC_ARRAY_CTOR = 23): the compiled
         // `new Array()` arm matches the construct callee by value identity
         // against this cell and nursery-bumps an empty dense array in
         // place; a shadowed/monkeypatched Array is a different value, the
         // compare self-misses, and the site takes the generic construct.
-        if (JS_GetProperty(cx, arrProto, "constructor", &v)) {
+        JS::RootedObject arrCtor(cx);
+        if (JS_GetClassObject(cx, JSProto_Array, &arrCtor) && arrCtor) {
+          v.setObject(*arrCtor);
           arm(23);
         } else {
           JS_ClearPendingException(cx);
@@ -1921,16 +1993,11 @@ bool night_runtime_install_env(JSContext* cx,
       // shadowed apply is a different value, the compare self-misses, and
       // the site takes the helper.
       JS::RootedObject funProto(cx);
-      if (JS_GetClassPrototype(cx, JSProto_Function, &funProto) && funProto &&
-          JS_GetProperty(cx, funProto, "apply", &v)) {
-        arm(24);
+      if (JS_GetClassPrototype(cx, JSProto_Function, &funProto) && funProto) {
+        armMethod(24, JSProto_Function, false, funProto, "apply");
         // `Function.prototype.call` (BC_FUN_CALL = 25), the `.call` half of
         // the `hasOwnProperty.call(o, k)` arm's identity guard.
-        if (JS_GetProperty(cx, funProto, "call", &v)) {
-          arm(25);
-        } else {
-          JS_ClearPendingException(cx);
-        }
+        armMethod(25, JSProto_Function, false, funProto, "call");
       } else {
         JS_ClearPendingException(cx);
       }
@@ -1939,9 +2006,8 @@ bool night_runtime_install_env(JSContext* cx,
       // `Object.prototype.hasOwnProperty` (BC_OBJ_HASOWN = 26): the target
       // half of the same guard.
       JS::RootedObject objProto(cx);
-      if (JS_GetClassPrototype(cx, JSProto_Object, &objProto) && objProto &&
-          JS_GetProperty(cx, objProto, "hasOwnProperty", &v)) {
-        arm(26);
+      if (JS_GetClassPrototype(cx, JSProto_Object, &objProto) && objProto) {
+        armMethod(26, JSProto_Object, false, objProto, "hasOwnProperty");
       } else {
         JS_ClearPendingException(cx);
       }
@@ -1968,44 +2034,34 @@ bool night_runtime_install_env(JSContext* cx,
                         "more MN_* names than the region reserves slots for");
           auto* slots = LinMem<uint32_t>(RtEnv(cx).mathNativesPtr);
           for (int i = 0; i < 13; i++) {
-            if (JS_GetProperty(cx, math, kMnNames[i], &v) && v.isObject() &&
-                v.toObject().is<JSFunction>() &&
-                v.toObject().as<JSFunction>().isNativeFun()) {
-              slots[i] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(
-                  v.toObject().as<JSFunction>().native()));
-            } else {
-              JS_ClearPendingException(cx);
+            if (const JSFunctionSpec* fs =
+                    BuiltinSpec(JSProto_Math, true, kMnNames[i])) {
+              slots[i] = static_cast<uint32_t>(
+                  reinterpret_cast<uintptr_t>(fs->call.op));
             }
           }
         }
         static const char* const kMathNames[8] = {
             "sqrt", "abs", "floor", "min", "max", "sin", "cos", "pow"};
         for (int i = 0; i < 8; i++) {
-          if (JS_GetProperty(cx, math, kMathNames[i], &v)) {
-            arm(2 + i);
-          } else {
-            JS_ClearPendingException(cx);
-          }
+          armMethod(2 + i, JSProto_Math, true, math, kMathNames[i]);
         }
         // clz32 -> BC_MATH_CLZ32 (11), imul -> BC_MATH_IMUL (12).
-        if (JS_GetProperty(cx, math, "clz32", &v)) {
-          arm(11);
-        } else {
-          JS_ClearPendingException(cx);
-        }
-        if (JS_GetProperty(cx, math, "imul", &v)) {
-          arm(12);
-        } else {
-          JS_ClearPendingException(cx);
-        }
+        armMethod(11, JSProto_Math, true, math, "clz32");
+        armMethod(12, JSProto_Math, true, math, "imul");
       } else {
         JS_ClearPendingException(cx);
       }
     }
-    if (g && JS_GetProperty(cx, g, "parseInt", &v)) {
-      arm(10);
-    } else {
-      JS_ClearPendingException(cx);
+    if (g) {
+      // The global functions have no `JSFunctionSpec`. A script can't change a
+      // native function's explicit name.
+      JSFunction* fun = GetOwnFunction(cx, g, "parseInt");
+      if (fun && fun->isNativeFun() && fun->maybePartialExplicitName() &&
+          js::StringEqualsLiteral(fun->maybePartialExplicitName(), "parseInt")) {
+        v.setObject(*fun);
+        arm(10);
+      }
     }
     // String.prototype direct-dispatch identity cells (Part B): BC_STR_*
     // (13..22). Each cell holds the pristine native; the inline arm compares
@@ -2019,11 +2075,7 @@ bool night_runtime_install_env(JSContext* cx,
             "toLowerCase", "toUpperCase", "trim",  "startsWith",
             "endsWith",    "includes"};
         for (int i = 0; i < 10; i++) {
-          if (JS_GetProperty(cx, strProto, kStrNames[i], &v)) {
-            arm(13 + i);
-          } else {
-            JS_ClearPendingException(cx);
-          }
+          armMethod(13 + i, JSProto_String, false, strProto, kStrNames[i]);
         }
       } else {
         JS_ClearPendingException(cx);
@@ -2050,8 +2102,8 @@ bool night_runtime_install_env(JSContext* cx,
                                        nullptr);
   }
 
-  // Capture the pristine defineProperty family for the binding-fuse
-  // intercept in night_runtime_call (user code has not run yet).
+  // Capture the defineProperty family for the binding-fuse intercept in
+  // night_runtime_call.
   {
     JS::RootedValue objCtor(cx), reflect(cx), dp(cx), dps(cx), rdp(cx);
     JS::RootedObject globalObj(cx, JS::CurrentGlobalOrNull(cx));
@@ -2084,10 +2136,10 @@ bool night_runtime_install_env(JSContext* cx,
     JS::RootedObject reProto(cx);
     JS::RootedValue ex(cx), te(cx);
     if (JS_GetClassPrototype(cx, JSProto_RegExp, &reProto) && reProto) {
-      if (JS_GetProperty(cx, reProto, "exec", &ex) && ex.isObject()) {
+      if (GetPristineBuiltin(cx, JSProto_RegExp, false, reProto, "exec", &ex)) {
         RtFns(cx).regExpExec = new JS::PersistentRootedValue(cx, ex);
       }
-      if (JS_GetProperty(cx, reProto, "test", &te) && te.isObject()) {
+      if (GetPristineBuiltin(cx, JSProto_RegExp, false, reProto, "test", &te)) {
         RtFns(cx).regExpTest = new JS::PersistentRootedValue(cx, te);
       }
     }
@@ -2102,7 +2154,7 @@ bool night_runtime_install_env(JSContext* cx,
     JS::RootedObject mapProto(cx);
     JS::RootedValue mg(cx);
     if (JS_GetClassPrototype(cx, JSProto_Map, &mapProto) && mapProto &&
-        JS_GetProperty(cx, mapProto, "get", &mg) && mg.isObject()) {
+        GetPristineBuiltin(cx, JSProto_Map, false, mapProto, "get", &mg)) {
       RtFns(cx).builtins[29] = new JS::PersistentRootedValue(cx, mg);
     }
     if (JS_IsExceptionPending(cx)) {
@@ -2177,6 +2229,22 @@ static bool GenericSetWithStrict(JSContext* cx, JS::HandleObject obj,
 static void NightCensusTraceSet(uint32_t atomId, uint32_t word,
                                 uint32_t flags);
 
+// Whether `v` is of the type that the field claim `c` predicts. An object
+// conforms to a claim of a typed array without a check of its kind.
+static bool NightValueConforms(uint32_t c, const JS::Value& v) {
+  uint32_t bit = v.isInt32()       ? 0x01
+                 : v.isDouble()    ? 0x02
+                 : v.isString()    ? 0x04
+                 : v.isUndefined() ? 0x08
+                 : v.isNull()      ? 0x10
+                 : v.isBoolean()   ? 0x20
+                 : v.isBigInt()    ? 0x40
+                 : v.isSymbol()    ? 0x80
+                 : v.isObject()    ? 0x8000
+                                   : 0;
+  return c == 0 || (c & bit) != 0;
+}
+
 // Whether a store of `v` to property `atomId` of `obj` keeps the TYPES claim
 // of `obj`'s class (its stamp's identity, or its early key while it is
 // constructed): the field its layout predicts under that name is of the
@@ -2202,23 +2270,8 @@ static bool NightStoreConforms(JSContext* cx, JSObject* obj, uint32_t atomId, JS
       continue;
     }
     uint32_t c = i < claims.size() ? claims[i] : 0;
-    if (c == 0) {
-      return true;
-    }
-    if (c & 0x0F00) {
-      return false;  // a typed-array claim: its kind is not checked here
-    }
-    uint32_t bit = v.isInt32()       ? 0x01
-                   : v.isDouble()    ? 0x02
-                   : v.isString()    ? 0x04
-                   : v.isUndefined() ? 0x08
-                   : v.isNull()      ? 0x10
-                   : v.isBoolean()   ? 0x20
-                   : v.isBigInt()    ? 0x40
-                   : v.isSymbol()    ? 0x80
-                   : v.isObject()    ? 0x8000
-                                     : 0;
-    return (c & bit) != 0;
+    // The kind of a typed array is not checked here.
+    return !(c & 0x0F00) && NightValueConforms(c, v);
   }
   return true;
 }
@@ -2759,9 +2812,11 @@ struct MissQuiet {
   uint64_t epoch;
   explicit MissQuiet(JSContext* cx)
       : gc(cx->runtime()->gc.gcNumber()), epoch(RtState(cx).stampEpoch) {}
+  bool noGC(JSContext* cx) const {
+    return cx->runtime()->gc.gcNumber() == gc;
+  }
   bool still(JSContext* cx) const {
-    return cx->runtime()->gc.gcNumber() == gc &&
-           RtState(cx).stampEpoch == epoch;
+    return noGC(cx) && RtState(cx).stampEpoch == epoch;
   }
 };
 
@@ -3320,6 +3375,7 @@ static uint32_t SetPropIcMiss(JSContext* cx, uint32_t top, uint64_t recv,
   // A vouched store that is a plain slot write or add runs no JS and makes
   // this one store, so it keeps TYPES too (`PlainStore`).
   bool plainWrite = vouched && PlainStore(obj, id);
+  bool plainAdd = js::night::NightSetAddsPlainly(obj, id);
   {
     AutoVouchedStore vouch(plainWrite);
     if (!GenericSetWithStrict(cx, obj, id, v, recvv, strict)) {
@@ -3328,16 +3384,15 @@ static uint32_t SetPropIcMiss(JSContext* cx, uint32_t top, uint64_t recv,
   }
   if (js::night::NightObjectShape(obj) != shapeBefore) {
     // The set ADDED a property (or otherwise reshaped): try to cache the
-    // transition in the site's linear-memory row. (A GC during the set may
-    // have moved the old shape, making `shapeBefore` stale -- then the row
-    // simply never hits until repopulated; the GC callback zeroes the
-    // region on major GC.)
+    // transition in the site's linear-memory row. If a GC ran during the set,
+    // the old shape may be gone, and another shape may get its address.
     uint32_t newShape, slot, protoPtrs[4], protoShapes[4], numProtos;
     bool nurseryProto = false;
     bool skip = false;
-    if (js::night::NightPopulateAddTransition(
-            cx, obj, id, spanBefore, &newShape, &slot, protoPtrs, protoShapes,
-            &numProtos, &nurseryProto, &skip)) {
+    if (plainAdd && quiet.noGC(cx) &&
+        js::night::NightPopulateAddTransition(
+            cx, obj, id, spanBefore, &newShape, &slot,
+            protoPtrs, protoShapes, &numProtos, &nurseryProto, &skip)) {
       populated = true;
       if (nurseryProto) {
         RtState(cx).transRowsHoldNursery = true;
@@ -3547,16 +3602,17 @@ static void RefreshBindingCells() {
 // A method load whose name the analysis resolves through the receiver's
 // prototype chain to one script (`method.load`) reads its function from a
 // cell (RtEnv(cx).methodCellsPtr, Night_methodCell*): armed, the cell holds the
-// receivers' prototype P and the function, which a property of a holder H
-// (P or above it) holds. The receiver is CLOSED (no own property outside
-// its row), so the name is not its own, and P is its prototype, so the
-// lookup starts there. What keeps the rest true is the holder's ObjectFuse:
+// receivers' BaseShape, which has their prototype P and is never null, and the
+// function, which a property of a holder H (P or above it) holds. The receiver
+// is CLOSED (no own property outside its row), so the name is not its own, and P
+// is its prototype, so the lookup starts there. What keeps the rest true is the holder's ObjectFuse:
 // H's property is marked constant, and whatever the engine invalidates
 // constant-property assumptions for -- a write, a delete or a redefinition
 // of it, the name added to a prototype below it (shape teleporting's
 // shadowing), a prototype change on the chain, a swap -- reaches
 // `NightObjectFuseInvalidated`, which unarms the cells that
-// depend on it. A major GC zeroes every cell (P or the function may die).
+// depend on it. A major GC zeroes every cell (the BaseShape or the function may
+// die).
 struct MethodDep {
   js::ObjectFuse* fuse;
   uint32_t slot;
@@ -3592,9 +3648,9 @@ static void UnpoisonMethodCells() {
 // CLOSED layout, which compiled code has guarded): name `atomId` resolves
 // from its prototype, through native, tenured, resolve-free objects, to a
 // data property holding a compiled function of `scriptAddr`'s script,
-// tenured, which the holder's ObjectFuse can track as constant. 1 when
-// armed (the cell then matches this receiver's prototype); else 0, the
-// cell poisoned. A leaf: the holder's fuse flag is set with GC suppressed.
+// tenured, which the holder's ObjectFuse can track as constant. Returns 1 if
+// the cell was armed, for this receiver's BaseShape. Otherwise it returns 0 and
+// poisons the cell. A leaf: the holder's fuse flag is set with GC suppressed.
 int32_t night_runtime_method_arm(uint64_t recvBits, uint32_t cellAddr,
                                  uint32_t atomId, uint32_t scriptAddr) {
   JSContext* cx = CurrentNightContext();
@@ -3656,7 +3712,8 @@ int32_t night_runtime_method_arm(uint64_t recvBits, uint32_t cellAddr,
   RtMethodDeps(cx).push_back({fuse, prop->slot(), cellAddr});
   *reinterpret_cast<uint64_t*>(c + js::night::Night_methodCellFnOff / 4) =
       fv.asRawBits();
-  c[0] = uint32_t(reinterpret_cast<uintptr_t>(proto));
+  c[0] = uint32_t(
+      reinterpret_cast<uintptr_t>(rv.toObject().shape()->base()));
   return 1;
 }
 
@@ -4362,21 +4419,23 @@ bool night_runtime_set_element(JSContext* cx, uint32_t top, uint64_t recv,
     BlowGnameFuseKey(id);
     BlowBindingFuseKey(id);
   }
+  const MissQuiet quiet(cx);
   uint32_t shapeBefore = js::night::NightObjectShape(obj);
   uint32_t spanBefore = js::night::NightObjectSlotSpanIfShared(obj);
+  bool plainAdd = addKey && js::night::NightSetAddsPlainly(obj, id);
   if (!GenericSetWithStrict(cx, obj, id, v, recvv, strict)) {
     return false;
   }
-  if (addKey && js::night::NightObjectShape(obj) != shapeBefore) {
-    // The set added the property: cache the transition (a GC during the
-    // set may have moved the old shape; the row then never hits, and the
-    // major-GC generation retires it).
+  if (plainAdd && js::night::NightObjectShape(obj) != shapeBefore) {
+    // The set added the property: cache the transition, as `SetPropIcMiss`
+    // does.
     uint32_t newShape, slot, protoPtrs[4], protoShapes[4], numProtos;
     bool nurseryProto = false;
     bool skip = false;
-    if (js::night::NightPopulateAddTransition(
-            cx, obj, id, spanBefore, &newShape, &slot, protoPtrs, protoShapes,
-            &numProtos, &nurseryProto, &skip) &&
+    if (quiet.noGC(cx) &&
+        js::night::NightPopulateAddTransition(
+            cx, obj, id, spanBefore, &newShape, &slot,
+            protoPtrs, protoShapes, &numProtos, &nurseryProto, &skip) &&
         !nurseryProto && !skip) {
       SetAddRow& trow = SetAddAt(cx, shapeBefore, addKey);
       trow.gen = InlineGen(cx);
@@ -4520,16 +4579,21 @@ bool night_runtime_init_prop(JSContext* cx, uint32_t top, uint64_t obj,
   JS::RootedValue v(cx, JS::Value::fromRawBits(val));
   uint32_t shapeBefore = js::night::NightObjectShape(o);
   uint32_t spanBefore = js::night::NightObjectSlotSpanIfShared(o);
+  const MissQuiet quiet(cx);
+  // A define can also replace an accessor, with the same shape change as an add.
+  bool isAdd = o->is<js::NativeObject>() &&
+               o->as<js::NativeObject>().lookupPure(id).isNothing();
   if (!JS_DefinePropertyById(cx, o, id, v, InitAttrFlags(attrs))) {
     return false;
   }
-  if (attrs == 0 && js::night::NightObjectShape(o) != shapeBefore) {
+  if (attrs == 0 && isAdd && js::night::NightObjectShape(o) != shapeBefore &&
+      quiet.noGC(cx)) {
     InitAddRow row;
     uint32_t protoPtrs[4], protoShapes[4], numProtos;
     bool nurseryProto = false;
     if (js::night::NightPopulateAddTransition(
-            cx, o, id, spanBefore, &row.newShape, &row.slot, protoPtrs,
-            protoShapes, &numProtos, &nurseryProto, &row.skip)) {
+            cx, o, id, spanBefore, &row.newShape, &row.slot,
+            protoPtrs, protoShapes, &numProtos, &nurseryProto, &row.skip)) {
       row.gen = InlineGen(cx);
       row.oldShape = shapeBefore;
       row.atomId = atomId;
@@ -5531,6 +5595,23 @@ void night_runtime_ctor_stamp(uint64_t thisBits, uint32_t layoutId,
   obj->setExternalWord(NightClosedIfExact(obj, layoutId, w0, keepBits, nFields));
 }
 
+// Whether the first `n` slots of `obj`, which has TYPES under the class of
+// layout `prefixId`, hold values of the types that layout `layoutId` predicts.
+static bool NightSlotsConform(JSContext* cx, js::NativeObject* obj,
+                              uint32_t prefixId, uint32_t layoutId, uint32_t n) {
+  const auto& all = RtLayouts(cx).claims;
+  auto claim = [&](uint32_t layout, uint32_t i) {
+    return layout < all.size() && i < all[layout].size() ? all[layout][i] : 0;
+  };
+  for (uint32_t i = 0; i < n; i++) {
+    uint32_t c = claim(layoutId, i);
+    if (c != claim(prefixId, i) && !NightValueConforms(c, obj->getSlot(i))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // The restamp form (MIR's inline `restamp`), as a helper. No epoch
 // bump: the only stamped words the gates admit are prefix-stamped ones,
 // and advancing those falsifies nothing a caller carries.
@@ -5563,8 +5644,9 @@ void night_runtime_ctor_restamp(uint64_t thisBits, uint32_t layoutId,
   // slots' names too.
   bool ok = false;
   bool fromPrefix = false;
+  uint32_t key = idx;
   if (w0 & js::night::kWordConstructing) {
-    uint32_t key = (w0 >> 18) & 0x0FFF;
+    key = (w0 >> 18) & 0x0FFF;
     fromPrefix = isPrefix(key);
     ok = key == 0 || key == layoutId + 1 || fromPrefix;
   } else {
@@ -5574,6 +5656,16 @@ void night_runtime_ctor_restamp(uint64_t thisBits, uint32_t layoutId,
   if (!ok || !js::night::NightSlotsCovered(obj, nFields) ||
       (fromPrefix && !js::night::NightSlotsHoldRow(obj, layoutId, nFields))) {
     return;
+  }
+  // The stores to these fields were checked against the prefix, which has no
+  // claims for them. A published object keeps its stamp if one doesn't conform,
+  // because callers may rely on its TYPES.
+  if (fromPrefix && (w0 & keepBits & js::night::kWordTypes) &&
+      !NightSlotsConform(CurrentNightContext(), obj, key - 1, layoutId, nFields)) {
+    if (!(w0 & js::night::kWordConstructing)) {
+      return;
+    }
+    keepBits &= ~js::night::kWordTypes;
   }
   NightCensusTraceStamp("restamp", layoutId, w0, keepBits);
   obj->setExternalWord(NightClosedIfExact(obj, layoutId, w0, keepBits, nFields));
@@ -6529,16 +6621,24 @@ bool night_runtime_new_private_name(JSContext* cx, uint32_t top,
   return true;
 }
 
+// The operand of a test that has no effect. Compiled code may run such a test
+// ahead of the check that a binding is initialized, and doesn't use the result
+// if the check fails (`Opcode::accepts_magic`).
+static JS::Value TestOperand(uint64_t bits) {
+  JS::Value v = JS::Value::fromRawBits(bits);
+  return v.isMagic() ? JS::UndefinedValue() : v;
+}
+
 // JS ToBoolean: a pure structural test on the value, so this is a leaf (no
 // rooting/err handshake on the caller side).
 int32_t night_runtime_to_boolean(JSContext* cx, uint64_t a) {
-  JS::RootedValue v(cx, JS::Value::fromRawBits(a));
+  JS::RootedValue v(cx, TestOperand(a));
   return JS::ToBoolean(v) ? 1 : 0;
 }
 
 // `typeof a`: the type string (a pinned common atom). Leaf (no GC/throw).
 uint64_t night_runtime_typeof(JSContext* cx, uint64_t a) {
-  return js::night::NightTypeof(cx, a);
+  return js::night::NightTypeof(cx, TestOperand(a).asRawBits());
 }
 
 // Fused `typeof a CMP "type"` (`TypeofEq`). The operand byte mirrors
@@ -7217,33 +7317,42 @@ bool night_runtime_construct(JSContext* cx, uint32_t top, uint32_t sp,
 #endif
 }
 
-// Fill construct cell `cellAddr` from a fresh `this` made for `callee`
-// (see `night_runtime_create_this`).
+// Fill construct cell `cellAddr` from a fresh `this` whose prototype is that of
+// `newTarget` (see `night_runtime_create_this`).
 static void FillConstructCell(JSContext* cx, uint32_t cellAddr, uint64_t out,
-                              uint64_t calleeBits) {
+                              uint64_t newTargetBits) {
   if (!cellAddr) {
     return;
   }
   JS::Value ov = JS::Value::fromRawBits(out);
-  JS::Value cv = JS::Value::fromRawBits(calleeBits);
+  JS::Value nv = JS::Value::fromRawBits(newTargetBits);
   auto* cell = LinMem<js::night::NightConstructCell>(cellAddr);
-  if (ov.isObject() && cv.isObject() && cv.toObject().is<JSFunction>() &&
-      js::night::NightFillAllocCellObject(&cell->alloc, &ov.toObject())) {
-    JSObject* thisObj = &ov.toObject();
-    JS::RootedObject callee(cx, &cv.toObject());
+  if (!ov.isObject() || !nv.isObject() || !nv.toObject().is<JSFunction>()) {
+    return;
+  }
+  JSObject* proto = ov.toObject().staticPrototype();
+  // A minor GC doesn't change `gen`, and another prototype may then be at the
+  // address of one in the nursery.
+  if (!proto || js::gc::IsInsideNursery(proto)) {
+    return;
+  }
+  // No path takes the cell until all of its parts are for `proto`.
+  cell->protoPtr = 0;
+  cell->finalShape = 0;
+  if (js::night::NightFillAllocCellObject(&cell->alloc, &ov.toObject())) {
+    JS::RootedObject newTarget(cx, &nv.toObject());
     uint32_t recvShape, holderPtr, holderShape, slotEnc;
     JS::PropertyKey protoKey = js::NameToId(cx->names().prototype);
-    if (js::night::NightPopulateInlineGetIC(cx, callee, protoKey, &recvShape,
+    if (js::night::NightPopulateInlineGetIC(cx, newTarget, protoKey, &recvShape,
                                             &holderPtr, &holderShape,
                                             &slotEnc) &&
         holderPtr == 0) {
-      cell->protoPtr =
-          uint32_t(reinterpret_cast<uintptr_t>(thisObj->staticPrototype()));
+      cell->protoPtr = uint32_t(reinterpret_cast<uintptr_t>(proto));
       cell->protoSlotEnc = slotEnc;
       cell->gen = RtEnv(cx).propicGenPtr ? InlineGen(cx) : 0;
       // The ctor shape arms the guard, so it is written last.
       cell->ctorShape =
-          uint32_t(reinterpret_cast<uintptr_t>(callee->shape()));
+          uint32_t(reinterpret_cast<uintptr_t>(newTarget->shape()));
     }
   }
 }
@@ -7257,8 +7366,8 @@ bool night_runtime_create_this(JSContext* cx, uint32_t top, uint64_t calleeBits,
   SetNightTop(cx, top);
 #ifdef ENABLE_JS_NIGHTMONKEY
   uint64_t out = 0;
-  // The allocation may move the callee, which `FillConstructCell` reads.
-  JS::RootedValue callee(cx, JS::Value::fromRawBits(calleeBits));
+  // The allocation may move the function that `FillConstructCell` reads.
+  JS::RootedValue newTarget(cx, JS::Value::fromRawBits(newTargetBits));
   if (!js::night::NightCreateThis(cx, calleeBits, newTargetBits, nSlots, &out,
                                   stampWord)) {
     return false;
@@ -7271,7 +7380,7 @@ bool night_runtime_create_this(JSContext* cx, uint32_t top, uint64_t calleeBits,
   // protoSlotEnc@32]. The inline hit guards C's shape + generation + a LIVE
   // re-read of `.prototype == protoPtr` (a reassignment leaves the shape but
   // must not reuse the stale this-shape).
-  FillConstructCell(cx, cellAddr, out, callee.get().asRawBits());
+  FillConstructCell(cx, cellAddr, out, newTarget.get().asRawBits());
   WriteNightOut(top, out);
   return true;
 #else
@@ -7778,8 +7887,8 @@ bool js::night::NightSlotsHoldRow(js::NativeObject* obj, uint32_t layoutId,
 // stamped idx); the atom resolves through the receiver's own prefix and
 // its clump extensions (the prefix-stamp -> init-delegate flow); an add
 // that deviates -- predicted at another position, landing in a dynamic
-// slot, or unpredicted INSIDE the clump's extension bound -- clears the
-// SLOTS bit.
+// slot, an accessor or read-only, or unpredicted INSIDE the clump's extension
+// bound -- clears the SLOTS bit.
 void js::night::NightAddPropCheck(JSObject* obj, JS::PropertyKey id,
                                   uint32_t slot, uint32_t nfixed) {
   JSContext* cx = CurrentNightContext();
@@ -7827,8 +7936,14 @@ void js::night::NightAddPropCheck(JSObject* obj, JS::PropertyKey id,
       break;
     }
   }
+  js::PropertyInfoWithKey added =
+      obj->as<js::NativeObject>().sharedShape()->lastProperty();
+  MOZ_ASSERT(added.key() == id);
   bool clear;
-  if (pos == UINT32_MAX) {
+  if (!added.isDataProperty() || !added.writable()) {
+    // Compiled code reads and writes the slot of a field under SLOTS.
+    clear = true;
+  } else if (pos == UINT32_MAX) {
     // Clump-aware resolution: an extending layout predicting this atom at
     // exactly the assigned slot keeps the bit (the delegate flow).
     bool ext = false;
