@@ -73,6 +73,9 @@ class NightStack {
   JS::Value* limit() const { return limit_; }
   void setTop(JS::Value* top) { top_ = top; }
 
+  // Compiled code sets the top through this address.
+  JS::Value** addressOfTop() { return &top_; }
+
   bool valid() const { return base_ != nullptr; }
 
   // Traces [base, top) as JS::Value roots (called from JSContext::trace on

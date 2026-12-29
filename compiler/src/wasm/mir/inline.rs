@@ -550,7 +550,7 @@ pub(crate) fn splice_closure_cost(
         return total;
     }
     for (cpc, op) in call_site_pcs(s) {
-        if !matches!(op, JSOp::Call | JSOp::CallIgnoresRv | JSOp::New | JSOp::SuperCall) {
+        if !matches!(op, JSOp::Call | JSOp::CallIgnoresRv | JSOp::New | JSOp::SuperCall | JSOp::SpreadSuperCall) {
             continue;
         }
         let site = Site::new(sid, Pc::new(cpc));
@@ -570,7 +570,7 @@ pub(crate) fn splice_closure_cost(
             .or_else(|| ctx.facts.apply_targets.get(&site))
             .copied()
             .filter(|_| {
-                !matches!(op, JSOp::New | JSOp::SuperCall) && callee_apply_fwd_pcs(ctx, sid, s).contains(&Pc::new(cpc))
+                !matches!(op, JSOp::New | JSOp::SuperCall | JSOp::SpreadSuperCall) && callee_apply_fwd_pcs(ctx, sid, s).contains(&Pc::new(cpc))
             });
         let targets: Vec<ScriptId> = match fwd_target {
             Some(t) => {
@@ -579,7 +579,7 @@ pub(crate) fn splice_closure_cost(
             }
             None => {
                 let ts = match op {
-                    JSOp::SuperCall => ctx.facts.apply_targets.get(&site).copied().into_iter().collect(),
+                    JSOp::SuperCall | JSOp::SpreadSuperCall => ctx.facts.apply_targets.get(&site).copied().into_iter().collect(),
                     _ => ctx.facts.scripted_targets(site).to_vec(),
                 };
                 // A mono-resolved site splices behind one identity
@@ -626,7 +626,7 @@ fn call_site_pcs(script: &Script) -> Vec<(u32, JSOp)> {
     struct Scan(Vec<(u32, JSOp)>);
     impl OpcodeVisitor for Scan {
         fn before_op(&mut self, pc: Pc, op: JSOp, _nuses: usize, _ndefs: usize) {
-            if matches!(op, JSOp::Call | JSOp::CallIgnoresRv | JSOp::New | JSOp::SuperCall) {
+            if matches!(op, JSOp::Call | JSOp::CallIgnoresRv | JSOp::New | JSOp::SuperCall | JSOp::SpreadSuperCall) {
                 self.0.push((pc.get(), op));
             }
         }

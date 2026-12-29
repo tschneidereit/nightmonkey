@@ -98,7 +98,8 @@ enum UseKind {
     FrameStore,
     /// An exit that does not return: rebuilt while virtual.
     Exit,
-    /// `inline.enter`: a frame slot, overwritten by the callee's exits.
+    /// `inline.enter`: a frame slot, overwritten by the callee's exits, of a
+    /// callee that doesn't read its actuals.
     Enter,
     Escape,
 }
@@ -229,6 +230,11 @@ fn pea_one(m: &Module, f: &mut Func, tables: &Tables, t: Inst, tried: &mut BTree
                 Opcode::LoadSlot(_) => UseKind::Load,
                 Opcode::FrameStore(k) if k > formals => UseKind::FrameStore,
                 Opcode::Exit { .. } | Opcode::ExitThrow { .. } => UseKind::Exit,
+                // A callee that reads its actuals reads them from the frame,
+                // also after an exit, which only writes the formals.
+                Opcode::InlineEnter if f.inline_frames[f.inst_frame[i] as usize - 1].argc.is_some() => {
+                    UseKind::Escape
+                }
                 Opcode::InlineEnter => UseKind::Enter,
                 _ => UseKind::Escape,
             };

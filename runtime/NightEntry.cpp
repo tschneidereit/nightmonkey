@@ -17,6 +17,7 @@
 #include "runtime/NightStack.h"         // js::nightrt::AutoNightReentry
 #include "vm/ArgumentsObject.h"
 #include "vm/ArrayObject.h"
+#include "vm/BoundFunctionObject.h"
 #include "vm/GeneratorObject.h"
 #include "vm/GlobalObject.h"
 #include "vm/JSContext.h"
@@ -239,7 +240,8 @@ EnterNightStatus MaybeEnterNight(JSContext* cx, const CallArgs& args,
 EnterNightStatus NightApplyOrCall(JSContext* cx, const Value& targetv,
                                   const Value& thisv, const Value* argv,
                                   uint32_t argc, const Value* applyArr,
-                                  uint64_t* rvalOut) {
+                                  uint64_t* rvalOut,
+                                  BoundFunctionObject* bound) {
   if (!targetv.isObject() || !targetv.toObject().is<JSFunction>()) {
     return EnterNightStatus::NotEntered;
   }
@@ -274,7 +276,9 @@ EnterNightStatus NightApplyOrCall(JSContext* cx, const Value& targetv,
   // no overridden elements/length -> its initial elements; a packed dense
   // array -> its dense elements. Anything else: NotEntered.
   uint32_t nformals = target->nargs();
-  uint32_t nactuals = argc;
+  uint32_t nbound = bound ? uint32_t(bound->numBoundArgs()) : 0;
+  uint32_t nactuals = argc + nbound;
+  MOZ_ASSERT_IF(bound, !applyArr);
   ArgumentsObject* ao = nullptr;
   ArrayObject* arr = nullptr;
   if (applyArr) {
@@ -331,8 +335,11 @@ EnterNightStatus NightApplyOrCall(JSContext* cx, const Value& targetv,
       sp[2 + i] = v;
     }
   } else {
-    for (uint32_t i = 0; i < nactuals; i++) {
-      sp[2 + i] = argv[i];
+    for (uint32_t i = 0; i < nbound; i++) {
+      sp[2 + i] = bound->getBoundArg(i);
+    }
+    for (uint32_t i = 0; i < argc; i++) {
+      sp[2 + nbound + i] = argv[i];
     }
   }
   for (uint32_t i = nactuals; i < nslots; i++) {

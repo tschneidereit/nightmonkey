@@ -60,6 +60,8 @@ pub struct Helpers {
     /// regexp arm's `call_indirect` (Wasm compares function types
     /// structurally, so this is the matchers' own type).
     pub regex_matcher_sig: Signature,
+    /// The signature of a `JSNative`.
+    pub native_sig: Signature,
     /// Inert `night_abi_sig2` stub: the initial target of a widened direct
     /// call, rewritten at placement exactly as `direct_call_stub`.
     pub direct_call_stub2: Func,
@@ -74,7 +76,7 @@ pub struct Helpers {
     /// `night_runtime_call` for a `CallIter`/`CallContentIter` site: a
     /// primitive callee reports the iterable as not iterable.
     pub call_iter: Func,
-    /// `night_runtime_native_dispatch(cx, top, sp, argc) -> ok`: lean native invoke
+    /// `night_runtime_native_dispatch(cx, top, sp, argc, cell) -> ok`: lean native invoke
     /// for a callee already proved (by identity cell) a pristine builtin --
     /// recursion check + AutoRealm + `fun->native()`, no classify/apply/rope
     /// machinery. Used by the String.prototype direct-dispatch arms (Part B).
@@ -1246,6 +1248,13 @@ pub const BC_MAP_GET: u32 = 29;
 /// `Generator.prototype.next`.
 pub const BC_GENERATOR_NEXT: u32 = 30;
 pub use crate::region_shape::BUILTIN_CELL_COUNT as BC_COUNT;
+
+/// The `argc` operand of a generic call's helper, which also tells whether the
+/// call's result is used.
+pub fn argc_with_use(argc: u32, unused: bool) -> u32 {
+    argc | u32::from(unused) << crate::region_shape::CALL_RESULT_UNUSED_SHIFT
+}
+
 const SHAPE_BASESHAPE_OFFSET: u32 = 0; // Shape::offsetOfBaseShape (header word)
 const BASESHAPE_CLASP_OFFSET: u32 = 0; // BaseShape::offsetOfClasp (header word)
                                        // Typed-array reserved-slot payload offsets (wasm32, JS_NUNBOX32): fixed slots
@@ -1770,12 +1779,39 @@ pub(crate) fn compute_args_reads(
     is_length: &dyn Fn(u32) -> bool,
     formals_closed_over: bool,
 ) -> Option<HashSet<Pc>> {
-    use crate::wasm::baseline::layout::{leaders, StackDepths};
     let formals_pinned = script.nargs == 0
         || (!formals_closed_over && !script.parser().opcodes().any(|op| matches!(op, JSOp::SetArg)));
     if !formals_pinned || script.is_generator_or_async || !uses_arguments(script) {
         return None;
     }
+    array_reads(script, is_length, None, false)
+}
+
+/// As `compute_args_reads`, for the array of a rest parameter, which is the last
+/// formal. With `spreads`, the array may also be the operand of a
+/// `SpreadSuperCall`, whose pc is then in the result too. The actuals past the
+/// other formals don't change, since no op but the one that stores the array
+/// writes to them.
+pub(crate) fn compute_rest_reads(
+    script: &Script,
+    is_length: &dyn Fn(u32) -> bool,
+    spreads: bool,
+) -> Option<HashSet<Pc>> {
+    if script.is_generator_or_async || uses_arguments(script) || !script.parser().opcodes().any(|op| op == JSOp::Rest) {
+        return None;
+    }
+    array_reads(script, is_length, Some(u32::from(script.nargs).checked_sub(1)?), spreads)
+}
+
+/// The scan of `compute_args_reads` and, if `rest` is a formal's index, of
+/// `compute_rest_reads`.
+fn array_reads(
+    script: &Script,
+    is_length: &dyn Fn(u32) -> bool,
+    rest: Option<u32>,
+    spreads: bool,
+) -> Option<HashSet<Pc>> {
+    use crate::wasm::baseline::layout::{leaders, StackDepths};
     let depths = StackDepths::compute(script).ok()?;
     let leaders = leaders(script);
     let first_branch = leaders.iter().copied().find(|p| p.get() > 0).map_or(u32::MAX, |p| p.get());
@@ -1784,6 +1820,10 @@ pub(crate) fn compute_args_reads(
         leaders: &'a std::collections::BTreeSet<Pc>,
         first_branch: u32,
         is_length: &'a dyn Fn(u32) -> bool,
+        rest: Option<u32>,
+        spreads: bool,
+        /// Whether the rest parameter holds its array.
+        rest_set: bool,
         /// Per operand-stack slot: whether it holds the arguments object.
         stack: Vec<bool>,
         args_locals: HashSet<u32>,
@@ -1826,7 +1866,23 @@ pub(crate) fn compute_args_reads(
             let popped = self.stack.split_off(self.stack.len() - nuses);
             let args_in = popped.iter().any(|&b| b);
             match op {
-                Arguments => self.stack.push(true),
+                Arguments if self.rest.is_none() => self.stack.push(true),
+                Rest if self.rest.is_some() => self.stack.push(true),
+                SpreadSuperCall if args_in && self.spreads => {
+                    // [callee, is_constructing, array, new.target]
+                    if popped != [false, false, true, false] {
+                        self.ok = false;
+                        return;
+                    }
+                    self.reads.insert(pc);
+                    self.stack.push(false);
+                }
+                SetArg if self.rest.is_some() => {
+                    self.pending = if args_in { Pending::Store } else { Pending::Other };
+                    self.stack.push(args_in);
+                }
+                // The hook pushes the value.
+                GetArg | GetFrameArg if self.rest.is_some() => {}
                 GetProp if args_in => {
                     self.pending = Pending::Length;
                     self.reads.insert(pc);
@@ -1870,6 +1926,30 @@ pub(crate) fn compute_args_reads(
                 _ => {}
             }
         }
+        fn set_arg(&mut self, n: u16) {
+            if !self.ok || self.rest.is_none() {
+                return;
+            }
+            let is_rest = self.rest == Some(u32::from(n));
+            match self.pending {
+                Pending::Store if is_rest && !self.rest_set && self.pc < self.first_branch => self.rest_set = true,
+                Pending::Store => self.ok = false,
+                Pending::Other if is_rest => self.ok = false,
+                _ => {}
+            }
+        }
+        fn get_arg(&mut self, n: u16) {
+            if self.ok && self.rest.is_some() {
+                let is_rest = self.rest == Some(u32::from(n));
+                if is_rest && !self.rest_set {
+                    self.ok = false;
+                }
+                self.stack.push(is_rest);
+            }
+        }
+        fn get_frame_arg(&mut self, n: u16) {
+            self.get_arg(n);
+        }
         fn init_lexical(&mut self, _n: u32) {
             // `let a = arguments`: not modelled.
             if self.stack.last() == Some(&true) {
@@ -1887,6 +1967,9 @@ pub(crate) fn compute_args_reads(
         leaders: &leaders,
         first_branch,
         is_length,
+        rest,
+        spreads,
+        rest_set: false,
         stack: vec![],
         args_locals: HashSet::default(),
         pc: 0,
@@ -2918,6 +3001,10 @@ mod tests {
             ],
             returns: vec![Type::I32, Type::I32],
         });
+        let native_sig = m.signatures.push(SignatureData {
+            params: vec![Type::I32; 3],
+            returns: vec![Type::I32],
+        });
         let regex_matcher_sig = m.signatures.push(SignatureData {
             params: vec![Type::I32; 6],
             returns: vec![Type::I32],
@@ -3000,7 +3087,11 @@ mod tests {
         let concat = stub(&mut m, add_sig, true, "night_runtime_concat");
         let call = stub(&mut m, call_sig, true, "night_runtime_call");
         let call_iter = stub(&mut m, call_sig, true, "night_runtime_call_iter");
-        let native_dispatch = stub(&mut m, call_sig, true, "night_runtime_native_dispatch");
+        let native_dispatch_sig = m.signatures.push(SignatureData {
+            params: vec![Type::I32; 5],
+            returns: vec![Type::I32],
+        });
+        let native_dispatch = stub(&mut m, native_dispatch_sig, true, "night_runtime_native_dispatch");
         let call_intrinsic = stub(&mut m, call_sig, true, "night_runtime_call_intrinsic");
         // apply_fwd: (cx i32, top i32, applyFn i64, target i64, this i64,
         // callerSp i32, callerArgc i32) -> i32.
@@ -3896,6 +3987,7 @@ mod tests {
                 direct_call_stub,
                 night_abi_sig2,
                 regex_matcher_sig,
+                native_sig,
                 direct_call_stub2,
                 add,
                 concat,

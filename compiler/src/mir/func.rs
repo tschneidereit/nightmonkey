@@ -222,6 +222,8 @@ pub struct Attachment {
     /// An addition that likely concatenates strings (`concat_sites`): its
     /// lowering tests for them first (`concat=1`).
     pub concat: bool,
+    /// A call whose result isn't used (`unused=1`).
+    pub result_unused: bool,
 }
 
 /// A prediction witness (§4.5): what likelier says the op may invalidate.

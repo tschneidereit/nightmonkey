@@ -739,7 +739,7 @@ impl<'a> Verifier<'a> {
     /// upcasts, constants, the global and frame stores on the way to
     /// `exit.throw` (or, spliced into a caller, `exit.inline.throw`). It may first make the objects that baseline's
     /// frame has and this one doesn't, each allocation continuing in another
-    /// block: the arguments object, and literals that `sroa` or `pea` left
+    /// block: the arguments object or rest array, and literals that `sroa` or `pea` left
     /// out. A `lit.init` or guard must be of a literal made on the way, whose layout
     /// the throwing op can't have changed. Nothing here relies on a killable
     /// component, so an `err` edge into such a block need not weaken

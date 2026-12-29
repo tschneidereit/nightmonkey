@@ -371,9 +371,11 @@ sentinel in, because a set may equal an identity.
 
 **Rows and slot placement.** A layout's row lists its fields by slot.
 The row of a constructor starts with the rows of its `.call`/`.apply`
-delegates (its superclass constructors), wherever the calls sit
-(`SUPER_FIRST`), so that subclasses share the base's fields at the same
-slots and one range guard covers them all. The fields that a class
+delegates and of the parent that it calls with `super(...)`, wherever the
+calls sit (`SUPER_FIRST`), so that subclasses share the base's fields at the
+same slots and one range guard covers them all. The parent of a class and
+the object that `super.f` reads from are found in the snapshot
+(`likelier/supers.rs`), or from the class's definition. The fields that a class
 declares come next: the constructor calls a function per field, and the
 analysis finds each from the class's bytecode
 (`likelier/initializers.rs`). Its own writes and init delegates
@@ -768,8 +770,8 @@ number of copies can be exponential in the number of loops.
   state is lost, and no multi-frame deopt is needed.
 - **Eligibility is a property of the script alone** (`inline_eligible`):
   at most `INLINE_MAX_BYTECODE` bytes, no generator or async body, no
-  constructor of a derived class, no mapped formals, no handler or close,
-  and no environment of its own. A class's field initializer may have one,
+  mapped formals, no handler or close, and no separate environment. A
+  class's field initializer may have one,
   for a closure that uses `this`: it makes the environment as its first op
   (`call.env`). So no compile of `K` needs to know who
   inlines it, and its baseline body accepts a resume at every op. The
@@ -796,8 +798,9 @@ number of copies can be exponential in the number of loops.
     included, counted depth-first;
   - no splicing into a function that uses `arguments` (other than
     forwards that elide it), mapped formals or, unless it is a
-    self-hosted builtin, actuals, nor at a site in a catch or finally
-    range;
+    self-hosted builtin, actuals. A site covered by a handler is no
+    exception: a throw from the callee takes the call's throw exit, and
+    baseline runs the handler;
   - fuel: past 25,000 MIR instructions only callees of at most 160
     bytes, up to 60,000;
   - at most `MAX_INLINE_TARGETS` (4) targets; a target's bytecode at
@@ -826,6 +829,22 @@ number of copies can be exponential in the number of loops.
   callee is that script's function and a constructor (`fn.is_ctor`),
   makes `this` (§2.3) and splices the body. The result is the body's
   value if an object, else `this`.
+- **`super(…)`** inlines the parent's constructor (`inline_super`), guarded
+  by script like the callee of a `new`. The constructor of a derived class
+  has no object until then. The innermost `super` call allocates it with
+  the prototype of `new.target`, for the layout of the class that is
+  constructed (`SuperAlloc`), and each constructor on the way adds its
+  fields to it. In an inlined `new`, this is the called class. Any other
+  constructor expects its own class, and checks the script of `new.target`.
+  If it is the constructor of a known subclass (`subclass_ctors`), the generic
+  construct allocates for the layout of that class. Any other parent or
+  `new.target` takes the generic construct without a layout. If the outermost
+  parent of a class is a native function such as `Array`, that function allocates
+  the objects, and the analysis doesn't give the class a layout. A default
+  constructor's `super(...args)` passes on the arguments of the `new`
+  without an array, if their number is known.
+- **`super.f`** reads from the prototype of the home object (`super.base`)
+  as a data read, or calls the getter that the accessor cache has.
 - **`T.apply(this, arguments)` and `T.call(…)`** with the pristine
   builtin inline their resolved targets over the frame's actuals or the
   call's arguments.
@@ -853,7 +872,8 @@ number of copies can be exponential in the number of loops.
 - **Site words** (`SiteWord`). Each GC point (`root`) stores the site word
   of the current frame and, in an inlined callee, of each frame it is
   inlined into. `inline.enter` doesn't store them, so a callee without a
-  GC point has no cost.
+  GC point has no cost. `js.apply_fwd` adds the number of forwarded
+  actuals to its frame's word at run time.
 
 ## 6. Effects and memory
 
@@ -933,7 +953,9 @@ anything observable; those that can throw have `err`.
 - **Calls (T):** `call`, `call.iter`, `call.intrinsic`, `call.eval`, `construct`,
   `js.apply_fwd`. A call of a proven script goes to its body with no
   classify (`js_call_proven`); others classify the callee, with direct
-  arms for likely targets.
+  arms for likely targets. `js.apply_fwd` copies the function's actuals to
+  the callee's frame if the `apply` is the builtin and the target is
+  compiled, and calls the helper otherwise.
 
 The IR defines some ops the builder does not emit, some of which the
 lowering does not take: `call_direct`, `call_native`, `new_object`,
@@ -1053,13 +1075,22 @@ the helper. Those whose correctness rests on an invariant:
   advanced inline (`array_iter_step`) if its shape and `next` are the ones
   the runtime armed. So are Map and Set iterators (`table_iter_step`),
   unless the entry after the next one is deleted. The arrays `[key,
-  value]` are allocated inline too. Everything else fails to the call:
-  other iterators, a hole, and the end of the iteration. `iter.start`
+  value]` are allocated inline too. A finished iterator takes the `done`
+  edge, which skips the result object if the code only drops it
+  (`layout::iter_dones`). Everything else fails to the call: other
+  iterators and holes. The steps of an array pattern work in the same way
+  (`layout::destructuring_steps`). `iter.start`
   creates the iterator in place of `iterable[Symbol.iterator]()`
   (`layout::iter_starts`) if the iterable is an Array, Map, Set or
   arguments object and the method is the engine's. Both fail while an
   interrupt is pending. Its callback can run script, so only the call that
   follows can handle it.
+- *Spreads* (`layout::spreads`) of an array that passes the test below add
+  its elements with one `array.append` and create no iterator.
+- *Rest parameters.* The array of a rest parameter that is only used for
+  its length and elements isn't made (`compute_rest_reads`), unless an exit
+  needs it. The reads get the frame's actuals. Baseline stores the array in
+  the slot of the first of these, so such a function has no onramps.
 - *Array destructuring* (`iter.optimizable`) tests inline that the value
   is a packed array of the realm's plain array shape and that the realm's
   array iteration is unmodified (`check_packed_array`).
@@ -1079,7 +1110,8 @@ the helper. Those whose correctness rests on an invariant:
   before numbers.
 - *Builtins* called by name (`push`, `charCodeAt`, `Math.max`) are tested
   for where the callee was read from a property of that name, or its
-  origin is unknown.
+  origin is unknown (`property_of`). In self-hosted code, the intrinsic
+  `std_Math_max` counts as a read of `max`.
 - *`load_elem` followed by an unbox* tests the unbox's tag first
   (`load_elem_unboxed`): a hole never has that tag.
 - *Equality, ToBoolean, typeof* are decided by tag, class, pointer and

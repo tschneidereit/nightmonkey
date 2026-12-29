@@ -366,7 +366,11 @@ fn main() -> Result<()> {
             body,
         ))
     };
-    // A whole module: the regex matchers' own functype, structurally.
+    // A whole module: the functypes of natives and regex matchers, structurally.
+    let native_sig = m.signatures.push(waffle::SignatureData {
+        params: vec![waffle::Type::I32; 3],
+        returns: vec![waffle::Type::I32],
+    });
     let regex_matcher_sig = m.signatures.push(waffle::SignatureData {
         params: vec![waffle::Type::I32; 6],
         returns: vec![waffle::Type::I32],
@@ -391,6 +395,7 @@ fn main() -> Result<()> {
             night_abi_sig2,
             direct_call_stub2,
             regex_matcher_sig,
+            native_sig,
         },
         env.helper_bases(),
 

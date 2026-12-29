@@ -94,7 +94,7 @@ fn is_cold(f: &Func, mut b: Block) -> bool {
             Opcode::Exit { .. } | Opcode::ExitThrow { .. } | Opcode::ExitInline { .. } | Opcode::Unreachable => {
                 return true
             }
-            Opcode::Jump | Opcode::ArgsObject => b = f.insts[t].succs[0].block,
+            Opcode::Jump | Opcode::ArgsObject | Opcode::RestArray(_) => b = f.insts[t].succs[0].block,
             _ => return false,
         }
     }

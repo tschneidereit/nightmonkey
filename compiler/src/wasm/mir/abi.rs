@@ -315,6 +315,9 @@ pub(crate) const FLAGS_ALL: u32 = FLAG_MUT_THIS | FLAG_MUT_OTHER | FLAG_STAMPS |
 /// Per-site callee value cell: `[callee_bits i64][funcidx i32][script i32]`.
 pub(crate) const CALL_CELL_FUNCIDX: u32 = 8;
 pub(crate) const CALL_CELL_SCRIPT: u32 = 12;
+/// In a `guard.script`'s cell, instead of the funcidx: the shape of the last
+/// callee that passed.
+pub(crate) const CALL_CELL_SHAPE: u32 = CALL_CELL_FUNCIDX;
 pub(crate) const CALL_CELL_ADDR_PLACEHOLDER: u32 = 0xDEAD_BEE0;
 
 /// A `CheckPrivateField` site's use of its call cell:

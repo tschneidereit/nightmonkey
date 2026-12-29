@@ -795,6 +795,12 @@ fn build_at<'a>(
             _ => true,
         });
         shape.args_reads = crate::wasm::translate::compute_args_reads(script, &is_length, formals_closed_over);
+        if shape.args_reads.is_none() {
+            // The number of arguments of a `super(...rest)` has to be known.
+            let spreads = ictx.argc.is_some() && script.is_derived_class_ctor();
+            shape.args_reads = crate::wasm::translate::compute_rest_reads(script, &is_length, spreads);
+            shape.elided_rest = shape.args_reads.as_ref().map(|_| u32::from(script.nargs) - 1);
+        }
     }
     shape.inline_depth = ictx.depth;
     shape.ictx = ictx;
@@ -1004,6 +1010,8 @@ struct InlineCtx {
     entry: Option<crate::ids::Site>,
     /// For the constructor of a derived class: what its `super` call allocates.
     new_target: Option<SuperAlloc>,
+    /// For a callee that reads its actuals: how many there are, if known.
+    argc: Option<u32>,
 }
 
 /// The object that a `new` of a derived class makes in a `super` call: the script
@@ -1023,6 +1031,7 @@ impl InlineCtx {
         outer_nest: 0,
         entry: None,
         new_target: None,
+        argc: None,
     };
 }
 
@@ -1075,6 +1084,8 @@ struct Shape<'a> {
     /// no other use (`compute_args_reads`), so it is never made either: a
     /// read is the frame's actual count or one of its actuals.
     args_reads: Option<rustc_hash::FxHashSet<Pc>>,
+    /// If `args_reads` is for the array of the rest parameter instead, its index.
+    elided_rest: Option<u32>,
     /// Whether the script is the constructor of a derived class.
     derived: bool,
     /// How deep in inlining this build is (0: a script's own).
@@ -1158,6 +1169,7 @@ impl<'a> Shape<'a> {
             names: None,
             apply_fwd: None,
             args_reads: None,
+            elided_rest: None,
             derived: script.is_derived_class_ctor(),
             inline_depth: 0,
             ictx: InlineCtx::ROOT,
@@ -1200,7 +1212,8 @@ impl<'a> Shape<'a> {
     /// A formal some call leaves out takes none: its `undefined` would
     /// fail the entry guard on every such call.
     fn arg_claim(&self, i: u32) -> Ty {
-        if self.ctx.facts.omitted_formals.contains(&(self.sid, i)) {
+        let rest = i + 1 == self.nargs && self.script.parser().opcodes().any(|op| op == JSOp::Rest);
+        if rest || self.ctx.facts.omitted_formals.contains(&(self.sid, i)) {
             return Ty::Val(TagSet::ALL);
         }
         let claim = self
@@ -1278,13 +1291,17 @@ struct Run<'s, 'a> {
     inline_sites: u32,
     /// The context the last admitted site's callees were built in.
     admitted: InlineCtx,
-    /// The `new.target` of the construct that is being built, for `admit`.
+    /// The `new.target` of the construct that is being built and the number of
+    /// arguments of the call, for the next `admit`.
     new_target: Option<SuperAlloc>,
+    argc: Option<u32>,
     /// This op's fence renamings of `Obj` values (`fence_params`), for
     /// `repush`.
     renames: Vec<(mir::Value, Slot)>,
     /// The pc after the op being built (`js_keep`'s exits).
     next_pc: Option<Pc>,
+    /// Whether the op being built is a call whose result isn't used.
+    result_unused: bool,
     /// The likely callees the next generic `call` gets (`attach_targets`).
     likely_targets: Vec<ScriptId>,
     /// Values read from a global by name, and the Math functions read off
@@ -1378,6 +1395,7 @@ impl<'s, 'a> Run<'s, 'a> {
             throw_blk: None,
             renames: vec![],
             next_pc: None,
+            result_unused: false,
             likely_targets: vec![],
             gname_vals: BTreeMap::new(),
             path_vals: BTreeMap::new(),
@@ -1399,6 +1417,7 @@ impl<'s, 'a> Run<'s, 'a> {
             inline_sites: 0,
             admitted: InlineCtx::ROOT,
             new_target: None,
+            argc: None,
         }
     }
 
@@ -1472,7 +1491,7 @@ impl<'s, 'a> Run<'s, 'a> {
             self.f.insts[inst].attach = Some(a);
             return;
         }
-        if self.f.insts[inst].op != Opcode::Call || self.likely_targets.is_empty() {
+        if self.f.insts[inst].op != Opcode::Call || (self.likely_targets.is_empty() && !self.result_unused) {
             return;
         }
         let targets = std::mem::take(&mut self.likely_targets);
@@ -1486,6 +1505,7 @@ impl<'s, 'a> Run<'s, 'a> {
             targets,
             ta_poly: false,
             concat: false,
+            result_unused: self.result_unused,
         });
         self.f.insts[inst].attach = Some(a);
     }
@@ -1654,6 +1674,7 @@ impl<'s, 'a> Run<'s, 'a> {
         let s = self.s;
         let pc = self.pc;
         let ictx = s.ictx;
+        let (new_target, argc) = (self.new_target.take(), self.argc.take());
         if sids.is_empty() {
             return None;
         }
@@ -1671,7 +1692,7 @@ impl<'s, 'a> Run<'s, 'a> {
         let needs_args_obj = (crate::wasm::translate::uses_arguments(script) && s.apply_fwd.is_none())
             || (script.has_mapped_args && script.nargs > 0)
             // A self-hosted function only reads single actuals, in place too.
-            || (crate::wasm::translate::uses_actual_args(script) && !s.self_hosted());
+            || (crate::wasm::translate::uses_actual_args(script) && !s.self_hosted() && s.elided_rest.is_none());
         if needs_args_obj || self.inline_sites >= ictx.budget {
             return None;
         }
@@ -1685,13 +1706,6 @@ impl<'s, 'a> Run<'s, 'a> {
             if !small || n >= SMALL_SPLICE_FUEL_INSTS {
                 return None;
             }
-        }
-        if script
-            .try_notes
-            .iter()
-            .any(|t| !matches!(t.kind, TryNoteKind::Loop) && pc >= t.start && pc < t.start + t.length)
-        {
-            return None;
         }
         if sids.len() > MAX_INLINE_TARGETS {
             return None;
@@ -1746,7 +1760,8 @@ impl<'s, 'a> Run<'s, 'a> {
                 root_in_loop: Some(root_in_loop),
                 outer_nest: nest,
                 entry: per_entry.then_some(site),
-                new_target: self.new_target.filter(|_| construct && bytes(k).is_some_and(|ks| ks.is_derived_class_ctor())),
+                new_target: new_target.filter(|_| construct && bytes(k).is_some_and(|ks| ks.is_derived_class_ctor())),
+                argc: argc.filter(|_| bytes(k).is_some_and(layout::reads_actuals)),
             };
             if let Some(c) = build(s, k, at) {
                 // A class has an initializer call per field, each small.
@@ -1848,9 +1863,9 @@ impl<'s, 'a> Run<'s, 'a> {
     }
 
     /// At a layout constructor's return, the first stamp of its completed
-    /// `this` (a no-op unless `this` is still under construction, so a
-    /// call without `new` stamps nothing); an inlined copy stamps too. The
-    /// `this` of a derived constructor is its `result`.
+    /// `this`, also in an inlined copy. Does nothing unless `this` is still
+    /// under construction, as in a call without `new`. The `this` of a derived
+    /// constructor is its `result`.
     fn ctor_stamp(&mut self, result: Slot) {
         let Some(si) = self.s.ctx.stamp_ctors_in.get(&self.s.sid) else {
             return;
@@ -2162,7 +2177,9 @@ impl<'s, 'a> Run<'s, 'a> {
                 x.ty,
                 Ty::Val(_) | Ty::Fn(_) | Ty::Obj(..) | Ty::ObjHint(_) | Ty::Ctor(..) | Ty::Native | Ty::Ta(_)
             );
-            if !managed {
+            // The frame has an actual where the elided array would be.
+            let elided = self.s.elided_rest.is_some_and(|n| ix == self.arg_ix(n));
+            if !managed || elided {
                 continue;
             }
             self.f.add_inst(self.cur, Opcode::FrameStore(u32::try_from(ix).unwrap()), vec![x.v], &[], vec![]);
@@ -2336,7 +2353,7 @@ impl<'s, 'a> Run<'s, 'a> {
             self.st = live;
             let (t, _) = self.f.add_inst(
                 self.cur,
-                Opcode::ArgsObject,
+                self.s.elided_rest.map_or(Opcode::ArgsObject, Opcode::RestArray),
                 vec![],
                 &[],
                 vec![
@@ -2791,7 +2808,7 @@ impl<'s, 'a> Run<'s, 'a> {
     /// At a return, the construction state `this` is left in
     /// (`this_out`), or was in before an op that can add properties to it.
     fn note_this_out(&mut self, result: Slot) {
-        // A derived constructor's object is what it returns.
+        // A derived constructor returns its object.
         let this = if self.s.derived { Some(&result) } else { self.st.first() };
         let now = this.and_then(|&x| self.ctor_state(x));
         self.this_out = Some(match self.this_out {
@@ -3440,12 +3457,42 @@ impl<'s, 'a> Run<'s, 'a> {
         (!crate::likelier::types::is_index_name(self.mm.atoms[a].chars())).then_some(a)
     }
 
+    /// The length of the elided arguments object or rest array.
+    fn elided_length(&mut self) -> mir::Value {
+        let first = self.s.elided_rest.unwrap_or(0);
+        let ty = MType::i32_range(0, i64::from(i32::MAX));
+        if let Some(n) = self.s.ictx.argc {
+            return self.const_i32(i32::try_from(n.saturating_sub(first)).unwrap());
+        }
+        let n = self.inst(Opcode::ArgsLength, vec![], Some(ty));
+        if first == 0 {
+            return n;
+        }
+        // Fewer arguments than formals leave the array empty.
+        let first = self.const_i32(i32::try_from(first).unwrap());
+        let some = self.inst(Opcode::Cmp(NumRepr::I32, Cc::Gt), vec![n, first], Some(MType::Bool));
+        let (more, join) = (self.new_block(), self.new_block());
+        let r = self.f.add_param(join, ty);
+        let zero = self.const_i32(0);
+        let to_join = |v| Edge {
+            block: join,
+            args: vec![EdgeArg::Value(v)],
+        };
+        self.term(Opcode::Br, vec![some], vec![Self::goto(more), to_join(zero)]);
+        self.at(more);
+        let len = self.inst(Opcode::I32Wrap(ArithOp::Sub), vec![n, first], Some(MType::I32_TOP));
+        let len = self.assert_guard(Opcode::GuardRange(mir::types::IRange::new(0, i64::from(i32::MAX))), vec![len], ty);
+        self.term(Opcode::Jump, vec![], vec![to_join(len)]);
+        self.at(join);
+        r
+    }
+
     /// `GetProp` of name `a` off `recv` at `pc` (`next` its successor): an
     /// element read whose key is a string constant builds this too.
     fn get_prop_op(&mut self, pc: Pc, next: Pc, a: mir::entity::AtomId, recv: Slot) -> R<()> {
         // The elided arguments object's length: the actual count.
         if self.s.args_reads.as_ref().is_some_and(|r| r.contains(&pc)) {
-            let n = self.inst(Opcode::ArgsLength, vec![], Some(MType::i32_range(0, i64::from(i32::MAX))));
+            let n = self.elided_length();
             self.push(n, Ty::I32);
             return Ok(());
         }
@@ -4204,6 +4251,7 @@ impl<'s, 'a> Run<'s, 'a> {
         out: MType,
         generic: Opcode,
     ) -> mir::Value {
+        self.argc = u32::try_from(vals.len() - 1).ok();
         // Arms that fence meet at `join`: `Obj` slots go in as `ObjHint`.
         self.demote_for_generic_arm(1);
         let join = self.new_block();
@@ -5176,8 +5224,6 @@ impl<'s, 'a> Run<'s, 'a> {
         self.push(r, Ty::Val(TagSet::OBJECT));
     }
 
-    /// The generic construct of a `super` call. The object is allocated for the
-    /// class `t` if that is what `new.target` is.
     /// Returns what a `super` call in this script allocates for each known subclass.
     /// Only a constructor compiled by itself can have another `new.target`.
     fn subclass_allocs(&mut self) -> Vec<SuperAlloc> {
@@ -5258,6 +5304,7 @@ impl<'s, 'a> Run<'s, 'a> {
             return None;
         }
         self.new_target = Some(t);
+        self.argc = u32::try_from(vals.len() - 3).ok();
         let this_ctor = layout.filter(|_| !derived).map(|(key, types)| (key, FieldSet::EMPTY, types));
         let (_, callee) = self
             .admit(&[k], true, false, &|s, k, ictx| s.callee_ctx(k, &[], this_ctor, None, ictx))?
@@ -5334,7 +5381,7 @@ impl<'s, 'a> Run<'s, 'a> {
         }
     }
 
-    /// Boxed `v` as a function of script `k`; anything else goes to `miss`.
+    /// Returns boxed `v` as a function of script `k`. Other values go to `miss`.
     fn guard_fn_or(&mut self, v: mir::Value, k: ScriptId, miss: mir::Block) -> mir::Value {
         self.record_script(k);
         let (obj_b, hit) = (self.new_block(), self.new_block());
@@ -6363,6 +6410,10 @@ impl<'s, 'a> Run<'s, 'a> {
     /// it, which adds a dispatch to each (`make_reducible`), so it gets one
     /// only when its outermost enclosing loop is small.
     fn wants_onramp(&self, h: Pc) -> bool {
+        // Baseline has stored the rest array over an actual that would be read.
+        if self.s.elided_rest.is_some() {
+            return false;
+        }
         let outer = self
             .s
             .loops
@@ -6990,6 +7041,9 @@ impl<'s, 'a> Run<'s, 'a> {
                 let n = u32::from(p.next_uint16().unwrap());
                 let ix = self.arg_ix(n);
                 let x = self.st[ix];
+                if self.args_locals.contains(&ix) {
+                    self.args_copies.insert(x.v);
+                }
                 if let Some(&c) = self.slot_cls.get(&ix) {
                     self.val_cls.insert(x.v, c);
                 }
@@ -7933,7 +7987,7 @@ impl<'s, 'a> Run<'s, 'a> {
                     let b = self.boxed(key);
                     self.guard(Opcode::GuardUnbox(UnboxKind::I32), vec![b], MType::I32_TOP)
                 };
-                let n = self.inst(Opcode::ArgsLength, vec![], Some(MType::i32_range(0, i64::from(i32::MAX))));
+                let n = self.elided_length();
                 let zero = self.const_i32(0);
                 let exit = self.exit_block(false);
                 let nonneg = self.inst(Opcode::Cmp(NumRepr::I32, Cc::Ge), vec![ki, zero], Some(MType::Bool));
@@ -7945,6 +7999,13 @@ impl<'s, 'a> Run<'s, 'a> {
                 self.at(b2);
                 self.pop();
                 self.pop();
+                let ki = match self.s.elided_rest {
+                    None | Some(0) => ki,
+                    Some(first) => {
+                        let first = self.const_i32(i32::try_from(first).unwrap());
+                        self.inst(Opcode::I32Wrap(ArithOp::Add), vec![ki, first], Some(MType::I32_TOP))
+                    }
+                };
                 let v = self.inst(Opcode::ActualArg, vec![ki], Some(MType::VAL_TOP));
                 self.push(v, Ty::Val(TagSet::ALL));
             }
@@ -8421,6 +8482,12 @@ impl<'s, 'a> Run<'s, 'a> {
             }
             Rest => {
                 let nformal = self.s.nargs.saturating_sub(1);
+                if self.s.elided_rest.is_some() {
+                    let v = self.const_val(ConstVal::Undefined);
+                    self.args_placeholder = Some(v);
+                    self.push(v, Ty::Val(TagSet::prims(PRIM_UNDEFINED)));
+                    return Ok(());
+                }
                 let v = self.js_static(Opcode::RestArray(nformal), vec![], MType::val(TagSet::OBJECT));
                 self.push(v, Ty::Val(TagSet::OBJECT));
             }
@@ -8548,6 +8615,7 @@ impl<'s, 'a> Run<'s, 'a> {
                 };
                 let nslots = crate::wasm::mir::stamp::construct_nslots(self.s.ctx, mono, site);
                 let word = self.s.alloc_word(mono, site);
+                self.argc = u32::try_from(argc).ok();
                 self.new_target = mono.map(|script| SuperAlloc { script, nslots, word });
                 let callee = match mono {
                     Some(k) if INLINE_CONSTRUCT => {
@@ -8961,6 +9029,20 @@ impl<'s, 'a> Run<'s, 'a> {
                 let claim = self.s.ctx.facts.call_types.get(&self.site(pc)).copied();
                 self.guard_result(claim.unwrap_or_default(), pc + op.len(), false);
             }
+            SpreadSuperCall if self.s.elided_rest.is_some() && self.s.args_reads.as_ref().is_some_and(|r| r.contains(&pc)) => {
+                // `super(...rest)`: the arguments that this constructor got.
+                let (first, argc) = (self.s.elided_rest.unwrap(), self.s.ictx.argc.unwrap());
+                let nt = self.pop();
+                self.pop();
+                let actuals: Vec<mir::Value> = (first..argc)
+                    .map(|k| self.inst(Opcode::ActualArgOr(k), vec![], Some(MType::VAL_TOP)))
+                    .collect();
+                for v in actuals {
+                    self.push(v, Ty::Val(TagSet::ALL));
+                }
+                self.st.push(nt);
+                self.super_call((argc.saturating_sub(first)) as usize);
+            }
             SpreadCall | SpreadNew | SpreadSuperCall => {
                 // `f(...a)` / `new f(...a)` / `super(...a)`: baseline's
                 // helper, over the spread's argument array.
@@ -9120,6 +9202,7 @@ impl<'s, 'a> Run<'s, 'a> {
                 } else if argc == 2 && self.s.apply_fwd.as_ref().is_some_and(|f| f.contains(&pc)) {
                     self.apply_forward(&vals, fwd_ctor)
                 } else if let Some(targets) = {
+                    self.argc = u32::try_from(argc).ok();
                     let rc = recv_ctor.map(|(c, _)| c);
                     let ro = recv_obj.map(|(o, _)| o);
                     let fns = &fns;
@@ -9146,7 +9229,9 @@ impl<'s, 'a> Run<'s, 'a> {
                     } else {
                         vec![]
                     };
+                    self.result_unused = op == CallIgnoresRv;
                     let r = self.js(Opcode::Call, vals, MType::VAL_TOP);
+                    self.result_unused = false;
                     self.likely_targets.clear();
                     if let Some(((key, n, t), x)) = recv_ctor {
                         if let Some(i) = self.initializer_field(key) {
@@ -9157,8 +9242,10 @@ impl<'s, 'a> Run<'s, 'a> {
                     r
                 };
                 self.push(r, Ty::Val(TagSet::ALL));
-                let claim = self.s.ctx.facts.call_types.get(&self.site(pc)).copied();
-                self.guard_result(claim.unwrap_or_default(), pc + op.len(), false);
+                if op != CallIgnoresRv {
+                    let claim = self.s.ctx.facts.call_types.get(&self.site(pc)).copied();
+                    self.guard_result(claim.unwrap_or_default(), pc + op.len(), false);
+                }
             }
 
             op => return Err(format!("{op:?}")),

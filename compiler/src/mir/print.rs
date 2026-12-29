@@ -973,6 +973,9 @@ pub fn print_func_with(m: &Module, f: &Func, note: &dyn Fn(crate::mir::entity::I
                 if at.concat {
                     items.push("concat=1".to_string());
                 }
+                if at.result_unused {
+                    items.push("unused=1".to_string());
+                }
                 write!(out, " @{{{}}}", items.join(", ")).unwrap();
             }
             if let Some(w) = f.witness(inst) {

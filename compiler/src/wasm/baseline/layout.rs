@@ -144,6 +144,12 @@ impl SiteWord {
             SiteWord::Leaf { pc } | SiteWord::Call { pc, .. } => leaf(pc),
         }
     }
+
+    /// The position of `argc` in `word`, which was encoded with an `argc` of
+    /// 0, for a count known only at run time. `None` if `word` isn't a `Call`.
+    pub fn argc_shift(word: u64) -> Option<u32> {
+        (word & 2 != 0).then_some(Self::ARGC_SHIFT)
+    }
 }
 
 /// Byte offsets of a script's baseline frame. `sp`-relative offsets are
@@ -958,6 +964,13 @@ mod tests {
         assert_eq!(SiteWord::Call { pc, offset: offset + 1, argc }.encode(), leaf);
         assert_eq!(SiteWord::Call { pc, offset, argc: argc + 1 }.encode(), leaf);
         assert_eq!(SiteWord::Leaf { pc: Pc::new(pc.get() + 1) }.encode(), SiteWord::NONE);
+        let word = SiteWord::Call { pc, offset, argc: 0 }.encode();
+        assert_eq!(
+            word | u64::from(argc) << SiteWord::argc_shift(word).unwrap(),
+            SiteWord::Call { pc, offset, argc }.encode()
+        );
+        assert_eq!(SiteWord::argc_shift(leaf), None);
+        assert_eq!(SiteWord::argc_shift(SiteWord::NONE), None);
     }
 
     #[test]
@@ -1166,6 +1179,10 @@ pub fn frame_liveness(script: &Script, nargs: u32, nlocals: u32) -> BTreeMap<Pc,
             }
             if let Some(u) = u.filter(|&u| u < n) {
                 l[u] = true;
+            }
+            // These read actuals, the first of which are in the formals' slots.
+            if matches!(op, JSOp::Arguments | JSOp::GetActualArg | JSOp::Rest) {
+                l[1..=nargs as usize].fill(true);
             }
             l[0] = true;
             if live[&pc] != l {

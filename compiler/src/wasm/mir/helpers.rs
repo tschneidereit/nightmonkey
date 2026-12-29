@@ -107,9 +107,10 @@ pub fn build_call_classify_helper(m: &mut Module, mem: waffle::Memory, fn_class_
     // sentinel so a polymorphic site stops paying the write-back churn. A
     // nursery callee's store is diverted to the shared trash row rather than
     // branched around.
+    // A row never holds a function without a compiled body.
     let has_cell = e.body.add_block();
     let done = e.body.add_block();
-    e.condbr(cell_addr, has_cell, done);
+    e.condbr(idx, has_cell, done);
     e.cur = has_cell;
     let cached = e.load(Operator::I64Load { memory: memarg }, cell_addr, Type::I64);
     let zero64 = e.i64c(0);

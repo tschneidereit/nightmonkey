@@ -2007,6 +2007,10 @@ bool night_runtime_install_env(JSContext* cx,
                         js::night::Night_strlitInterruptAddrOff) =
           static_cast<uint32_t>(
               reinterpret_cast<uintptr_t>(cx->addressOfInterruptBits()));
+      *LinMem<uint32_t>(RtState(cx).strLitBase +
+                        js::night::Night_strlitStackTopAddrOff) =
+          static_cast<uint32_t>(reinterpret_cast<uintptr_t>(
+              js::nightrt::TheNightStackInline(cx).addressOfTop()));
       // The compartment's active-iterator list, which a for-in started in
       // compiled code joins (as the JIT's registerIterator, whose IC embeds
       // the same address).
@@ -7944,6 +7948,19 @@ bool night_runtime_call_iter(JSContext* cx, uint32_t top, uint32_t sp,
   return night_runtime_call(cx, top, sp, argc);
 }
 
+// The function to run for a call of `fun`: if the call's result isn't used, the
+// variant of the native that doesn't create it, as in the interpreter.
+static JSNative NativeFor(JSFunction* fun, bool resultUnused) {
+  if (resultUnused && fun->hasJitInfo() &&
+      fun->jitInfo()->type() == JSJitInfo::IgnoresReturnValueNative) {
+    return fun->jitInfo()->ignoresReturnValueMethod;
+  }
+  return fun->native();
+}
+
+constexpr uint32_t kResultUnused = uint32_t(1)
+                                   << js::night::Night_callResultUnusedShift;
+
 static MOZ_ALWAYS_INLINE bool IsCell(const JS::PersistentRootedValue* cell,
                                      const JS::Value& v) {
   return cell && v.asRawBits() == cell->get().asRawBits();
@@ -8011,7 +8028,8 @@ static bool RegExpExecTest(JSContext* cx, uint32_t top, JS::Value* frame,
 }
 
 bool night_runtime_call(JSContext* cx, uint32_t top, uint32_t sp,
-                        uint32_t argc) {
+                        uint32_t argcAndUse) {
+  uint32_t argc = argcAndUse & ~kResultUnused;
   SetNightTop(cx, top);
   // The frame at `sp` is [callee, this, arg0..arg_{argc-1}] as boxed Values
   // (rooted: `top` covers it). Invoke via the engine call path (which itself
@@ -8141,11 +8159,50 @@ bool night_runtime_call(JSContext* cx, uint32_t top, uint32_t sp,
       // defineProperty intercept's JS_ValueToId) can GC-move the function.
       fun = &frame[0].toObject().as<JSFunction>();
       js::AutoRealm ar(cx, fun);
-      if (!CallNative(cx, fun, fun->native(), argc, frame)) {
+      if (!CallNative(cx, fun, NativeFor(fun, argcAndUse & kResultUnused), argc,
+                      frame)) {
         return false;
       }
       WriteNightOut(top, frame[0].asRawBits());
       return true;
+    }
+  }
+  if (frame[0].isObject() &&
+      frame[0].toObject().is<js::BoundFunctionObject>()) {
+    js::AutoCheckRecursionLimit recursion(cx);
+    if (!recursion.check(cx)) {
+      return false;
+    }
+    auto* bound = &frame[0].toObject().as<js::BoundFunctionObject>();
+    // The `next` function of an iterator, bound to it, as in the `for-of` loops
+    // that Babel transpiles.
+    JSObject* callee = bound->getTarget();
+    if (argc == 0 && bound->numBoundArgs() == 0 && callee->is<JSFunction>() &&
+        callee->as<JSFunction>().isSelfHostedBuiltin()) {
+      JS::RootedValue target(cx, JS::ObjectValue(*callee));
+      JS::RootedValue boundThis(cx, bound->getBoundThis());
+      JS::RootedValue rval(cx);
+      bool handled;
+      if (!js::night::CallIteratorBuiltin(cx, target, boundThis, &rval,
+                                          &handled)) {
+        return false;
+      }
+      if (handled) {
+        WriteNightOut(top, rval.get().asRawBits());
+        return true;
+      }
+      bound = &frame[0].toObject().as<js::BoundFunctionObject>();
+    }
+    uint64_t rv = 0;
+    js::night::EnterNightStatus st = js::night::NightApplyOrCall(
+        cx, JS::ObjectValue(*bound->getTarget()), bound->getBoundThis(),
+        frame + 2, argc, nullptr, &rv, bound);
+    if (st == js::night::EnterNightStatus::Ok) {
+      WriteNightOut(top, rv);
+      return true;
+    }
+    if (st == js::night::EnterNightStatus::Error) {
+      return false;
     }
   }
   JS::RootedValue callee(cx, frame[0]);
@@ -8165,13 +8222,35 @@ bool night_runtime_call(JSContext* cx, uint32_t top, uint32_t sp,
   return true;
 }
 
+// Lets compiled code call `fun`, whose code is `native`, directly from the call
+// site with this cell: sets an empty cell to [callee, 0, native]
+// (`classify_with` in lower.rs). The caller has excluded the functions that
+// need `night_runtime_call`.
+static void CacheNative(JSContext* cx, JSFunction* fun, JSNative native,
+                        uint32_t cell) {
+  uint64_t* row = LinMem<uint64_t>(cell);
+  uint64_t callee = JS::ObjectValue(*fun).asRawBits();
+  // `CallNative` and `native_dispatch` have more to do for these.
+  if (row[0] != 0 || js::gc::IsInsideNursery(fun) || fun->isIntrinsic() ||
+      callee == RtState(cx).pushFnBits ||
+      IsCell(RtFns(cx).strCharCodeAt, JS::ObjectValue(*fun)) ||
+      IsCell(RtFns(cx).strCharAt, JS::ObjectValue(*fun))) {
+    return;
+  }
+  row[0] = callee;
+  uint32_t* target = reinterpret_cast<uint32_t*>(row + 1);
+  target[0] = 0;
+  target[1] = uint32_t(reinterpret_cast<uintptr_t>(native));
+}
+
 // Lean native dispatch for the String.prototype direct-dispatch arms: the
 // callee at frame[0] was proved a pristine builtin native by a callee-identity
 // cell, so run it directly on the in-place `vp` frame (rooted by `top`) --
 // mirrors night_runtime_call's native tail without the classify / apply-call /
 // RegExp / rope-flatten / tracing branches.
 bool night_runtime_native_dispatch(JSContext* cx, uint32_t top, uint32_t sp,
-                                   uint32_t argc) {
+                                   uint32_t argcAndUse, uint32_t cell) {
+  uint32_t argc = argcAndUse & ~kResultUnused;
   SetNightTop(cx, top);
   JS::Value* frame = LinMem<JS::Value>(sp);
   JSFunction* fun = &frame[0].toObject().as<JSFunction>();
@@ -8188,12 +8267,12 @@ bool night_runtime_native_dispatch(JSContext* cx, uint32_t top, uint32_t sp,
         return true;
       }
     }
-    return night_runtime_call(cx, top, sp, argc);
+    return night_runtime_call(cx, top, sp, argcAndUse);
   }
   // fun_apply/fun_call want night_runtime_call's AOT-forwarding fast arms.
   JSNative native = fun->native();
   if (MOZ_UNLIKELY(native == js::fun_apply || native == js::fun_call)) {
-    return night_runtime_call(cx, top, sp, argc);
+    return night_runtime_call(cx, top, sp, argcAndUse);
   }
   // The defineProperty family must run night_runtime_call's binding-fuse blow
   // intercept (a global-binding redefinition bypasses every compiled write
@@ -8206,7 +8285,7 @@ bool night_runtime_native_dispatch(JSContext* cx, uint32_t top, uint32_t sp,
                RtFns(cx).reflectDefineProperty->get().asRawBits()) ||
           (RtFns(cx).defineProperties &&
            frame[0].asRawBits() == RtFns(cx).defineProperties->get().asRawBits()))) {
-    return night_runtime_call(cx, top, sp, argc);
+    return night_runtime_call(cx, top, sp, argcAndUse);
   }
   // RegExpMatcher/RegExpSearcher with an AOT wasm matcher: run the collapsed
   // fast path (matcher call + statics + result in one frame), skipping the
@@ -8269,8 +8348,10 @@ bool night_runtime_native_dispatch(JSContext* cx, uint32_t top, uint32_t sp,
   if (!recursion.check(cx)) {
     return false;
   }
+  native = NativeFor(fun, argcAndUse & kResultUnused);
   // A native of this realm (the common case) runs with no realm switch.
   if (MOZ_LIKELY(fun->realm() == cx->realm())) {
+    CacheNative(cx, fun, native, cell);
     if (!CallNative(cx, fun, native, argc, frame)) {
       return false;
     }

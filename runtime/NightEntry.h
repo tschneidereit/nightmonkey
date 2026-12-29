@@ -19,6 +19,7 @@
 namespace js {
 
 class AbstractGeneratorObject;
+class BoundFunctionObject;
 
 namespace night {
 
@@ -39,12 +40,15 @@ EnterNightStatus MaybeEnterNight(JSContext* cx, const CallArgs& args,
 // skipping the native + js::Call + InternalCall round trip. For `apply`,
 // `applyArr` names the single array-like argument (ArgumentsObject / packed
 // dense array / null-or-undefined); for `call`, `argv`/`argc` are the
-// forwarded arguments. NotEntered for any shape the fast path does not cover
+// forwarded arguments. For a call of a bound function, `bound` is that function,
+// whose arguments go before those of `argv`, and `targetv` and `thisv` are its
+// target and bound `this`. NotEntered for any shape the fast path does not cover
 // (the caller falls back to the generic native).
 EnterNightStatus NightApplyOrCall(JSContext* cx, const JS::Value& targetv,
                                   const JS::Value& thisv, const JS::Value* argv,
                                   uint32_t argc, const JS::Value* applyArr,
-                                  uint64_t* rvalOut);
+                                  uint64_t* rvalOut,
+                                  BoundFunctionObject* bound = nullptr);
 
 // `new target(...)` with `this` already created, for a target with a compiled
 // body; otherwise NotEntered. The caller keeps `argv` and `newTarget` rooted.

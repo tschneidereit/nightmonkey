@@ -957,7 +957,7 @@ bool night_runtime_call_iter(JSContext* cx, uint32_t top, uint32_t sp,
 // native callee.
 NIGHT_RUNTIME_EXPORT(night_runtime_native_dispatch)
 bool night_runtime_native_dispatch(JSContext* cx, uint32_t top, uint32_t sp,
-                                   uint32_t argc);
+                                   uint32_t argc, uint32_t cell);
 // A call of a self-hosting intrinsic, for those that are natives without
 // special handling in `night_runtime_native_dispatch`.
 NIGHT_RUNTIME_EXPORT(night_runtime_call_intrinsic)

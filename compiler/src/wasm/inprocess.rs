@@ -209,7 +209,7 @@ fn carve_blobs(bytes: &[u8], n_imports: usize) -> Result<Vec<Vec<u8>>, String> {
 /// Defined functions pushed before `translate_all` runs; the funcref table is
 /// pre-padded past them so every table-placed function's index is exactly
 /// `table_base + blob position`.
-const PRE_BODIES: u32 = 12;
+const PRE_BODIES: u32 = 13;
 
 pub fn build_inprocess_batch(
     source: &Source,
@@ -380,9 +380,29 @@ pub fn build_inprocess_batch(
         body.set_terminator(entry, waffle::Terminator::Return { values: vec![retry] });
         m.funcs.push(FuncDecl::Body(regex_matcher_sig, "night_regex_stub".to_string(), body))
     };
-    if direct_call_stub2.index() != n_imports + PRE_BODIES as usize - 2
-        || regex_stub.index() != n_imports + PRE_BODIES as usize - 1
-        || regex_matcher_sig.index() != n_imports + PRE_BODIES as usize - 1
+    // The same for the functype of a `JSNative`.
+    let native_sig = m.signatures.push(SignatureData {
+        params: vec![Type::I32; 3],
+        returns: vec![Type::I32],
+    });
+    let native_stub = {
+        let mut body = FunctionBody::new(&m, native_sig);
+        let entry = body.entry;
+        let i32_ty = body.single_type_list(Type::I32);
+        let fail = body.add_value(ValueDef::Operator(
+            Operator::I32Const { value: 0 },
+            Default::default(),
+            i32_ty,
+        ));
+        body.append_to_block(entry, fail);
+        body.set_terminator(entry, waffle::Terminator::Return { values: vec![fail] });
+        m.funcs.push(FuncDecl::Body(native_sig, "night_native_stub".to_string(), body))
+    };
+    if direct_call_stub2.index() != n_imports + PRE_BODIES as usize - 3
+        || regex_stub.index() != n_imports + PRE_BODIES as usize - 2
+        || regex_matcher_sig.index() != n_imports + PRE_BODIES as usize - 2
+        || native_stub.index() != n_imports + PRE_BODIES as usize - 1
+        || native_sig.index() != n_imports + PRE_BODIES as usize - 1
     {
         return Err("pre-body function count misaligned".to_string());
     }
@@ -412,6 +432,7 @@ pub fn build_inprocess_batch(
             night_abi_sig2,
             direct_call_stub2,
             regex_matcher_sig,
+            native_sig,
         },
         env.helper_bases(),
     )?;
@@ -766,7 +787,7 @@ mod tests {
             "night_runtime_concat" => "i(iijj)",
             "night_runtime_call" => "i(iiii)",
             "night_runtime_call_iter" => "i(iiii)",
-            "night_runtime_native_dispatch" => "i(iiii)",
+            "night_runtime_native_dispatch" => "i(iiiii)",
             "night_runtime_regexp_builtin" => "i(iiii)",
             "night_runtime_env_setup" => "i(iii)",
             "night_runtime_global_decl_instantiation" => "i(ii)",

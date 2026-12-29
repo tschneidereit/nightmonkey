@@ -79,7 +79,7 @@ use crate::wasm::mir::abi::{
     STRING_INLINE_CHARS_BIT, STRING_LATIN1_CHARS_BIT, STRING_MAX_LENGTH, FAT_INLINE_MAX_LATIN1,
     FAT_INLINE_MAX_TWO_BYTE, JSCLASS_COPS_OFFSET, JSCLASS_EMULATES_UNDEFINED, JSCLASS_FLAGS_OFFSET,
     JSCLASS_IS_PROXY, JSCLASSOPS_CALL_OFFSET, ROPE_BYTES, ROPE_LEFT_OFFSET, ROPE_RIGHT_OFFSET, CALL_CELL_ADDR_PLACEHOLDER, PRIVATE_CELL_HAS, PRIVATE_CELL_SHAPE, CALL_CELL_FUNCIDX,
-    CALL_CELL_SCRIPT, EARLY_KEY_MAX, EARLY_KEY_SHIFT, IC_SET_ABSSLOT,
+    CALL_CELL_SCRIPT, CALL_CELL_SHAPE, EARLY_KEY_MAX, EARLY_KEY_SHIFT, IC_SET_ABSSLOT,
     IC_SET_RECVSHAPE, IC_SET_SLOTENC, IC_TRANS_ABSSLOT, IC_TRANS_INIT_WORD, IC_TRANS_NEWSHAPE,
     IC_TRANS_OLDSHAPE, IC_TRANS_PROTO0, IC_TRANS_PROTO_HOPS, IC_TRANS_PROTO_ROW_BYTES,
     IC_TRANS_ROW_OFF, IC_TRANS_SLOTOFF, BASESHAPE_PROTO_OFFSET, IOF_CELL_ADDR_PLACEHOLDER,
@@ -96,7 +96,7 @@ use crate::wasm::mir::abi::{
     SHAPE_OFFSET, VAL_GCTHING_TAG_MIN, ZONE_NEEDS_BARRIER_OFFSET,
 };
 use crate::wasm::translate::{
-    AtomTable, Helpers, APPEND_CACHE_ENTRY_BYTES, APPEND_CACHE_SIZE, BC_ARR_POP, BC_ARR_PUSH, BC_GENERATOR_NEXT, BC_MAP_GET, BC_REGEXP_EXEC,
+    AtomTable, Helpers, APPEND_CACHE_ENTRY_BYTES, APPEND_CACHE_SIZE, BC_ARR_POP, BC_ARR_PUSH, BC_FUN_CALL, BC_GENERATOR_NEXT, BC_MAP_GET, BC_REGEXP_EXEC,
     BC_REGEXP_TEST,
     ELEMENTS_POP_BAIL_MASK, INLINE_IC_STRIDE, MAGIC_GENERATOR_CLOSING, MAGIC_IS_CONSTRUCTING, MAGIC_UNINITIALIZED_LEXICAL, TAG_BIGINT_HI, TAG_BOOLEAN, TAG_CLEAR,
     TAG_INT32, TAG_MAGIC, TAG_NULL, TAG_OBJECT, TAG_STRING, TAG_SYMBOL, TAG_UNDEFINED,
@@ -212,6 +212,11 @@ impl waffle::PrintDecorator for VizMarks {
 
 /// A generic call of a native goes straight to it (`native_dispatch`).
 const NATIVE_ROUTE: bool = true;
+
+/// The `Math` functions that `math_arms` tests for.
+const MATH_ARMS: &[&str] = &[
+    "sqrt", "abs", "floor", "ceil", "trunc", "fround", "sin", "cos", "clz32", "min", "max", "pow", "imul",
+];
 
 /// The fewest cases for which `switch.str` branches on the length first.
 const SWITCH_BY_LENGTH_CASES: usize = 8;
@@ -2393,14 +2398,25 @@ impl<'a> Lower<'a> {
             self.load_i64(self.sp, FrameLayout::CALLEE),
             self.load_i64(self.sp, FrameLayout::THIS),
         ];
+        if self.layout.nargs > 0 {
+            let n = self.i32c(self.layout.nargs);
+            let missing = self.bin(Operator::I32LtU, self.argc, n, Type::I32);
+            let (pad, full) = (self.body.add_block(), self.body.add_block());
+            self.cond_br(missing, Self::to(pad), Self::to(full));
+            self.cur = pad;
+            for i in 0..self.layout.nargs {
+                let off = self.layout.arg(i);
+                let cur = self.load_i64(self.sp, off);
+                let iv = self.i32c(i);
+                let keep = self.bin(Operator::I32LtU, iv, self.argc, Type::I32);
+                let v = self.select(Type::I64, cur, undef, keep);
+                self.store_i64(self.sp, off, v);
+            }
+            self.terminate(Terminator::Br { target: Self::to(full) });
+            self.cur = full;
+        }
         for i in 0..self.layout.nargs {
-            let off = self.layout.arg(i);
-            let cur = self.load_i64(self.sp, off);
-            let iv = self.i32c(i);
-            let keep = self.bin(Operator::I32LtU, iv, self.argc, Type::I32);
-            let v = self.select(Type::I64, cur, undef, keep);
-            self.store_i64(self.sp, off, v);
-            vals.push(v);
+            vals.push(self.load_i64(self.sp, self.layout.arg(i)));
         }
         // The rest of the baseline frame, as its prologue would set it: the
         // GC traces it (it is below every `top` MIR publishes), and exits
@@ -3109,6 +3125,31 @@ impl<'a> Lower<'a> {
         self.bin(Operator::I32Or, is_fn, is_ext, Type::I32)
     }
 
+    /// Whether object `obj` is a function. A cell of the site records the shape
+    /// of the last function, so that the class of another one with that shape
+    /// isn't loaded. A major GC zeroes the cell.
+    fn is_function_by_shape(&mut self, obj: Value) -> Value {
+        let cell = self.i32c(CALL_CELL_ADDR_PLACEHOLDER);
+        let idx = self.atoms.next_call_cell();
+        self.call_cell_patches.push((cell, idx + 1));
+        let (full, learn, done) = (self.body.add_block(), self.body.add_block(), self.body.add_block());
+        let result = self.body.add_blockparam(done, Type::I32);
+        let shape = self.load_i32(obj, SHAPE_OFFSET);
+        let known = self.load_i32(cell, CALL_CELL_SHAPE);
+        let same = self.bin(Operator::I32Eq, shape, known, Type::I32);
+        self.cond_br(same, BlockTarget { block: done, args: vec![same] }, Self::to(full));
+        self.cur = full;
+        let base = self.load_i32(shape, SHAPE_BASESHAPE_OFFSET);
+        let clasp = self.load_i32(base, BASESHAPE_CLASP_OFFSET);
+        let is_fn = self.is_function_class(clasp);
+        self.cond_br(is_fn, Self::to(learn), BlockTarget { block: done, args: vec![is_fn] });
+        self.cur = learn;
+        self.store_i32(cell, CALL_CELL_SHAPE, shape);
+        self.terminate(Terminator::Br { target: BlockTarget { block: done, args: vec![is_fn] } });
+        self.cur = done;
+        result
+    }
+
     /// An address in the engine, which the runtime also stores at `slot` at
     /// startup.
     fn host_addr(&mut self, addr: impl Fn(&crate::source::HostAddrs) -> u32, slot: u32) -> Value {
@@ -3290,6 +3331,22 @@ impl<'a> Lower<'a> {
         let pc = self.cur_inst.map_or(Pc::new(0), |i| self.pc_of(i));
         let offset = (frame - self.frame_voff[fid as usize]) / 8;
         self.set_site(fid, SiteWord::Call { pc, offset, argc });
+    }
+
+    /// `set_call_site` with a count known only at run time, which must fit.
+    fn set_call_site_argc(&mut self, frame: u32, argc: Value) {
+        let fid = self.cur_frame as usize;
+        let pc = self.cur_inst.map_or(Pc::new(0), |i| self.pc_of(i));
+        let offset = (frame - self.frame_voff[fid]) / 8;
+        let word = SiteWord::Call { pc, offset, argc: 0 }.encode();
+        let mut bits = self.i64c(word);
+        if let Some(shift) = SiteWord::argc_shift(word) {
+            let n = self.un(Operator::I64ExtendI32U, argc, Type::I64);
+            let by = self.i64c(u64::from(shift));
+            let n = self.bin(Operator::I64Shl, n, by, Type::I64);
+            bits = self.bin(Operator::I64Or, bits, n, Type::I64);
+        }
+        self.store_i64(self.vp, self.frame_voff[fid] + self.frame_layouts[fid].site(), bits);
     }
 
     /// Store the site words of the current frame and of the frames it is
@@ -3665,7 +3722,7 @@ impl<'a> Lower<'a> {
                 // `math_arms` reads it).
                 let idx = native_math_index(&self.mm.natives[n].name)
                     .ok_or_else(|| format!("lowering: native {}", self.mm.natives[n].name))?;
-                let (_, _, native) = self.classify_native(a[0]);
+                let (_, _, native, _) = self.classify_native(a[0]);
                 let fail = self.body.add_block();
                 self.check(native, fail);
                 let cp = self.un(Operator::I32WrapI64, a[0], Type::I32);
@@ -4957,7 +5014,14 @@ impl<'a> Lower<'a> {
                         let k = self.i32c(kind);
                         (h.close_iter, vec![a[0], k])
                     }
-                    RtOp::OptimizeSpreadCall => (h.optimize_spread_call, vec![a[0]]),
+                    RtOp::OptimizeSpreadCall => {
+                        let slow = self.body.add_block();
+                        self.check_packed_array(a[0], slow);
+                        let t = self.edge(inst, 0, &[a[0]])?;
+                        self.terminate(Terminator::Br { target: t });
+                        self.cur = slow;
+                        (h.optimize_spread_call, vec![a[0]])
+                    }
                     RtOp::PushEnv(kind, pc) => {
                         let f = match kind {
                             mir::ops::ENV_LEXICAL => h.push_lexical_env,
@@ -5067,6 +5131,7 @@ impl<'a> Lower<'a> {
                         let (at, sv) = (self.atom(name), self.i32c(u32::from(strict)));
                         (h.set_name, vec![a[0], at, a[1], sv])
                     }
+                    RtOp::SpreadCall(0) => return self.spread_call(inst, &a),
                     RtOp::SpreadCall(construct) => {
                         let c = self.i32c(construct);
                         (h.spread_call, vec![a[0], a[1], a[2], a[3], c])
@@ -5198,10 +5263,7 @@ impl<'a> Lower<'a> {
                 let r = self.bin(Operator::I64Eq, a[0], bits, Type::I32);
                 self.def(inst, r);
             }
-            Opcode::ApplyFwd => {
-                let (asp, argc) = self.actuals();
-                self.js_call(inst, self.h.apply_fwd, &[a[0], a[1], a[2], asp, argc], false)?;
-            }
+            Opcode::ApplyFwd => self.apply_fwd(inst, &a)?,
             Opcode::ActualArg => {
                 let eight = self.i32c(8);
                 let off = self.bin(Operator::I32Mul, a[0], eight, Type::I32);
@@ -5266,7 +5328,7 @@ impl<'a> Lower<'a> {
                 // by a direct call, with no trip through the engine's
                 // construct.
                 const HEADROOM: u32 = 64 * 1024;
-                let (funcidx, script, _) = self.classify_with(self.h.construct_classify, callee);
+                let (funcidx, script, ..) = self.classify_with(self.h.construct_classify, callee);
                 let z = self.i32c(0);
                 let compiled = self.bin(Operator::I32Ne, funcidx, z, Type::I32);
                 let fits = self.stack_fits(top, HEADROOM);
@@ -9553,14 +9615,17 @@ impl<'a> Lower<'a> {
     /// start, and its actual count. An inlined callee's are its inline
     /// frame's, its count the call's (`InlineFrame::argc`).
     fn actuals(&mut self) -> (Value, Value) {
-        let fid = self.cur_frame as usize;
-        if fid == 0 {
+        let Some(n) = self.inline_argc() else {
             return (self.sp, self.argc);
-        }
-        let fr = &self.f.inline_frames[fid - 1];
-        let n = fr.argc.unwrap_or(fr.shape.formals);
-        let base = self.add_off(self.vp, self.frame_off[fid]);
+        };
+        let base = self.add_off(self.vp, self.frame_off[self.cur_frame as usize]);
         (base, self.i32c(n))
+    }
+
+    /// The op's frame's actual count if the frame is inlined.
+    fn inline_argc(&self) -> Option<u32> {
+        let fr = &self.f.inline_frames[(self.cur_frame as usize).checked_sub(1)?];
+        Some(fr.argc.unwrap_or(fr.shape.formals))
     }
 
     /// The op's frame's env slot offset from `vp`.
@@ -9637,34 +9702,47 @@ impl<'a> Lower<'a> {
         if let Some(addr) = proven.filter(|_| PROVEN_CALLS) {
             return self.js_call_proven(inst, ops, iter, addr, HEADROOM);
         }
-        if ops.len() == 3 && !iter {
+        // The builtin arms to try: of the property the callee was read from,
+        // or, for any other callee, all of them, except those that test for
+        // natives of any name if the likely callees are scripted functions.
+        let scripted = self.f.insts[inst].attach.is_some_and(|a| !self.f.attachments[a].targets.is_empty());
+        let name = self.property_of(self.f.insts[inst].args[0], 4);
+        let name = name.map(|k| std::string::String::from_utf16_lossy(self.mm.atoms[k].chars()));
+        // Self-hosted code names builtins as in `std_Math_max`.
+        let name = name.map(|n| match n.strip_prefix("std_").and_then(|n| n.split_once('_')) {
+            Some((_, n)) => n.to_string(),
+            None => n,
+        });
+        let may_be = |names: &[&str]| name.as_deref().map_or(!scripted, |n| names.contains(&n));
+        let named = |s: &Self, n: &str| name.as_deref().map_or_else(|| s.names_atom(n), |m| m == n);
+        if ops.len() == 3 && !iter && may_be(&["charCodeAt", "charAt", "fromCharCode"]) {
             let call = self.body.add_block();
             self.char_arms(inst, ops, call)?;
             self.cur = call;
         }
-        if (3..=3 + PUSH_ARM_MAX_EXTRA).contains(&ops.len()) && !iter && self.names_atom("push") {
+        if (3..=3 + PUSH_ARM_MAX_EXTRA).contains(&ops.len()) && !iter && named(self, "push") {
             let call = self.body.add_block();
             self.push_arm(inst, ops, call)?;
             self.cur = call;
         }
-        if ops.len() == 3 && !iter && self.names_atom("get") {
+        if ops.len() == 3 && !iter && named(self, "get") {
             let call = self.body.add_block();
             self.map_get_arm(inst, ops, call)?;
             self.cur = call;
         }
-        if ops.len() == 3 && !iter && (self.names_atom("exec") || self.names_atom("test")) {
+        if ops.len() == 3 && !iter && (named(self, "exec") || named(self, "test")) {
             let call = self.body.add_block();
             self.regexp_arm(inst, ops, call)?;
             self.cur = call;
         }
-        if ops.len() == 2 && !iter && self.names_atom("pop") {
+        if ops.len() == 2 && !iter && named(self, "pop") {
             let call = self.body.add_block();
             self.pop_arm(inst, ops, call)?;
             self.cur = call;
         }
         // A leaf: nothing to root yet.
-        let (funcidx, script, native) = self.classify_native(ops[0]);
-        if (ops.len() == 3 || ops.len() == 4) && !iter {
+        let (funcidx, script, native, cell) = self.classify_native(ops[0]);
+        if (ops.len() == 3 || ops.len() == 4) && !iter && may_be(MATH_ARMS) {
             let call = self.body.add_block();
             self.math_arms(inst, ops, native, call)?;
             self.cur = call;
@@ -9767,7 +9845,47 @@ impl<'a> Lower<'a> {
         });
 
         self.cur = generic_b;
-        let argc_v = self.i32c(argc);
+        if argc >= 1 && !iter && named(self, "call") {
+            // `f.call(t, ...)` with the builtin `call` and a compiled `f`: from
+            // its second slot on, the frame is that of the call of `f`.
+            let (is_call_b, target_b, other_b) = (self.body.add_block(), self.body.add_block(), self.body.add_block());
+            let is_call = self.builtin_is(ops[0], BC_FUN_CALL);
+            self.cond_br(is_call, Self::to(is_call_b), Self::to(other_b));
+            self.cur = is_call_b;
+            let (funcidx, script, ..) = self.classify_native(ops[1]);
+            let z = self.i32c(0);
+            let compiled = self.bin(Operator::I32Ne, funcidx, z, Type::I32);
+            let enter = self.bin(Operator::I32And, compiled, fits, Type::I32);
+            self.cond_br(enter, Self::to(target_b), Self::to(other_b));
+            self.cur = target_b;
+            self.set_call_site(frame + 8, argc - 1);
+            let base = self.add_off(self.vp, frame + 8);
+            let argc_v = self.i32c(argc - 1);
+            let off = self.i32c(u32::MAX);
+            self.body_off_patches.push(off);
+            let body_idx = self.bin(Operator::I32Sub, funcidx, off, Type::I32);
+            let undef = self.i64c(UNDEF);
+            let args = self.body.arg_pool.from_iter([self.cx, base, argc_v, top, script, undef, body_idx].into_iter());
+            let tys = self.body.type_pool.from_iter([Type::I32, Type::I32].into_iter());
+            let call = self.push_val(ValueDef::Operator(
+                Operator::CallIndirect {
+                    sig_index: self.h.night_abi_sig2,
+                    table_index: self.h.indirect_table,
+                },
+                args,
+                tys,
+            ));
+            let err = self.push_val(ValueDef::PickOutput(call, 0, Type::I32));
+            let ok_target = self.un(Operator::I32Eqz, err, Type::I32);
+            self.terminate(Terminator::Br {
+                target: BlockTarget {
+                    block: join,
+                    args: vec![ok_target],
+                },
+            });
+            self.cur = other_b;
+        }
+        let argc_v = self.i32c(self.argc_with_use(inst, argc));
         if NATIVE_ROUTE {
             // A native callee (the classify proved a function with no
             // script) goes straight to its JSNative;
@@ -9776,7 +9894,35 @@ impl<'a> Lower<'a> {
             let (nat_b, gen_b) = (self.body.add_block(), self.body.add_block());
             self.cond_br(native, Self::to(nat_b), Self::to(gen_b));
             self.cur = nat_b;
-            let ok_nat = self.call1(self.h.native_dispatch, &[self.cx, top, base, argc_v], Type::I32);
+            let (direct_b, dispatch_b) = (self.body.add_block(), self.body.add_block());
+            let one = self.i32c(1);
+            let is_direct = self.bin(Operator::I32GtU, native, one, Type::I32);
+            self.cond_br(is_direct, Self::to(direct_b), Self::to(dispatch_b));
+            self.cur = direct_b;
+            let slot = self.i32c(self.h.strlit_slot + crate::region_shape::STRLIT_STACK_TOP_ADDR_OFF);
+            let top_addr = self.load_i32(slot, 0);
+            self.store_i32(top_addr, 0, top);
+            let n = self.i32c(argc);
+            let args = self.body.arg_pool.from_iter([self.cx, n, base, native].into_iter());
+            let tys = self.body.single_type_list(Type::I32);
+            let ok_direct = self.push_val(ValueDef::Operator(
+                Operator::CallIndirect {
+                    sig_index: self.h.native_sig,
+                    table_index: self.h.indirect_table,
+                },
+                args,
+                tys,
+            ));
+            let rval = self.load_i64(base, 0);
+            self.store_i64(top, 0, rval);
+            self.terminate(Terminator::Br {
+                target: BlockTarget {
+                    block: join,
+                    args: vec![ok_direct],
+                },
+            });
+            self.cur = dispatch_b;
+            let ok_nat = self.call1(self.h.native_dispatch, &[self.cx, top, base, argc_v, cell], Type::I32);
             self.terminate(Terminator::Br {
                 target: BlockTarget {
                     block: join,
@@ -9802,6 +9948,196 @@ impl<'a> Lower<'a> {
         let post = self.epoch();
         let same = self.bin(Operator::I32Eq, call_pre, post, Type::I32);
         self.clean_or_dirty(inst, ok, same, &[result])
+    }
+
+    /// `js.apply_fwd` (`apply`, `target`, `this`): if `apply` is the builtin
+    /// and `target` is compiled, copies the op's frame's actuals to a callee
+    /// frame above the live values and calls the body as `js_call_op` does.
+    /// Else, or if a site word can't hold the count, calls the helper.
+    fn apply_fwd(&mut self, inst: mir::Inst, ops: &[Value]) -> R<()> {
+        const HEADROOM: u32 = 64 * 1024;
+        let cell = self.i32c(self.h.builtin_cells_base + 8 * crate::wasm::translate::BC_FUN_APPLY);
+        let builtin = self.load_i64(cell, 0);
+        let is_apply = self.bin(Operator::I64Eq, ops[0], builtin, Type::I32);
+        let (funcidx, script, ..) = self.classify_native(ops[1]);
+        let live = self.live_across(inst);
+        self.root(&live)?;
+        let call_pre = self.epoch();
+        let frame = self.top_off(live.len());
+        let base = self.add_off(self.vp, frame);
+        let (asp, argc) = self.actuals();
+        let eight = self.i32c(8);
+        let size = self.bin(Operator::I32Mul, argc, eight, Type::I32);
+        let end = self.bin(Operator::I32Add, base, size, Type::I32);
+        let top = self.add_off(end, FrameLayout::ARGS);
+        let z = self.i32c(0);
+        let compiled = self.bin(Operator::I32Ne, funcidx, z, Type::I32);
+        let mut direct = self.bin(Operator::I32And, is_apply, compiled, Type::I32);
+        let max = self.i32c(1 << crate::region_shape::SITE_WORD_ARGC_BITS);
+        let encodes = self.bin(Operator::I32LtU, argc, max, Type::I32);
+        let fits = self.stack_fits(top, HEADROOM);
+        for c in [encodes, fits] {
+            direct = self.bin(Operator::I32And, direct, c, Type::I32);
+        }
+        let (direct_b, generic_b, join) = (self.body.add_block(), self.body.add_block(), self.body.add_block());
+        let ok = self.body.add_blockparam(join, Type::I32);
+        let result = self.body.add_blockparam(join, Type::I64);
+        self.cond_br(direct, Self::to(direct_b), Self::to(generic_b));
+
+        self.cur = direct_b;
+        let known = self.inline_argc();
+        let from = self.add_off(asp, FrameLayout::ARGS);
+        let (ok_direct, r) = self.call_copied([ops[1], ops[2]], funcidx, script, frame, top, from, argc, known);
+        self.terminate(Terminator::Br {
+            target: BlockTarget { block: join, args: vec![ok_direct, r] },
+        });
+
+        self.cur = generic_b;
+        let ok_generic =
+            self.call1(self.h.apply_fwd, &[self.cx, base, ops[0], ops[1], ops[2], asp, argc], Type::I32);
+        let r = self.load_i64(base, 0);
+        self.terminate(Terminator::Br {
+            target: BlockTarget { block: join, args: vec![ok_generic, r] },
+        });
+
+        self.cur = join;
+        self.after_gc(&live);
+        let post = self.epoch();
+        let same = self.bin(Operator::I32Eq, call_pre, post, Type::I32);
+        self.clean_or_dirty(inst, ok, same, &[result])
+    }
+
+    /// `js.rt.spreadcall 0` (`callee`, `this`, `array`): if `callee` is compiled,
+    /// copies the elements to a callee frame above the live values and calls the
+    /// body. Else, or if a site word can't hold the count, calls the helper.
+    /// The array has no holes.
+    fn spread_call(&mut self, inst: mir::Inst, ops: &[Value]) -> R<()> {
+        const HEADROOM: u32 = 64 * 1024;
+        let (funcidx, script, ..) = self.classify_native(ops[0]);
+        let live = self.live_across(inst);
+        self.root(&live)?;
+        let call_pre = self.epoch();
+        let frame = self.top_off(live.len());
+        let base = self.add_off(self.vp, frame);
+        let arr = self.un(Operator::I32WrapI64, ops[2], Type::I32);
+        let from = self.load_i32(arr, OBJ_ELEMENTS_OFFSET);
+        let back = self.i32c(ELEMENTS_INITLEN_BACK);
+        let at = self.bin(Operator::I32Sub, from, back, Type::I32);
+        let argc = self.load_i32(at, 0);
+        let max = self.i32c(1 << crate::region_shape::SITE_WORD_ARGC_BITS);
+        let encodes = self.bin(Operator::I32LtU, argc, max, Type::I32);
+        let z = self.i32c(0);
+        let compiled = self.bin(Operator::I32Ne, funcidx, z, Type::I32);
+        let direct = self.bin(Operator::I32And, encodes, compiled, Type::I32);
+        let (fits_b, direct_b, generic_b, join) =
+            (self.body.add_block(), self.body.add_block(), self.body.add_block(), self.body.add_block());
+        let ok = self.body.add_blockparam(join, Type::I32);
+        let result = self.body.add_blockparam(join, Type::I64);
+        self.cond_br(direct, Self::to(fits_b), Self::to(generic_b));
+
+        self.cur = fits_b;
+        let eight = self.i32c(8);
+        let size = self.bin(Operator::I32Mul, argc, eight, Type::I32);
+        let end = self.bin(Operator::I32Add, base, size, Type::I32);
+        let top = self.add_off(end, FrameLayout::ARGS);
+        let fits = self.stack_fits(top, HEADROOM);
+        self.cond_br(fits, Self::to(direct_b), Self::to(generic_b));
+
+        self.cur = direct_b;
+        let (ok_direct, r) = self.call_copied([ops[0], ops[1]], funcidx, script, frame, top, from, argc, None);
+        self.terminate(Terminator::Br {
+            target: BlockTarget { block: join, args: vec![ok_direct, r] },
+        });
+
+        self.cur = generic_b;
+        let ok_generic = self.call1(
+            self.h.spread_call,
+            &[self.cx, base, ops[0], ops[1], ops[2], ops[3], z],
+            Type::I32,
+        );
+        let r = self.load_i64(base, 0);
+        self.terminate(Terminator::Br {
+            target: BlockTarget { block: join, args: vec![ok_generic, r] },
+        });
+
+        self.cur = join;
+        self.after_gc(&live);
+        let post = self.epoch();
+        let same = self.bin(Operator::I32Eq, call_pre, post, Type::I32);
+        self.clean_or_dirty(inst, ok, same, &[result])
+    }
+
+    /// Writes a callee frame at `frame` with the callee and `this` of `head` and
+    /// `argc` values from `from`, and calls the compiled body at `funcidx`.
+    /// `known` is the count if it is constant. Returns whether the call
+    /// succeeded and its result.
+    #[allow(clippy::too_many_arguments)]
+    fn call_copied(
+        &mut self,
+        head: [Value; 2],
+        funcidx: Value,
+        script: Value,
+        frame: u32,
+        top: Value,
+        from: Value,
+        argc: Value,
+        known: Option<u32>,
+    ) -> (Value, Value) {
+        let base = self.add_off(self.vp, frame);
+        self.store_i64(base, FrameLayout::CALLEE, head[0]);
+        self.store_i64(base, FrameLayout::THIS, head[1]);
+        match known {
+            Some(n) => {
+                for k in 0..n {
+                    let v = self.load_i64(from, 8 * k);
+                    self.store_i64(base, FrameLayout::ARGS + 8 * k, v);
+                }
+                self.set_call_site(frame, n);
+            }
+            None => {
+                let (copy, copied) = (self.body.add_block(), self.body.add_block());
+                let at = self.body.add_blockparam(copy, Type::I32);
+                let (z, eight) = (self.i32c(0), self.i32c(8));
+                let size = self.bin(Operator::I32Mul, argc, eight, Type::I32);
+                let first = BlockTarget { block: copy, args: vec![z] };
+                self.cond_br(argc, first, Self::to(copied));
+                self.cur = copy;
+                let from = self.bin(Operator::I32Add, from, at, Type::I32);
+                let to = self.bin(Operator::I32Add, base, at, Type::I32);
+                let v = self.load_i64(from, 0);
+                self.store_i64(to, FrameLayout::ARGS, v);
+                let next = self.bin(Operator::I32Add, at, eight, Type::I32);
+                let more = self.bin(Operator::I32LtU, next, size, Type::I32);
+                self.cond_br(more, BlockTarget { block: copy, args: vec![next] }, Self::to(copied));
+                self.cur = copied;
+                self.set_call_site_argc(frame, argc);
+            }
+        }
+        let undef = self.i64c(UNDEF);
+        let off = self.i32c(u32::MAX);
+        self.body_off_patches.push(off);
+        let body_idx = self.bin(Operator::I32Sub, funcidx, off, Type::I32);
+        let args = self.body.arg_pool.from_iter([self.cx, base, argc, top, script, undef, body_idx].into_iter());
+        let tys = self.body.type_pool.from_iter([Type::I32, Type::I32].into_iter());
+        let call = self.push_val(ValueDef::Operator(
+            Operator::CallIndirect {
+                sig_index: self.h.night_abi_sig2,
+                table_index: self.h.indirect_table,
+            },
+            args,
+            tys,
+        ));
+        let err = self.push_val(ValueDef::PickOutput(call, 0, Type::I32));
+        let ok_direct = self.un(Operator::I32Eqz, err, Type::I32);
+        let r = self.load_i64(top, 0);
+        (ok_direct, r)
+    }
+
+    /// The `argc` operand of a generic call's helper, which also tells whether
+    /// the call's result is used.
+    fn argc_with_use(&self, inst: mir::Inst, argc: u32) -> u32 {
+        let unused = self.f.insts[inst].attach.is_some_and(|a| self.f.attachments[a].result_unused);
+        crate::wasm::translate::argc_with_use(argc, unused)
     }
 
     /// The arm of `js_call_op` for `Generator.prototype.next`, with the call's
@@ -10381,6 +10717,42 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// The property whose value `v` is, if it is the result of property reads
+    /// of one name (joined at most `depth` times), or the self-hosted intrinsic.
+    fn property_of(&self, v: mir::Value, depth: u32) -> Option<mir::entity::AtomId> {
+        let read = |op: &Opcode| match *op {
+            Opcode::JsGetProp(k) | Opcode::GetPropData(k) | Opcode::LoadField(k) | Opcode::LoadSlot(k) => Some(k),
+            Opcode::MethodLoad { atom, .. } => Some(atom),
+            Opcode::PathLoad { names, .. } => names.into_iter().flatten().last(),
+            Opcode::JsRt(crate::mir::ops::RtOp::Intrinsic(k)) => Some(k),
+            _ => None,
+        };
+        match self.f.values[v].def {
+            mir::func::ValueDef::Result(i, _) => match self.f.insts[i].op {
+                Opcode::Box | Opcode::Weaken => self.property_of(self.f.insts[i].args[0], depth),
+                ref op => read(op),
+            },
+            mir::func::ValueDef::Param(b, n) => {
+                let depth = depth.checked_sub(1)?;
+                let mut name = None;
+                for &p in self.preds.get(&b)? {
+                    let t = self.f.terminator(p)?;
+                    for e in self.f.insts[t].succs.iter().filter(|e| e.block == b) {
+                        let k = match *e.args.get(n as usize)? {
+                            mir::func::EdgeArg::Value(w) => self.property_of(w, depth)?,
+                            mir::func::EdgeArg::Out(_) => read(&self.f.insts[t].op)?,
+                        };
+                        if name.replace(k).is_some_and(|other| other != k) {
+                            return None;
+                        }
+                    }
+                }
+                name
+            }
+            mir::func::ValueDef::Unused => None,
+        }
+    }
+
     /// Whether the function names atom `s` (a builtin arm's gate: an arm
     /// costs code where it never fires).
     fn names_atom(&self, s: &str) -> bool {
@@ -10926,7 +11298,9 @@ impl<'a> Lower<'a> {
     /// cell of its own: a hit is one compare of the
     /// callee against the row, with no load through it. The full test fills
     /// the row as `night_call_classify` does (tenured callees only; a
-    /// second callee poisons it). In a chain over several targets the
+    /// second callee poisons it), and with the callee's shape: another callee
+    /// of that shape is a function too, so then only its script is compared.
+    /// In a chain over several targets the
     /// function test is made once, by the first guard.
     fn guard_script(&mut self, inst: mir::Inst, d: &mir::func::InstData, a: &[Value], sid: crate::ids::ScriptId) -> R<()> {
         let addr = *self
@@ -10959,12 +11333,26 @@ impl<'a> Lower<'a> {
             let t = self.edge(inst, 0, &[a[0]])?;
             self.cond_br(ok, t, Self::to(slow));
             self.cur = slow;
+            // A closure created since: the row's shape is one with a function
+            // class, which the full test learned with the script compiled.
+            let shape = self.load_i32(a[0], SHAPE_OFFSET);
+            let known = self.load_i32(cell, CALL_CELL_SHAPE);
+            let same_shape = self.bin(Operator::I32Eq, shape, known, Type::I32);
+            let script = self.load_i32(a[0], FUNC_SCRIPT_SLOT_OFFSET);
+            let want = self.i32c(addr);
+            let same_script = self.bin(Operator::I32Eq, script, want, Type::I32);
+            let ok = self.bin(Operator::I32And, same_shape, same_script, Type::I32);
+            let full = self.body.add_block();
+            let t = self.edge(inst, 0, &[a[0]])?;
+            self.cond_br(ok, t, Self::to(full));
+            self.cur = full;
             let boxed = self.box_tagged(TAG_OBJECT, a[0]);
             Ok::<_, String>((cell, boxed))
         });
         let cell = cell.transpose()?;
         let is_function = match memo {
             Some(f) => f,
+            None if chains => self.is_function_by_shape(a[0]),
             None => {
                 let shape = self.load_i32(a[0], SHAPE_OFFSET);
                 let base = self.load_i32(shape, SHAPE_BASESHAPE_OFFSET);
@@ -10999,6 +11387,8 @@ impl<'a> Lower<'a> {
                 let fill = self.body.add_block();
                 self.cond_br(ok, Self::to(fill), e);
                 self.cur = fill;
+                let shape = self.load_i32(a[0], SHAPE_OFFSET);
+                self.store_i32(cell, CALL_CELL_SHAPE, shape);
                 let trash = self.i32c(CALL_CELL_ADDR_PLACEHOLDER);
                 self.call_cell_patches.push((trash, 0));
                 let cached = self.load_i64(cell, 0);
@@ -11293,15 +11683,16 @@ impl<'a> Lower<'a> {
     }
 
     /// `night_call_classify` of boxed `callee`: its funcref-table index (0
-    /// when not compiled or not a scripted function), its `JSScript*`, and
-    /// whether the callee is a native function (known only on a cell miss:
-    /// the cell holds scripted callees).
-    fn classify_native(&mut self, callee: Value) -> (Value, Value, Value) {
+    /// when not compiled or not a scripted function), its `JSScript*`, whether
+    /// the callee is a native function, and the site's cell. If the native can
+    /// be called without `native_dispatch`, the third value is its code's
+    /// table index, else 1 for a native. A cached native has no `JSScript*`.
+    fn classify_native(&mut self, callee: Value) -> (Value, Value, Value, Value) {
         self.classify_with(self.h.call_classify, callee)
     }
 
     /// `classify_native` with `helper` as the classify.
-    fn classify_with(&mut self, helper: Func, callee: Value) -> (Value, Value, Value) {
+    fn classify_with(&mut self, helper: Func, callee: Value) -> (Value, Value, Value, Value) {
         // The site's value cell: the steady
         // state is one callee repeating, and a hit is the whole classify.
         // The fill caches tenured functions only, and a major GC zeroes
@@ -11321,11 +11712,14 @@ impl<'a> Lower<'a> {
         let hit = self.bin(Operator::I64Eq, callee, cached, Type::I32);
         let miss = self.body.add_block();
         let z = self.i32c(0);
+        // A row of a native has no table index, and the native's code in place
+        // of the script (`CacheNative` in runtime/NightRuntime.cpp).
+        let np_hit = self.select(Type::I32, z, sc, f);
         self.cond_br(
             hit,
             BlockTarget {
                 block: done,
-                args: vec![f, sc, z],
+                args: vec![f, sc, np_hit],
             },
             Self::to(miss),
         );
@@ -11352,7 +11746,7 @@ impl<'a> Lower<'a> {
             },
         });
         self.cur = done;
-        (fp, sp, np)
+        (fp, sp, np, cell)
     }
 
     /// `inline.enter` (§5.5): the inlined callee's frame, as its

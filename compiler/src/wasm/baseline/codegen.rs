@@ -41,7 +41,7 @@ use crate::wasm::mir::abi::{
     EARLY_KEY_SHIFT,
 };
 use crate::wasm::translate::{
-    AtomTable, Helpers, TranslateCtx, INLINE_IC_STRIDE, MAGIC_ELEMENTS_HOLE, MAGIC_GENERATOR_CLOSING,
+    argc_with_use, AtomTable, Helpers, TranslateCtx, INLINE_IC_STRIDE, MAGIC_ELEMENTS_HOLE, MAGIC_GENERATOR_CLOSING,
     MAGIC_IS_CONSTRUCTING, MAGIC_NO_ITER_VALUE, MAGIC_UNINITIALIZED_LEXICAL, TAG_BOOLEAN,
     TAG_BIGINT_HI, TAG_CLEAR, TAG_INT32, TAG_MAGIC, TAG_NULL, TAG_OBJECT, TAG_STRING, TAG_SYMBOL,
     TAG_UNDEFINED,
@@ -2491,10 +2491,11 @@ impl<'a> Gen<'a> {
                 if matches!(op, CallIter | CallContentIter) {
                     self.call_op(h.call_iter, argc, argc + 2, &[]);
                 } else {
+                    let unused = op == CallIgnoresRv;
                     if self.emits(FastPaths::CallsAndElements) {
-                        self.call_direct_or_generic(argc);
+                        self.call_direct_or_generic(argc, unused);
                     } else {
-                        self.call_op(h.call, argc, argc + 2, &[]);
+                        self.call_op(h.call, argc_with_use(argc, unused), argc + 2, &[]);
                     }
                 }
             }
@@ -3543,7 +3544,7 @@ impl<'a> Gen<'a> {
     /// depth is bounded by the NightStack, not the native stack), else the
     /// generic helper. The frame is the same either way: the callee's
     /// `[callee, this, args...]` sit on the operand stack.
-    fn call_direct_or_generic(&mut self, argc: u32) {
+    fn call_direct_or_generic(&mut self, argc: u32, result_unused: bool) {
         /// Headroom a compiled body may use past its actuals (the runtime
         /// entries' `kNightStackHeadroomSlots`).
         const HEADROOM: u32 = 64 * 1024;
@@ -3627,7 +3628,7 @@ impl<'a> Gen<'a> {
         self.cur = generic_blk;
         self.live = true;
         self.set_site(SiteWord::Leaf { pc: self.pc });
-        let argc_v = self.i32c(argc);
+        let argc_v = self.i32c(argc_with_use(argc, result_unused));
         let ok_generic = self
             .call(self.h.call, &[self.cx, top, base, argc_v], Some(Type::I32))
             .unwrap();

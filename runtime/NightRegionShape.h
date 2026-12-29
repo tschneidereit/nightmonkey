@@ -98,6 +98,9 @@ namespace night {
   /* what positions everything after them.                                 */  \
   _(builtinCellCount, 31)                                                      \
   _(builtinCellBytes, 8)                                                       \
+  /* The bit of a generic call helper's `argc` that tells that the call's  */  \
+  /* result isn't used.                                                    */  \
+  _(callResultUnusedShift, 31)                                                 \
   /* TA-clasp table, right after the builtin cells: 9 fixed-length         */  \
   /* typed-array class pointers (element kind 1..=9 at index kind-1), 36   */  \
   /* bytes padded to 40; the pad holds the emulates-undefined fuse address.*/  \
@@ -191,6 +194,8 @@ namespace night {
   _(strlitInterruptAddrOff, 92)                                                \
   _(strlitPairCellOff, 96)                                                     \
   _(strlitPairCellBytes, 32)                                                   \
+  /* The address of the context's value stack top.                           */ \
+  _(strlitStackTopAddrOff, 136)                                                \
   _(elemAddRows, 1024)                                                         \
   _(elemAddRowBytes, 64)                                                       \
   _(elemAddKeyOff, 48)                                                         \
@@ -271,8 +276,12 @@ static_assert(Night_taClassDdaFuseOff + 4 <= Night_taClassBlockBytes,
               "the emulates-undefined fuse address must fit the TA pad");
 static_assert(Night_argsDynCodeFuseOff + 4 <= Night_argsClassBlockBytes,
               "the dyncode fuse word must fit the args block");
-static_assert(Night_strlitStampEpochOff + 8 <= Night_strlitBlockBytes,
-              "the stamp epoch must fit the strlit block");
+static_assert(Night_strlitStampEpochOff % 8 == 0 &&
+                  Night_strlitStampEpochOff >=
+                      Night_strlitPairCellOff + Night_strlitPairCellBytes &&
+                  Night_strlitStampEpochOff + 8 <= Night_strlitStackTopAddrOff,
+              "the stamp epoch must fit between the pair cell and the stack top's "
+              "address");
 static_assert(Night_strlitEnumeratorsOff + 4 <= Night_strlitBlockBytes,
               "the active-iterator list address must fit the strlit block");
 static_assert((Night_bindingFuseArmed & 1) && (Night_bindingFusePredicted & 1) &&
@@ -286,7 +295,8 @@ static_assert(Night_strlitElemAddOff + 4 <= Night_strlitBlockBytes,
 static_assert(Night_strlitSetIterNextOff + 4 <= Night_strlitInterruptAddrOff &&
                   Night_strlitInterruptAddrOff + 4 <= Night_strlitPairCellOff &&
                   Night_strlitPairCellOff + Night_strlitPairCellBytes <=
-                      Night_strlitBlockBytes,
+                      Night_strlitStackTopAddrOff &&
+                  Night_strlitStackTopAddrOff + 4 <= Night_strlitBlockBytes,
               "the iteration words must fit the strlit block");
 static_assert(Night_elemAddKeyOff >= Night_inlineIcTransBytes &&
                   Night_elemAddKeyOff + 4 <= Night_elemAddRowBytes &&
