@@ -88,18 +88,18 @@ struct Ctx {
     // Leader blocks (offset -> block); each has 4 + nregs i32 params.
     blocks: HashMap<u32, Block>,
     // The offsets the dispatcher can branch to (PUSH_BT targets and, with
-    // `route_back`, those of backward jumps) -> dense id, and the reverse.
+    // `route_back`, those of routed jumps) -> dense id, and the reverse.
     bt_ids: HashMap<u32, u32>,
     bt_targets: Vec<u32>,
-    // Whether the entry and backward jumps go through the dispatcher, except
-    // jumps to `loop_headers`. The dispatcher then dominates all other blocks,
-    // and every loop goes through it or has its header in `loop_headers`, so the
-    // body is reducible. waffle would otherwise make it so by duplicating blocks,
-    // which can exceed the size limit of a Wasm function.
+    // Whether the entry and the jumps in `routed` go through the dispatcher. It
+    // then dominates all other blocks, and each loop goes through it or has a
+    // header that dominates it, so the body is reducible. waffle would otherwise
+    // make it so by duplicating blocks, which can exceed the size limit of a Wasm
+    // function. Without `routed`, all jumps to lower offsets are routed.
     route_back: bool,
-    loop_headers: HashSet<u32>,
-    // The offset of the instruction being translated.
-    off: u32,
+    routed: Option<HashSet<(u32, u32)>>,
+    // The offset of the instruction being translated. `None` in the entry.
+    off: Option<u32>,
     // Dispatcher, created lazily: (block, id param, state params).
     dispatch: Option<(Block, Value, Vec<Value>)>,
     retry_blk: Option<Block>,
@@ -353,7 +353,14 @@ impl Ctx {
     // ---- control flow ----------------------------------------------------
 
     fn target(&mut self, off: u32) -> Result<BlockTarget, String> {
-        if self.route_back && off <= self.off && !self.loop_headers.contains(&off) {
+        let routed = match (self.off, &self.routed) {
+            // Without other jumps to the dispatcher, there is none.
+            (None, Some(routed)) => !routed.is_empty() || !self.bt_targets.is_empty(),
+            (None, None) => true,
+            (Some(from), Some(routed)) => routed.contains(&(from, off)),
+            (Some(from), None) => off <= from,
+        };
+        if self.route_back && routed {
             let id = self.dispatch_id(off);
             let idv = self.i32c(id);
             return Ok(self.dispatch_target(idv));
@@ -795,55 +802,97 @@ pub fn translate_atom(
     translate_insns(module, sig, mem, None, &inp, &insns)
 }
 
-/// The targets of backward jumps that dominate the sources of those jumps, if
-/// the dispatcher can enter at every other target.
-fn loop_headers(insns: &[Insn]) -> HashSet<u32> {
+/// The jumps, as pairs of offsets, that have to go through the dispatcher so that
+/// each loop is entered only at its header or by the dispatcher. These are jumps
+/// back to an instruction that doesn't dominate them, if the dispatcher can enter
+/// at each target of an `Op::PushBt` and of such a jump.
+///
+/// Returns `None` if there are too many instructions.
+fn routed_jumps(insns: &[Insn]) -> Option<HashSet<(u32, u32)>> {
     /// The search is quadratic in the worst case.
     const MAX_INSNS: usize = 4000;
     if insns.len() > MAX_INSNS {
-        return HashSet::new();
+        return None;
     }
     let index: HashMap<u32, usize> = insns.iter().enumerate().map(|(i, insn)| (insn.off as u32, i)).collect();
-    let mut preds = vec![vec![]; insns.len()];
-    let mut headers: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+    let mut succs = vec![vec![]; insns.len()];
     // The dispatcher branches here.
-    let mut entries = HashSet::from([0]);
+    let mut entries = vec![0];
     for (i, insn) in insns.iter().enumerate() {
-        for to in insn.op.targets().iter().filter_map(|to| index.get(to).copied()) {
-            if matches!(insn.op, Op::PushBt(_)) {
-                entries.insert(to);
-                continue;
-            }
-            preds[to].push(i);
-            if to <= i {
-                headers.entry(to).or_default().push(i);
-            }
+        let targets = insn.op.targets().iter().filter_map(|to| index.get(to).copied()).collect::<Vec<_>>();
+        if matches!(insn.op, Op::PushBt(_)) {
+            entries.extend(targets);
+        } else {
+            succs[i].extend(targets);
         }
         if !insn.op.is_unconditional() && i + 1 < insns.len() {
-            preds[i + 1].push(i);
+            succs[i].push(i + 1);
         }
     }
-    // Whether the loop of the jumps from `sources` to `header` can be entered
-    // elsewhere.
-    let side_entry = |header: usize, sources: &[usize], entries: &HashSet<usize>| {
-        let mut seen = HashSet::from([header]);
-        let mut work: Vec<usize> = sources.to_vec();
-        while let Some(i) = work.pop() {
-            if seen.insert(i) {
-                if entries.contains(&i) {
-                    return true;
+    let mut routed = HashSet::new();
+    loop {
+        let backward = backward_edges(&succs, &entries);
+        let mut is_entry = vec![false; insns.len()];
+        entries.iter().for_each(|&i| is_entry[i] = true);
+        let mut preds = vec![vec![]; insns.len()];
+        for (i, to) in succs.iter().enumerate() {
+            to.iter().for_each(|&to| preds[to].push(i));
+        }
+        // Whether `source` is reached from an entry without passing `header`.
+        let side_entry = |header: usize, source: usize| {
+            let mut seen = HashSet::from([header]);
+            let mut work = vec![source];
+            while let Some(i) = work.pop() {
+                if seen.insert(i) {
+                    if is_entry[i] {
+                        return true;
+                    }
+                    work.extend(&preds[i]);
                 }
-                work.extend(&preds[i]);
+            }
+            false
+        };
+        let bad: Vec<_> = backward.into_iter().filter(|&(from, to)| side_entry(to, from)).collect();
+        if bad.is_empty() {
+            return Some(routed);
+        }
+        // Each makes its target an entry, which can add side entries.
+        for (from, to) in bad {
+            succs[from].retain(|&s| s != to);
+            entries.push(to);
+            routed.insert((insns[from].off as u32, insns[to].off as u32));
+        }
+    }
+}
+
+/// The edges that lead to a node on the current path in a depth-first search
+/// from `entries`.
+fn backward_edges(succs: &[Vec<usize>], entries: &[usize]) -> Vec<(usize, usize)> {
+    let (mut seen, mut on_path) = (vec![false; succs.len()], vec![false; succs.len()]);
+    let mut backward = vec![];
+    for &entry in entries {
+        if std::mem::replace(&mut seen[entry], true) {
+            continue;
+        }
+        on_path[entry] = true;
+        let mut path = vec![(entry, 0)];
+        while let Some((i, next)) = path.last_mut() {
+            let i = *i;
+            let Some(&to) = succs[i].get(*next) else {
+                on_path[i] = false;
+                path.pop();
+                continue;
+            };
+            *next += 1;
+            if on_path[to] {
+                backward.push((i, to));
+            } else if !std::mem::replace(&mut seen[to], true) {
+                on_path[to] = true;
+                path.push((to, 0));
             }
         }
-        false
-    };
-    // Each jump that goes through the dispatcher makes its target an entry.
-    while let Some((&header, _)) = headers.iter().find(|(&h, sources)| side_entry(h, sources, &entries)) {
-        headers.remove(&header);
-        entries.insert(header);
     }
-    headers.keys().map(|&i| insns[i].off as u32).collect()
+    backward
 }
 
 /// Translate the decoded instructions `insns`. `inp.bytecode` is not used.
@@ -922,8 +971,8 @@ fn translate_insns(
         bt_ids,
         bt_targets,
         route_back: format::ROUTE_BACK,
-        loop_headers: loop_headers(insns),
-        off: 0,
+        routed: routed_jumps(insns),
+        off: None,
         dispatch: None,
         retry_blk: None,
     };
@@ -941,7 +990,6 @@ fn translate_insns(
             let unset = format::INIT_ALL_REGISTERS || i < inp.output_regs;
             init.push(if unset { minus1 } else { zero });
         }
-        // The entry is a jump to offset 0, which `target` treats as backward.
         let have_prev = cx.binop(Operator::I32GtS, cx.start, zero, Type::I32);
         let ld_blk = cx.body.add_block();
         let nl_blk = cx.body.add_block();
@@ -976,13 +1024,13 @@ fn translate_insns(
     let mut dead = true; // until we enter block 0
     for Insn { op, off } in insns {
         let off32 = *off as u32;
-        let prev_off = std::mem::replace(&mut cx.off, off32);
+        let prev_off = cx.off.replace(off32);
         if let Some(&blk) = cx.blocks.get(&off32) {
             if !dead {
                 // Fall through into the leader.
                 cx.off = prev_off;
                 let t = cx.target(off32)?;
-                cx.off = off32;
+                cx.off = Some(off32);
                 cx.body.set_terminator(cx.cur, Terminator::Br { target: t });
             }
             cx.cur = blk;
@@ -2003,12 +2051,12 @@ mod tests {
     }
 
     #[test]
-    fn headers_of_loops_without_side_entries() {
-        let headers = |ops: Vec<Op>| {
+    fn jumps_through_the_dispatcher() {
+        let routed = |ops: Vec<Op>| {
             let insns: Vec<Insn> = ops.into_iter().enumerate().map(|(off, op)| Insn { op, off }).collect();
-            let mut headers: Vec<u32> = loop_headers(&insns).into_iter().collect();
-            headers.sort_unstable();
-            headers
+            let mut jumps: Vec<(u32, u32)> = routed_jumps(&insns).unwrap().into_iter().collect();
+            jumps.sort_unstable();
+            jumps
         };
         // Two nested loops.
         let nested = |first| {
@@ -2022,12 +2070,55 @@ mod tests {
                 Op::Fail, // 6
             ]
         };
-        assert_eq!(headers(nested(Op::PushBt(6))), [1, 2]);
+        assert_eq!(routed(nested(Op::PushBt(6))), []);
         // Backtracking enters at a header.
-        assert_eq!(headers(nested(Op::PushBt(1))), [1, 2]);
-        assert_eq!(headers(nested(Op::PushBt(2))), [2]);
+        assert_eq!(routed(nested(Op::PushBt(1))), []);
+        assert_eq!(routed(nested(Op::PushBt(2))), [(4, 1)]);
         // It enters the outer loop, then the inner one, elsewhere.
-        assert_eq!(headers(nested(Op::PushBt(4))), [2]);
-        assert_eq!(headers(nested(Op::PushBt(3))), [0u32; 0]);
+        assert_eq!(routed(nested(Op::PushBt(4))), [(4, 1)]);
+        assert_eq!(routed(nested(Op::PushBt(3))), [(3, 2), (4, 1)]);
+        // A loop in which 4 jumps to a lower offset, but not back.
+        let ops = vec![
+            Op::PushBt(6),
+            Op::CheckGt(98, 4), // 1: the loop
+            Op::AdvanceCp(1),   // 2
+            Op::Goto(1),
+            Op::CheckLt(97, 2), // 4
+            Op::PopBt,
+            Op::Fail,
+        ];
+        assert_eq!(routed(ops), []);
+    }
+
+    /// Bodies are reducible whatever the jumps are.
+    #[test]
+    fn reducible_with_any_jumps() {
+        let mut rng = Rng(11);
+        let mut direct = 0;
+        for _ in 0..3000 {
+            let n = 4 + rng.below(12);
+            let mut ops: Vec<Op> = (0..n)
+                .map(|_| match (rng.below(9), rng.below(n)) {
+                    (0, to) => Op::PushBt(to),
+                    (1, _) => Op::PopBt,
+                    (2, to) => Op::Goto(to),
+                    (3, to) => Op::AdvanceCpAndGoto(1, to),
+                    (4 | 5, to) => Op::CheckLt(98, to),
+                    (6 | 7, to) => Op::CheckGt(97, to),
+                    _ => Op::AdvanceCp(1),
+                })
+                .collect();
+            ops.push(Op::Fail);
+            let insns: Vec<Insn> = ops.iter().cloned().enumerate().map(|(off, op)| Insn { op, off }).collect();
+            direct += usize::from(routed_jumps(&insns).unwrap().is_empty());
+            let inp = RegexTranslateInput { bytecode: &[], wide: false, total_regs: 1, output_regs: 1 };
+            let mut m = Module::empty();
+            let mem = m.memories.push(MemoryData { initial_pages: 1, maximum_pages: Some(1), segments: vec![] });
+            let sig = m.signatures.push(SignatureData { params: vec![Type::I32; 6], returns: vec![Type::I32] });
+            let body = translate_insns(&m, sig, mem, None, &inp, &insns).unwrap();
+            body.validate().unwrap();
+            assert!(!format::ROUTE_BACK || body.verify_reducible().is_ok(), "{ops:?}");
+        }
+        assert!((300..2700).contains(&direct), "{direct}");
     }
 }
