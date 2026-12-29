@@ -92,6 +92,9 @@ pub fn dump_facts(facts: &LikelyFacts, path: &str) {
     for (&site, key) in &facts.lit_stamps {
         lines.push(format!("lit_stamps {site} = {}", key.get()));
     }
+    for &site in &facts.array_recv_sites {
+        lines.push(format!("array_recv_sites {site} = 1"));
+    }
     for &site in &facts.concat_sites {
         lines.push(format!("concat_sites {site} = 1"));
     }

@@ -1227,7 +1227,7 @@ fn want_kind(o: &ObjInfo, k: ObjKind, what: &str) -> Result<(), String> {
 }
 
 /// Interval arithmetic in i128, which no i64 product overflows.
-fn arith_range(op: ArithOp, a: IRange, b: IRange) -> (i128, i128) {
+pub(crate) fn arith_range(op: ArithOp, a: IRange, b: IRange) -> (i128, i128) {
     let (al, ah, bl, bh) = (a.lo as i128, a.hi as i128, b.lo as i128, b.hi as i128);
     match op {
         ArithOp::Add => (al + bl, ah + bh),

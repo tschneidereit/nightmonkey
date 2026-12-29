@@ -20,7 +20,7 @@ use crate::constants::{PRIMARY_EVENT_CAP, TOTAL_EVENT_CAP};
 use crate::facts::CallForm;
 use crate::ids::{EnvSlot, FormalIndex, JsString, Pc, ScriptId, Site, VarId};
 use crate::opsem::{
-    Prims, PRIM_BOOLEAN, PRIM_DOUBLE, PRIM_INT32, PRIM_NULL, PRIM_STRING, PRIM_SYMBOL, PRIM_UNDEFINED,
+    Prims, PRIM_BIGINT, PRIM_BOOLEAN, PRIM_DOUBLE, PRIM_INT32, PRIM_NULL, PRIM_STRING, PRIM_SYMBOL, PRIM_UNDEFINED,
 };
 use crate::source::{Source, SourceObject, SourceObjectId};
 use rustc_hash::FxHashMap as HashMap;
@@ -117,6 +117,9 @@ pub struct ScanTables {
     /// linear and may over-record conditional writes -- the rows are
     /// predictions, so that is safe; order divergence just fails to match.
     pub post_order: HashMap<Site, Vec<NameId>>,
+    /// The cells of the formals that a script stores in a field as they are. Such a
+    /// cell gets `undefined` if a call leaves the formal out.
+    pub stored_formals: HashMap<(ScriptId, u32), NameId>,
     /// Property writes whose receiver was read from a formal (per script
     /// and formal, capped): the formal-receiver fill channel behind
     /// `arg_restamps`.
@@ -214,6 +217,8 @@ struct Entry {
     /// The local this value was read from (set at every `GetLocal`):
     /// property writes on it record into `local_writes`.
     local_origin: Option<u32>,
+    /// The object of the element read (`a[i]`) that produced this value.
+    elem_of: Option<CKey>,
     /// The property-read constraint that produced this value, so a
     /// consuming call can flag it callee-position.
     read_con: Option<super::engine::ConId>,
@@ -247,6 +252,7 @@ impl Entry {
             ctor_alloc: None,
             arg_origin: None,
             local_origin: None,
+            elem_of: None,
             read_con: None,
             str_const: None,
             iterator_symbol: false,
@@ -902,6 +908,39 @@ impl<'a, 'b> Scan<'a, 'b> {
                 pc,
                 key: None,
             });
+            // `o.next = table[i]` also stores the holes of `table`. The read itself
+            // is predicted without them, since most reads get an element.
+            if let Some(array) = val.elem_of {
+                let src = CKey::Var(self.fresh_var());
+                self.con(Constraint::ElemBuiltin {
+                    recv: array,
+                    arg: None,
+                    ret: src,
+                    pc,
+                    kind: ElemBuiltinKind::Hole,
+                });
+                self.con(Constraint::Write {
+                    recv,
+                    name: name_id,
+                    src,
+                    pc,
+                    key: None,
+                });
+            }
+            // `this.x = x` stores `undefined` if a call leaves `x` out.
+            if let Val::Key(CKey::Arg(i)) = val.val {
+                let (sid, i) = (self.script_id, i.get());
+                let chars: Vec<u16> = format!("%omitted {} {i}", sid.get()).encode_utf16().collect();
+                let cell = self.names.intern(&chars);
+                self.tables.stored_formals.insert((sid, i), cell);
+                self.con(Constraint::Write {
+                    recv,
+                    name: name_id,
+                    src: CKey::GName(cell),
+                    pc,
+                    key: None,
+                });
+            }
         }
         self.push_e(if is_init { obj } else { val });
     }
@@ -1092,6 +1131,8 @@ impl<'a, 'b> Scan<'a, 'b> {
         if let Some(kind) = callee.ctor_alloc {
             // `Array(n)` and `new Array(n)` are the same allocation, and so
             // is every typed-array constructor's.
+            let sized = argc == 1 && matches!(kind, AllocKind::Array);
+            let kind = if sized { AllocKind::SizedArray } else { kind };
             self.con(Constraint::Alloc { dst: ret, pc, kind });
             // A collection made from an iterable holds its elements: a
             // set, the iterable's elements; a map, the elements of its
@@ -1304,6 +1345,7 @@ impl<'a, 'b> Scan<'a, 'b> {
             // stringified); the no-iter magic never reaches a use.
             Typeof | TypeofExpr | ToString | MoreIter => PRIM_STRING,
             Symbol => PRIM_SYMBOL,
+            BigInt => PRIM_BIGINT,
             _ => Prims::EMPTY,
         }
     }
@@ -1747,6 +1789,7 @@ impl OpcodeVisitor for Scan<'_, '_> {
         }
         let mut e = Entry::key(CKey::Var(v));
         e.read_con = Some(cid);
+        e.elem_of = Some(recv);
         self.push_e(e);
     }
     fn set_elem(&mut self) {
@@ -2087,6 +2130,7 @@ pub fn scan_all(
     source: &Source,
     gname_fns: &HashMap<NameId, ScriptId>,
 ) {
+    engine.accumulating = crate::accum::accumulating_values(source, names);
     for (id, obj) in source.objects() {
         let SourceObject::Script(script) = obj else {
             continue;

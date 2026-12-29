@@ -296,6 +296,9 @@ pub struct LikelyFacts {
     pub this_layouts: HashMap<ScriptId, (LayoutKey, LayoutKey)>,
     /// Predicted instance layout per class, keyed by layout key.
     pub classes: HashMap<LayoutKey, ClassFacts>,
+    /// Element accesses and `length` reads whose resolved receivers are all
+    /// arrays, of whatever classes. Guarded by the consumer.
+    pub array_recv_sites: HashSet<Site>,
     /// Additions that likely concatenate: an operand may be a string, and the
     /// operands aren't both possibly numbers.
     pub concat_sites: HashSet<Site>,

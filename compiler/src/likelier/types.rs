@@ -9,12 +9,13 @@ use crate::ids::ScriptId;
 pub(crate) use crate::ids::{NameId, Names};
 pub use crate::opsem::Prims;
 use crate::opsem::{
-    PRIM_BOOLEAN, PRIM_DOUBLE, PRIM_INT32, PRIM_NULL, PRIM_STRING, PRIM_SYMBOL, PRIM_UNDEFINED,
+    PRIM_BIGINT, PRIM_BOOLEAN, PRIM_DOUBLE, PRIM_INT32, PRIM_NULL, PRIM_STRING, PRIM_SYMBOL,
+    PRIM_UNDEFINED,
 };
 use rustc_hash::FxHashMap as HashMap;
 
-/// Every primitive class the analysis models. BigInt is deliberately
-/// absent: nothing in the analysis raises it.
+/// The primitive classes of a value about which nothing is known. BigInt and
+/// Symbol are absent.
 pub const MODELED_PRIMS: Prims = Prims::from_bits(
     PRIM_INT32.bits()
         | PRIM_DOUBLE.bits()
@@ -239,10 +240,20 @@ pub fn arith_interval(
 /// Result (prim mask, range) for an arith op over operand typesets: the
 /// opsem vocabulary at the Likely stance (the optimistic ladder; every
 /// consumer guards or fences). Monotone in
-/// both operands (fixpoint-safe).
+/// both operands (fixpoint-safe). If an operand may be a BigInt, so may the
+/// result, and an operand that is always a BigInt rules out a number.
 pub fn arith_transfer(op: NumOp, a: &TypeSet, b: Option<&TypeSet>) -> (Prims, Range) {
     let ob = b.map(opnd);
-    crate::opsem::result(op, &opnd(a), ob.as_ref())
+    let oa = opnd(a);
+    let (prims, range) = crate::opsem::result(op, &oa, ob.as_ref());
+    let operands = || std::iter::once(&oa).chain(ob.as_ref());
+    if !operands().any(|o| o.prims.intersects(PRIM_BIGINT)) {
+        return (prims, range);
+    }
+    if operands().any(|o| o.prims == PRIM_BIGINT && !o.wild) {
+        return ((prims & PRIM_STRING) | PRIM_BIGINT, Range::default());
+    }
+    (prims | PRIM_BIGINT, range)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -1153,6 +1164,32 @@ mod tests {
     /// Shorthand for an interval bound pair.
     fn iv(lo: i64, hi: i64) -> ValueRange {
         ValueRange::new(lo, hi)
+    }
+
+    /// `10n ** x` is no number, whatever is known about `x`.
+    #[test]
+    fn arithmetic_with_bigints() {
+        use NumOp::*;
+        let big = TypeSet::prim(PRIM_BIGINT);
+        let others = [
+            TypeSet::default(),
+            big.clone(),
+            TypeSet::prim(PRIM_INT32 | PRIM_DOUBLE),
+            TypeSet::unknown_evidence(),
+        ];
+        for op in [Sub, Mul, Div, Mod, Pow, BitAnd, BitOr, BitXor, Lsh, Rsh] {
+            for x in &others {
+                assert_eq!(arith_transfer(op, &big, Some(x)).0, PRIM_BIGINT, "{op:?}");
+                assert_eq!(arith_transfer(op, x, Some(&big)).0, PRIM_BIGINT, "{op:?}");
+            }
+        }
+        for op in [Inc, Dec, Neg, ToNumeric] {
+            assert_eq!(arith_transfer(op, &big, None).0, PRIM_BIGINT, "{op:?}");
+        }
+        let string = TypeSet::prim(PRIM_STRING);
+        assert_eq!(arith_transfer(Add, &big, Some(&string)).0, PRIM_STRING | PRIM_BIGINT);
+        let mixed = TypeSet::prim(PRIM_BIGINT | PRIM_INT32);
+        assert_eq!(arith_transfer(Mul, &mixed, Some(&mixed)).0, PRIM_BIGINT | PRIM_INT32);
     }
 
     #[test]

@@ -11,8 +11,8 @@ use super::types::{
     AbsId, AbsLabels, ClassId, CtxId, Interval, JoinSink, NameId, TypeSet, CTX0, MAX_CELL_CHANGES,
 };
 use crate::facts::CallForm;
-use crate::ids::{EnvSlot, FormalIndex, Pc, ScriptId, VarId};
-use crate::opsem::{Prims, ValueRange};
+use crate::ids::{EnvSlot, FormalIndex, Pc, ScriptId, Site, VarId};
+use crate::opsem::{Prims, Range, ValueRange, PRIM_DOUBLE, PRIM_INT32};
 use crate::source::SourceObjectId;
 use rustc_hash::FxHashMap as HashMap;
 use rustc_hash::FxHashSet as HashSet;
@@ -133,6 +133,20 @@ pub enum CKey {
         scope: SourceObjectId,
         slot: EnvSlot,
     },
+}
+
+impl CKey {
+    /// The cell of this reference in script `script` at `ctx`.
+    pub fn in_ctx(self, script: ScriptId, ctx: CtxId) -> CellKey {
+        match self {
+            CKey::Var(var) => CellKey::Var { script, var, ctx },
+            CKey::Arg(arg) => CellKey::Arg { script, arg, ctx },
+            CKey::This => CellKey::This { script, ctx },
+            CKey::Ret => CellKey::Ret { script, ctx },
+            CKey::GName(name) => CellKey::GName(name),
+            CKey::Aliased { scope, slot } => CellKey::Aliased { scope, slot },
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -327,6 +341,9 @@ pub enum ElemBuiltinKind {
     Reduce { initial: Option<CKey> },
     /// The value of a step of an iteration over the receiver.
     IterValue,
+    /// `undefined` if the receiver is an `Array(n)` that holds objects: what the read
+    /// of a hole gives.
+    Hole,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -334,8 +351,10 @@ pub enum AllocKind {
     /// Object literal (`NewInit`/`NewObject`); the lit-order channel keys on
     /// the site.
     Plain,
-    /// Array literal, or `Array(n)` in either call form.
+    /// Array literal, or `Array(a, b)` in either call form.
     Array,
+    /// `Array(n)` in either call form: an array that starts with `n` holes.
+    SizedArray,
     /// `new <TypedArray>()`, with the element kind the scanner read off
     /// the constructor name.
     TypedArray(crate::opsem::TaKind),
@@ -391,6 +410,9 @@ pub struct Engine {
     cell_ids: HashMap<CellKey, CellId>,
     /// Every constraint, indexed by [`ConId`].
     pub cons: Vec<Constraint>,
+    /// The arithmetic that is expected to leave int32
+    /// ([`crate::accum::accumulating_values`]).
+    pub accumulating: HashSet<Site>,
     /// The script each constraint was generated for, indexed by [`ConId`]:
     /// the context-relative `CKey`s in a constraint resolve against it.
     pub con_script: Vec<ScriptId>,
@@ -535,15 +557,7 @@ impl Engine {
     /// Resolve a constraint-relative cell reference against the script and
     /// context it is being evaluated at.
     pub fn resolve(&mut self, script: ScriptId, ctx: CtxId, k: CKey) -> CellId {
-        let key = match k {
-            CKey::Var(var) => CellKey::Var { script, var, ctx },
-            CKey::Arg(arg) => CellKey::Arg { script, arg, ctx },
-            CKey::This => CellKey::This { script, ctx },
-            CKey::Ret => CellKey::Ret { script, ctx },
-            CKey::GName(name) => CellKey::GName(name),
-            CKey::Aliased { scope, slot } => CellKey::Aliased { scope, slot },
-        };
-        self.cell(key)
+        self.cell(k.in_ctx(script, ctx))
     }
 
     /// Read a cell on behalf of `(con, ctx)`: subscribes the reader (so it
@@ -977,7 +991,7 @@ impl Engine {
                 dst,
                 a_lit,
                 b_lit,
-                pc: _,
+                pc,
             } => {
                 let ca = self.resolve(sid, ctx, a);
                 let ta = self.read(ca, (con, ctx));
@@ -985,14 +999,19 @@ impl Engine {
                     let cb = self.resolve(sid, ctx, k);
                     self.read(cb, (con, ctx))
                 });
-                let (m, r) = super::types::arith_transfer(op, &ta, tb.as_ref());
-                let interval = super::types::arith_interval(
+                let (mut m, mut r) = super::types::arith_transfer(op, &ta, tb.as_ref());
+                let mut interval = super::types::arith_interval(
                     op,
                     super::types::operand_interval(&ta),
                     a_lit,
                     tb.as_ref().map(super::types::operand_interval),
                     b_lit,
                 );
+                if m.intersects(PRIM_INT32) && self.accumulating.contains(&Site::new(sid, pc)) {
+                    m |= PRIM_DOUBLE;
+                    r = Range::Top;
+                    interval = Interval::Num;
+                }
                 // The interval component flows even when the mask side is
                 // empty (mask-invisible shadow operands carry interval only).
                 if m != Prims::EMPTY || interval != Interval::Empty {

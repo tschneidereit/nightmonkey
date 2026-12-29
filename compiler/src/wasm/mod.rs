@@ -38,6 +38,11 @@ pub mod stamp {
     pub const SHAPE_IMMUTABLE_FLAGS_OFFSET: u32 = super::mir::abi::SHAPE_IMMUTABLE_FLAGS_OFFSET;
     pub const SHAPE_FIXED_SLOTS_SHIFT: u32 = super::mir::abi::SHAPE_FIXED_SLOTS_SHIFT;
     pub const SHAPE_FIXED_SLOTS_MASK_BITS: u32 = super::mir::abi::SHAPE_FIXED_SLOTS_MASK_BITS;
+    pub const FIXED_SLOTS_BASE: u32 = super::mir::abi::FIXED_SLOTS_BASE;
+    /// The high words of values.
+    pub const TAG_STRING: u32 = super::translate::TAG_STRING as u32;
+    pub const TAG_BIGINT: u32 = super::translate::TAG_BIGINT_HI;
+    pub const TAG_OBJECT: u32 = super::translate::TAG_OBJECT as u32;
 }
 pub use mir::helpers::{
     build_call_classify_helper, build_elem_append_helper, build_elem_mega_helpers,

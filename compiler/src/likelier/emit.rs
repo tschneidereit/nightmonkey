@@ -68,9 +68,7 @@ impl GroupId {
         GroupId(u64::from(c.0))
     }
 
-    /// Whether this group is keyed by a constructor script. Only ctor
-    /// instances are ever stamped, so a key range holding no ctor group
-    /// can never be hit at runtime.
+    /// Whether this group is keyed by a constructor script.
     fn is_ctor(self) -> bool {
         self.0 & GroupId::CTOR_TAG != 0
     }
@@ -548,10 +546,6 @@ pub(super) struct LayoutPlan {
     region_range: HashMap<ClassId, (u32, u32)>,
     /// Class region root -> the region's universal prefix table and masks.
     region_tables: HashMap<ClassId, (Vec<NameId>, Vec<Prims>)>,
-    /// Class-keyed groups whose key IS stamped (shared-ctor classes: the
-    /// init delegate restamps at its returns), unlike lit-only class
-    /// groups.
-    stamped_class_groups: HashSet<GroupId>,
     /// Constructor -> (stamp key, full key). The two differ only for a
     /// two-phase constructor, whose pair is key-adjacent: the prefix it
     /// stamps at its own exit, and the full row its init delegate
@@ -1394,18 +1388,6 @@ impl LayoutPlan {
             if groups.len() < 2 {
                 continue;
             }
-            // A region fact's range guard tests the stamped header key, so
-            // some key in range must actually get stamped: ctor instances
-            // stamp at the ctor's exit, shared-ctor classes restamp at
-            // their init delegate's returns. A range holding only lit keys
-            // can never hit, so every read through it pays the miss for
-            // nothing.
-            if !groups
-                .iter()
-                .any(|g| g.is_ctor() || self.stamped_class_groups.contains(g))
-            {
-                continue;
-            }
             let lo = groups.iter().map(|g| self.group_range[g].0).min().unwrap();
             let hi = groups.iter().map(|g| self.group_range[g].1).max().unwrap();
             self.region_range.insert(r, (lo, hi));
@@ -1498,7 +1480,6 @@ impl LayoutPlan {
                     if let Some(c) = pcl {
                         self.group_range.insert(GroupId::of_class(c), (key, key));
                         self.key_class.insert(key, c);
-                        self.stamped_class_groups.insert(GroupId::of_class(c));
                     }
                     // Scripted members of the prototype (the class's
                     // methods) are this-home candidates.
@@ -1852,10 +1833,42 @@ impl Solver<'_> {
         out
     }
 
+    /// Finds the writes of values without any evidence, in the contexts that calls
+    /// enter.
+    fn find_unresolved_fields(&mut self) {
+        use super::engine::Constraint;
+        let mut found = HashSet::default();
+        for &(sid, ctx) in self.min_actuals.keys() {
+            let Some(cons) = self.engine.script_cons.get(&sid) else { continue };
+            // One access can have several constraints.
+            let mut writes: HashMap<(Pc, NameId), (HashSet<ClassId>, bool)> = HashMap::default();
+            for &con in cons {
+                let Constraint::Write { recv, name, src, pc, key: None } = self.engine.cons[con.0 as usize] else { continue };
+                let value = |key: super::engine::CKey| self.engine.existing_cell(key.in_ctx(sid, ctx)).map(|c| self.engine.ts(c));
+                let (classes, known) = writes.entry((pc, name)).or_default();
+                *known |= value(src).is_some_and(|v| !v.is_empty());
+                match value(recv).map(|v| v.obj) {
+                    Some(ObjType::One(a)) => classes.extend(self.heap[a].class),
+                    Some(ObjType::ClassAny(c)) => {
+                        classes.insert(c);
+                    }
+                    _ => {}
+                }
+            }
+            for ((_, name), (classes, known)) in writes {
+                if !known {
+                    found.extend(classes.into_iter().map(|c| (c, name)));
+                }
+            }
+        }
+        self.unresolved_fields = found;
+    }
+
     pub(super) fn emit(&mut self) -> LikelyFacts {
         let mut facts = LikelyFacts::default();
         let mut caps = CapDrops::default();
         self.emit_value_claims(&mut facts);
+        self.find_unresolved_fields();
         self.forwarded_omissions();
         facts.omitted_formals = self.omitted_formals.clone();
         let deleg = self.emit_call_sites(&mut facts, &mut caps);
@@ -1868,6 +1881,7 @@ impl Solver<'_> {
         self.emit_arg_cls(&mut facts, &plan);
         self.emit_class_rows(&mut facts, &plan, &totals.typed_read_positions);
         self.emit_unfinished_receivers(&mut facts);
+        facts.array_recv_sites = self.array_recv_sites();
         facts.concat_sites = self.concat_sites();
         facts.n_classes = self.heap.classes.len();
         facts.n_cons = self.engine.cons.len();
@@ -2854,10 +2868,14 @@ impl Solver<'_> {
             // A fact whose key range excludes a class the site itself
             // observed is self-contradicted: that population misses the
             // guard on every execution. No fact beats a wrong one: the
-            // site keeps the IC, which serves everybody.
+            // site keeps the IC, which serves everybody. A class without the
+            // field in its layout doesn't count: it is more likely that the
+            // analysis merged it with the others than that the site reads a
+            // missing property.
             let excluded = labels.iter().any(|&c| {
-                plan.range_of(self.group_of_class(c))
-                    .is_some_and(|(glo, ghi)| ghi < f.lo || glo > f.hi)
+                plan.range_of(self.group_of_class(c)).is_some_and(|(glo, ghi)| {
+                    (ghi < f.lo || glo > f.hi) && (glo..=ghi).any(|k| plan.names(k).contains(&name))
+                })
             });
             if excluded {
                 if self.opts.diagnostics.propgap {
@@ -2966,7 +2984,11 @@ impl Solver<'_> {
     /// store, and a wrong prediction costs the degrade path, never a deopt.
     /// The full predicted type of a class's view cell (`ClassFieldFacts::
     /// types`): its primitive classes, and the object bit where objects or
-    /// functions flow in; none where an unknown value may.
+    /// functions flow in. A field that may hold an unknown value has no claim,
+    /// nor has one that is only seen null or undefined. The latter is usually
+    /// written by code that the analysis can't connect to the class, and the
+    /// first such store would clear TYPES for all of the object's fields. An object
+    /// field that also gets a value without any evidence may be null or undefined.
     fn class_view_types(&self, c: ClassId, name: NameId) -> Option<Claim> {
         let cell = self
             .engine
@@ -2976,11 +2998,15 @@ impl Solver<'_> {
             return None;
         }
         let objects = !matches!(ts.obj, ObjType::Empty) || !ts.fns.is_empty();
-        if ts.prims.is_empty() && !objects {
+        if ts.prims.subset_of(PRIM_NULL | PRIM_UNDEFINED) && !objects {
             return None;
         }
         let obj_bit = if objects { Claim::OBJECT.bits() } else { 0 };
-        Some(Claim::from_bits(ts.prims.bits() | obj_bit))
+        let mut prims = ts.prims;
+        if objects && self.unresolved_fields.contains(&(c, name)) {
+            prims |= PRIM_NULL | PRIM_UNDEFINED;
+        }
+        Some(Claim::from_bits(prims.bits() | obj_bit))
     }
 
     fn class_view_prims(&self, c: ClassId, name: NameId) -> Option<Prims> {
@@ -3045,7 +3071,21 @@ impl Solver<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::engine::{CKey, CellKey, ConId, Constraint};
+    use super::super::types::{TypeSet, CTX0};
     use super::*;
+    use crate::ids::VarId;
+    use crate::source::Source;
+
+    fn empty_source() -> Source {
+        Source {
+            objects: Vec::new(),
+            global_object: None,
+            selfhosted: Vec::new(),
+            host: None,
+            regex_programs: Vec::new(),
+        }
+    }
 
     /// The brand of a class with private methods comes before the fields of its
     /// initializers, and the fields of a parent class come before both.
@@ -3065,5 +3105,30 @@ mod tests {
         let calls = HashMap::default();
         let row = CtorRowExpander::new(&events, &targets, &calls, false).expand(ctor);
         assert_eq!(row, [up, brand, field, own]);
+    }
+
+    /// A field that gets an object and, in a script that is called, a value without
+    /// evidence is claimed to hold null or undefined too. Scripts that aren't called
+    /// don't count.
+    #[test]
+    fn unresolved_values_widen_object_fields() {
+        let (source, gn, opts) = (empty_source(), HashMap::default(), crate::options::Options::default());
+        let mut sv = Solver::new(&source, &gn, &opts, crate::ids::Names::default());
+        let [called, dead] = ["called", "dead"].map(|s| sv.names.intern_str(s));
+        let class = sv.class_for_fn(ScriptId::new(1));
+        let object = TypeSet { obj: ObjType::ClassAny(class), ..Default::default() };
+        let (recv, src) = (CKey::Var(VarId::new(0)), CKey::Var(VarId::new(1)));
+        for (script, name) in [(2, called), (3, dead)].map(|(s, n)| (ScriptId::new(s), n)) {
+            for key in [CellKey::ClassView { class, name }, recv.in_ctx(script, CTX0)] {
+                let cell = sv.engine.cell(key);
+                sv.engine.raise(cell, &object, (ConId(0), CTX0));
+            }
+            sv.engine.add_con(script, Constraint::Write { recv, name, src, pc: Pc::new(0), key: None });
+        }
+        sv.min_actuals.insert((ScriptId::new(2), CTX0), 0);
+        sv.find_unresolved_fields();
+        let nullish = Claim::of_prims(PRIM_NULL | PRIM_UNDEFINED).bits();
+        assert_eq!(sv.class_view_types(class, called), Some(Claim::from_bits(Claim::OBJECT.bits() | nullish)));
+        assert_eq!(sv.class_view_types(class, dead), Some(Claim::OBJECT));
     }
 }

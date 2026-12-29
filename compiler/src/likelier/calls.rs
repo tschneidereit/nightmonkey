@@ -172,6 +172,9 @@ impl Solver<'_> {
             let v = self.engine.read(src, at.user);
             let arg = FormalIndex::new(u32::try_from(i).unwrap());
             self.note_arg_fn(f, arg, &v);
+            if let super::engine::CKey::Arg(from) = *a {
+                self.pass_formal((at.script, from.get()), (f, arg.get()), at.user);
+            }
             let dst = self.engine.cell(CellKey::Arg {
                 script: f,
                 arg,
@@ -187,7 +190,40 @@ impl Solver<'_> {
         let m = self.min_actuals.entry((f, cx)).or_insert(passed);
         *m = (*m).min(passed);
         for i in passed..self.nargs_of(f) {
-            self.omitted_formals.insert((f, i));
+            self.omit_formal(f, i, at.user);
+        }
+    }
+
+    /// Records that a call leaves out formal `i` of script `f`.
+    fn omit_formal(&mut self, f: ScriptId, i: u32, user: (ConId, CtxId)) {
+        self.omitted_formals.insert((f, i));
+        self.store_undefined((f, i), user);
+    }
+
+    /// Adds `undefined` to the fields that get the value of `formal`, also through
+    /// the formals of other scripts that it is passed on as.
+    fn store_undefined(&mut self, formal: (ScriptId, u32), user: (ConId, CtxId)) {
+        let mut todo = vec![formal];
+        while let Some(formal) = todo.pop() {
+            if !self.undefined_formals.insert(formal) {
+                continue;
+            }
+            if let Some(&name) = self.tables.stored_formals.get(&formal) {
+                let cell = self.engine.cell(CellKey::GName(name));
+                self.engine.raise(cell, &TypeSet::prim(crate::opsem::PRIM_UNDEFINED), user);
+            }
+            todo.extend(self.passed_formals.get(&formal).into_iter().flatten());
+        }
+    }
+
+    /// Records that a call passes the formal `from` of its script as the formal `to`.
+    fn pass_formal(&mut self, from: (ScriptId, u32), to: (ScriptId, u32), user: (ConId, CtxId)) {
+        let passed = self.passed_formals.entry(from).or_default();
+        if !passed.contains(&to) {
+            passed.push(to);
+            if self.undefined_formals.contains(&from) {
+                self.store_undefined(to, user);
+            }
         }
     }
 
@@ -344,7 +380,7 @@ impl Solver<'_> {
             let m = self.min_actuals.entry((k, cx)).or_insert(passed);
             *m = (*m).min(passed);
             for i in passed..self.nargs_of(k) {
-                self.omitted_formals.insert((k, i));
+                self.omit_formal(k, i, user);
             }
             let this_ = if this_arg {
                 TypeSet::unresolved()
@@ -1289,3 +1325,35 @@ impl Solver<'_> {
 }
 
 pub type Escaped = HashSet<FnId>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::Source;
+
+    /// A formal that a call leaves out is also `undefined` in the functions that it is
+    /// passed on to, whichever of the two calls is seen first.
+    #[test]
+    fn omitted_formals_are_passed_on() {
+        let source = Source {
+            objects: Vec::new(),
+            global_object: None,
+            selfhosted: Vec::new(),
+            host: None,
+            regex_programs: Vec::new(),
+        };
+        let (gn, opts) = (HashMap::default(), crate::options::Options::default());
+        let mut sv = Solver::new(&source, &gn, &opts, crate::ids::Names::default());
+        let user = (ConId(0), CTX0);
+        let [make, init, ctor] = [1, 2, 3].map(ScriptId::new);
+        let name = sv.names.intern_str("omitted");
+        sv.tables.stored_formals.insert((ctor, 2), name);
+        let prims = |sv: &Solver<'_>| sv.engine.lookup(CellKey::GName(name)).map(|c| sv.engine.ts(c).prims);
+        sv.pass_formal((init, 1), (ctor, 2), user);
+        sv.omit_formal(make, 0, user);
+        assert_eq!(prims(&sv), None);
+        sv.pass_formal((make, 0), (init, 1), user);
+        assert_eq!(prims(&sv), Some(crate::opsem::PRIM_UNDEFINED));
+        assert!(!sv.omitted_formals.contains(&(ctor, 2)));
+    }
+}

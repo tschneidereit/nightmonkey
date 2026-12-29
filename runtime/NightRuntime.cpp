@@ -538,7 +538,18 @@ double night_runtime_math_unary(uint32_t kind, double x) {
 
 double night_runtime_math_pow(double x, double y) { return js::ecmaPow(x, y); }
 
-double night_runtime_fmod(double x, double y) { return js::NumberMod(x, y); }
+double night_runtime_fmod(double x, double y) {
+  // Integers below 2^53 have an exact integer remainder. A zero result of a
+  // negative (or -0) `x` is -0, so only positive `x` takes this path.
+  constexpr double limit = 9007199254740992.0;
+  if (x > 0 && x < limit && y >= 1 && y < limit) {
+    int64_t xi = int64_t(x), yi = int64_t(y);
+    if (double(xi) == x && double(yi) == y) {
+      return double(xi % yi);
+    }
+  }
+  return js::NumberMod(x, y);
+}
 
 // See Night_strlitArrayIterShapeOff and Night_strlitArrayShapeOff.
 static void DisarmArrayIteration(JSContext* cx) {

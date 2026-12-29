@@ -557,13 +557,17 @@ fn main() -> Result<()> {
             // each against its layout's predicted type exactly, as a
             // conforming store would keep the bit.
             let key = env.layout_ctors[lid as usize];
-            let types = env.layout_field_types_tx.get(&key.stamp()).is_some_and(|claims| {
-                    let fields = &env.likely_class_layouts[&key];
-                    claims.values().any(|c| !c.is_none())
-                        && od.properties.iter().zip(fields).all(|(&(_, vid), n)| {
-                            claims.get(n).is_none_or(|&c| c.is_none() || value_conforms(&source, vid, c))
-                        })
-                });
+            let mut types = false;
+            if let Some(claims) = env.layout_field_types_tx.get(&key.stamp()) {
+                types = claims.values().any(|c| !c.is_none());
+                let fields = &env.likely_class_layouts[&key];
+                for (slot, (&(_, vid), n)) in (0..).zip(od.properties.iter().zip(fields)) {
+                    if let Some(&c) = claims.get(n).filter(|c| !c.is_none()) {
+                        let value = addr + night_compiler::wasm::stamp::FIXED_SLOTS_BASE + 8 * slot;
+                        types &= value_conforms(&source, vid, img.read_u32(value + 4)?, c);
+                    }
+                }
+            }
             let types = if types { night_compiler::wasm::stamp::TYPES } else { 0 };
             // CLOSED: its properties are exactly the row's, of a layout that
             // may be.
@@ -803,19 +807,28 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// Whether snapshot value `vid` is of claimed type `c` (its tag; an
-/// object of a typed-array claim must be a typed array of that kind).
+/// Whether snapshot value `vid`, whose high word is `tag`, is of claimed type `c`. An object
+/// conforms to the claim of a typed array if it is a typed array of that kind.
 fn value_conforms(
     source: &night_compiler::source::Source,
     vid: night_compiler::source::SourceObjectId,
+    tag: u32,
     c: night_compiler::facts::Claim,
 ) -> bool {
     use night_compiler::opsem::*;
     use night_compiler::source::{ObjectKind, Primitive, SourceObject};
-    if vid.is_other() {
-        return false;
-    }
+    use night_compiler::wasm::stamp;
     let prim = |p: Prims| p.subset_of(c.prims());
+    // A value that the walker leaves out: a `Map`, `Date` or other object that the
+    // analysis has no model of, a rope, or a bigint.
+    if vid.is_other() {
+        return match tag {
+            stamp::TAG_OBJECT => c.bits() & night_compiler::facts::Claim::OBJECT.bits() != 0 && c.ta_kind().is_none(),
+            stamp::TAG_STRING => prim(PRIM_STRING),
+            stamp::TAG_BIGINT => prim(PRIM_BIGINT),
+            _ => false,
+        };
+    }
     match source.object(vid) {
         SourceObject::Primitive(Primitive::Undefined) => prim(PRIM_UNDEFINED),
         SourceObject::Primitive(Primitive::Null) => prim(PRIM_NULL),

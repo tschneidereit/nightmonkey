@@ -50,8 +50,8 @@ EnterNightStatus NightApplyOrCall(JSContext* cx, const JS::Value& targetv,
                                   uint64_t* rvalOut,
                                   BoundFunctionObject* bound = nullptr);
 
-// `new target(...)` with `this` already created, for a target with a compiled
-// body; otherwise NotEntered. The caller keeps `argv` and `newTarget` rooted.
+// `new target(...)` with `this` already created. Returns `NotEntered` if the
+// target has no compiled body. The caller keeps `argv` and `newTarget` rooted.
 EnterNightStatus NightConstructCompiled(JSContext* cx, HandleFunction target,
                                         HandleValue thisv,
                                         const JS::Value* argv, uint32_t argc,

@@ -356,6 +356,9 @@ impl Ctx<'_, '_> {
         for (&site, &c) in &f.aliased_sites {
             add(site, format!("closure variable claim: {}", claim(c)));
         }
+        for &site in &f.array_recv_sites {
+            add(site, "receiver: an array".into());
+        }
         for &site in &f.concat_sites {
             add(site, "addition: likely a concatenation".into());
         }

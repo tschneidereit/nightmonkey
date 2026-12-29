@@ -23,7 +23,7 @@
 use super::types::{FnId, NameId};
 use crate::ids::ScriptId;
 use crate::opsem::{
-    Prims, TaKind, PRIM_BOOLEAN, PRIM_DOUBLE, PRIM_INT32, PRIM_STRING, PRIM_SYMBOL, PRIM_UNDEFINED,
+    Prims, TaKind, PRIM_BIGINT, PRIM_BOOLEAN, PRIM_DOUBLE, PRIM_INT32, PRIM_STRING, PRIM_SYMBOL, PRIM_UNDEFINED,
 };
 use rustc_hash::FxHashMap as HashMap;
 
@@ -118,6 +118,9 @@ const NATIVE_RESULTS: &[(&str, Prims)] = &[
     ("Number", NUM),
     ("String", PRIM_STRING),
     ("Boolean", PRIM_BOOLEAN),
+    ("BigInt", PRIM_BIGINT),
+    ("asIntN", PRIM_BIGINT),
+    ("asUintN", PRIM_BIGINT),
     ("Symbol", PRIM_SYMBOL),
     ("for", PRIM_SYMBOL),
     // Date called as a function returns a string (construct is handled
@@ -131,17 +134,18 @@ const NATIVE_RESULTS: &[(&str, Prims)] = &[
     ("decodeURIComponent", PRIM_STRING),
     // String.prototype (and statics).
     ("charAt", PRIM_STRING),
-    ("charCodeAt", NUM),
-    ("codePointAt", NUM.or(PRIM_UNDEFINED)),
+    // NaN for an index outside of the string, which is rare.
+    ("charCodeAt", PRIM_INT32),
+    ("codePointAt", PRIM_INT32.or(PRIM_UNDEFINED)),
     ("fromCharCode", PRIM_STRING),
     ("fromCodePoint", PRIM_STRING),
-    ("indexOf", NUM),
-    ("lastIndexOf", NUM),
-    ("search", NUM),
+    ("indexOf", PRIM_INT32),
+    ("lastIndexOf", PRIM_INT32),
+    ("search", PRIM_INT32),
     ("includes", PRIM_BOOLEAN),
     ("startsWith", PRIM_BOOLEAN),
     ("endsWith", PRIM_BOOLEAN),
-    ("localeCompare", NUM),
+    ("localeCompare", PRIM_INT32),
     ("substring", PRIM_STRING),
     ("substr", PRIM_STRING),
     ("toLowerCase", PRIM_STRING),

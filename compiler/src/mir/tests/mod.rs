@@ -1517,3 +1517,17 @@ fn guards_that_never_pass_are_removed() {
     let text = optimized(&src);
     assert!(!text.contains("{undefined,null}"), "{text}");
 }
+
+#[test]
+fn the_check_for_negative_zero_stays_if_a_use_was_folded() {
+    // The difference folds to 0, which leaves the product without a use.
+    let src = with_module(
+        "",
+        "b0(v0: obj{Function(s1)}, v1: val):\n  v2 = const.i32 0\n  v3 = const.i32 -1\n  \
+         i32.mul.ovf v2, v3 -> ok b1(v4: i32[0,0]), fail b2\n\
+         b1(v4: i32[0,0]):\n  v5 = i32.sub.wrap v4, v2\n  v6: val{int32} = box v5\n  return v6\n\
+         b2:\n  exit pc=0 this=v1 args=[] locals=[] rval=v1 stack=[]\n",
+    );
+    let text = optimized(&src);
+    assert!(text.contains("i32.mul.ovf"), "{text}");
+}

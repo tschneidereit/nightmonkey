@@ -25,6 +25,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::accum::{accumulators, int32_demand, Op, StackFlow};
 use crate::bytecode::{BytecodeParser, JSOp, Script};
 use crate::facts::Claim;
 use crate::ids::{ArgIndex, Pc, ScriptId};
@@ -889,100 +890,6 @@ fn build_at<'a>(
     Err("BUG: type fixpoint did not converge".into())
 }
 
-/// A decoded op.
-#[derive(Clone, Copy, Debug)]
-struct Op {
-    pc: Pc,
-    op: JSOp,
-}
-
-/// The `Add`/`Sub` ops whose result is consumed, directly on the operand
-/// stack within its basic block, only by truncating ops (ToInt32 of it)
-/// or by other such adds and subs. A sum of int32s, and of such sums, is
-/// exact as a double well within 2^53, and ToInt32 of it is the sum
-/// modulo 2^32: the int32 wrapping add. (Not `Mul`: a double product can
-/// round, which is what `Math.imul` is for.)
-fn int32_demand(script: &Script, ops: &[Op]) -> std::collections::BTreeSet<Pc> {
-    use std::collections::{BTreeMap, BTreeSet};
-    let leaders = layout::leaders(script);
-    // Per producer pc: its consumers' pcs, or `None` for a use the model
-    // does not follow (a stack shuffle, a block boundary, a second use).
-    let mut consumers: BTreeMap<Pc, Vec<Option<Pc>>> = BTreeMap::new();
-    let mut stack: Vec<Option<Pc>> = vec![];
-    for o in ops {
-        if leaders.contains(&o.pc) {
-            for p in stack.drain(..).flatten() {
-                consumers.entry(p).or_default().push(None);
-            }
-        }
-        let (Some(nuses), ndefs) = (o.op.nuses(), o.op.ndefs()) else {
-            for p in stack.drain(..).flatten() {
-                consumers.entry(p).or_default().push(None);
-            }
-            continue;
-        };
-        let nuses = nuses as usize;
-        let simple = !matches!(
-            o.op,
-            JSOp::Dup | JSOp::Dup2 | JSOp::DupAt | JSOp::Swap | JSOp::Pick | JSOp::Unpick
-        );
-        if stack.len() < nuses {
-            // Entered mid-stack (after a leader): the unknown values below.
-            let missing = nuses - stack.len();
-            stack.splice(0..0, std::iter::repeat_n(None, missing));
-        }
-        for p in stack.drain(stack.len() - nuses..).flatten() {
-            consumers
-                .entry(p)
-                .or_default()
-                .push(if simple { Some(o.pc) } else { None });
-        }
-        for _ in 0..ndefs {
-            stack.push(if ndefs == 1 && simple {
-                Some(o.pc)
-            } else {
-                None
-            });
-        }
-    }
-    for p in stack.drain(..).flatten() {
-        consumers.entry(p).or_default().push(None);
-    }
-    let op_at: BTreeMap<Pc, JSOp> = ops.iter().map(|o| (o.pc, o.op)).collect();
-    let truncating = |op: JSOp| {
-        matches!(
-            op,
-            JSOp::BitOr
-                | JSOp::BitAnd
-                | JSOp::BitXor
-                | JSOp::Lsh
-                | JSOp::Rsh
-                | JSOp::Ursh
-                | JSOp::BitNot
-        )
-    };
-    let mut ok: BTreeSet<Pc> = BTreeSet::new();
-    // Consumers come after producers: walk backward so a consuming add's
-    // verdict is known first.
-    for o in ops.iter().rev() {
-        if !matches!(o.op, JSOp::Add | JSOp::Sub) {
-            continue;
-        }
-        let Some(cs) = consumers.get(&o.pc) else {
-            continue;
-        };
-        let all = !cs.is_empty()
-            && cs.iter().all(|c| match c {
-                Some(c) => truncating(op_at[c]) || ok.contains(c),
-                None => false,
-            });
-        if all {
-            ok.insert(o.pc);
-        }
-    }
-    ok
-}
-
 /// What the runs share: the script's decoded shape.
 /// A callee build's context (`callee_in`): the script, the known closures
 /// its formals receive, and the constructing `this` it receives, if any.
@@ -1063,10 +970,15 @@ struct Shape<'a> {
     /// formals, locals, rval) are live on entry to the op there: read
     /// before they are next written, on some path.
     live: BTreeMap<Pc, Vec<bool>>,
-    /// The `Add`/`Sub` ops whose result only ever reaches ToInt32 (`|`,
-    /// `&`, `^`, shifts, or another such add or sub): their int32 form can
-    /// wrap instead of checking for overflow (§10.6's numeric demand).
+    /// The arithmetic ops whose result only ever reaches ToInt32 (`|`, `&`,
+    /// `^`, shifts, or another such op): their int32 form can wrap instead of
+    /// checking for overflow (§10.6's numeric demand).
     wrap_ok: std::collections::BTreeSet<Pc>,
+    /// Per arithmetic op: the ops in `wrap_ok` that make its operands.
+    wrap_operands: BTreeMap<Pc, [Option<Pc>; 2]>,
+    /// The loop-header slots that are `F64` where they would be `I32`
+    /// ([`accumulators`]).
+    accumulators: std::collections::BTreeSet<(Pc, usize)>,
     /// Per gcthing index naming a fused global: its fuse and literal.
     fused: BTreeMap<u32, crate::wasm::translate::FusedGname>,
     /// Per gcthing index naming a global: the analysis's likely type
@@ -1125,24 +1037,17 @@ impl<'a> Shape<'a> {
         fl: FrameLayout,
         depths: StackDepths,
     ) -> R<Shape<'a>> {
-        let mut ops = vec![];
-        let len = script.bytecode.len();
-        let mut p = script.parser();
-        loop {
-            let pc = Pc::new(u32::try_from(len - p.remaining()).unwrap());
-            let Some(op) = p.next_op() else { break };
-            ops.push(Op { pc, op });
-            let imm = usize::try_from(op.len()).unwrap() - 1;
-            if imm > 0 && p.advance(imm).is_none() {
-                return Err(format!("truncated {op:?} at {pc}"));
-            }
-        }
-        let loops = crate::wasm::translate::scan_loop_intervals(script)
-            .into_iter()
-            .map(|(h, e)| (Pc::new(h), Pc::new(e)))
-            .collect();
+        let ops = crate::accum::decode(script)?;
+        let loops = crate::accum::loops(script);
         let live = layout::frame_liveness(script, fl.nargs, fl.nlocals);
-        let wrap_ok = int32_demand(script, &ops);
+        let flow = StackFlow::of(script, &ops);
+        let wrap_ok = int32_demand(&flow, &ops);
+        let wrap_operands = ops
+            .iter()
+            .filter(|o| matches!(o.op, JSOp::Add | JSOp::Sub | JSOp::Mul))
+            .map(|o| (o.pc, [0, 1].map(|i| flow.operands[&o.pc][i].filter(|p| wrap_ok.contains(p)))))
+            .collect();
+        let accumulators = accumulators(&flow, script, &ops, &loops, fl.nargs).slots;
         Ok(Shape {
             ctx,
             sid,
@@ -1163,6 +1068,8 @@ impl<'a> Shape<'a> {
             loops,
             live,
             wrap_ok,
+            wrap_operands,
+            accumulators,
             fused: BTreeMap::new(),
             gname_types: BTreeMap::new(),
             syn_bids: BTreeMap::new(),
@@ -1249,6 +1156,9 @@ struct Run<'s, 'a> {
     mm: mir::Module,
     blocks: BTreeMap<Pc, mir::Block>,
     preheaders: BTreeMap<Pc, mir::Block>,
+    /// The int32 arithmetic built without a check, because only ToInt32 sees
+    /// its result (`wrap_ok`): the op and its operands.
+    wrapped: BTreeMap<Pc, (ArithOp, [mir::Value; 2])>,
     /// The entry types of every block entered so far this run.
     entry_types: BTreeMap<Pc, Vec<Ty>>,
     /// Edges to blocks not entered yet: a trampoline block per edge, with
@@ -1379,6 +1289,7 @@ impl<'s, 'a> Run<'s, 'a> {
             },
             blocks: BTreeMap::new(),
             preheaders: BTreeMap::new(),
+            wrapped: BTreeMap::new(),
             entry_types: BTreeMap::new(),
             pending: BTreeMap::new(),
             pending_ctors: BTreeMap::new(),
@@ -1557,11 +1468,12 @@ impl<'s, 'a> Run<'s, 'a> {
     /// `recv.length` as a typed op (§7 `length.{string,array}`), pushing
     /// the int32 it is: a proven string's length word; for a receiver the
     /// builder has evidence is an array (a native object its element
-    /// accesses guarded, or an array layout's value class), its elements
+    /// accesses guarded, an array layout's value class, or a site that only
+    /// sees arrays), its elements
     /// header's, guarded to an array and to int32 (a miss exits). False,
     /// with nothing emitted, for anything else (the generic read, whose
     /// lowering tests the same cases at run time).
-    fn length_op(&mut self, recv: Slot) -> bool {
+    fn length_op(&mut self, pc: Pc, recv: Slot) -> bool {
         if let Ty::Val(t) = recv.ty {
             if t.is_nonempty_subset_of(TagSet::STRING) {
                 let s = self.inst(Opcode::Unbox(UnboxKind::Str), vec![recv.v], Some(MType::STR_TOP));
@@ -1570,7 +1482,8 @@ impl<'s, 'a> Run<'s, 'a> {
                 return true;
             }
         }
-        let evidence = recv.ty == Ty::Native;
+        let evidence = recv.ty == Ty::Native
+            || self.s.ctx.facts.array_recv_sites.contains(&self.site(pc));
         if !LENGTH_ARRAY || !evidence || !TagSet::OBJECT.subset_of(recv.ty.tags()) {
             return false;
         }
@@ -2294,6 +2207,32 @@ impl<'s, 'a> Run<'s, 'a> {
         }
         let out = self.sig_result(&Opcode::I32Ovf(op), &[x, y]);
         self.guard(Opcode::I32Ovf(op), vec![x, y], out)
+    }
+
+    /// The exact value of the arithmetic at `p`, computed in doubles, if it was
+    /// built without a check.
+    fn exact(&mut self, p: Option<Pc>) -> Option<Slot> {
+        let p = p?;
+        let &(arith, operands) = self.wrapped.get(&p)?;
+        let below = self.s.wrap_operands[&p];
+        let [x, y] = [0, 1].map(|i| match self.exact(below[i]) {
+            Some(x) => x.v,
+            None => self.inst(Opcode::I32ToF64, vec![operands[i]], Some(MType::F64_TOP)),
+        });
+        let op = match arith {
+            ArithOp::Add => F64Op::Add,
+            ArithOp::Sub => F64Op::Sub,
+            ArithOp::Mul => F64Op::Mul,
+            ArithOp::Rem => unreachable!("`%` is never built without a check here"),
+        };
+        let v = self.inst(Opcode::F64Arith(op), vec![x, y], Some(MType::F64_TOP));
+        Some(Slot { v, ty: Ty::F64 })
+    }
+
+    /// Whether `x` is a constant so large that a product with almost any
+    /// integer leaves int32 (`h * 1103515245`).
+    fn large_factor(&self, x: Slot) -> bool {
+        matches!(self.f.ty(x.v), MType::I32(r) if r.lo == r.hi && r.lo.unsigned_abs() >= 1 << 22)
     }
 
     fn as_i32(&mut self, x: Slot) -> mir::Value {
@@ -3105,11 +3044,12 @@ impl<'s, 'a> Run<'s, 'a> {
     /// guarded here, exiting on a miss, and every slot holding it then
     /// refined) and the raw index. `None` for anything else.
     fn native_elem(&mut self, pc: Pc, recv: Slot, key: Slot) -> Option<(mir::Value, mir::Value)> {
-        // The analysis saw the site read numbers or objects (not a
-        // string's characters), or write, or knows the array's class.
+        // The analysis saw the site read numbers or objects (not a string's
+        // characters), write, or only see arrays.
         let site = self.site(pc);
         let facts = &self.s.ctx.facts;
-        let predicted = facts.elem_write_sites.contains_key(&site)
+        let predicted = facts.array_recv_sites.contains(&site)
+            || facts.elem_write_sites.contains_key(&site)
             || facts.elem_sites.get(&site).is_some_and(|c| {
                 c.is_object() || (!c.prims().is_empty() && c.prims().subset_of(crate::opsem::NUM))
             });
@@ -3500,7 +3440,7 @@ impl<'s, 'a> Run<'s, 'a> {
         // guard proves the class, but an own `length` property or a replaced
         // getter on the prototype may shadow the builtin one.
         if self.mm.atoms[a].chars() == "length".encode_utf16().collect::<Vec<u16>>().as_slice()
-            && self.length_op(recv)
+            && self.length_op(pc, recv)
         {
             return Ok(());
         }
@@ -6543,6 +6483,8 @@ impl<'s, 'a> Run<'s, 'a> {
         let (nargs, nlocals) = (self.s.nargs, self.s.nlocals);
         self.term(Opcode::Exit { pc, nargs, nlocals }, params.clone(), vec![]);
         self.at(o);
+        // The frame holds exact values.
+        self.wrapped.clear();
         let mut vals = self.guard_to(&params, &tys, fail).into_iter();
         self.st = tys
             .iter()
@@ -6812,6 +6754,11 @@ impl<'s, 'a> Run<'s, 'a> {
                 if matches!(*t, Ty::Val(u) if TagSet::OBJECT.subset_of(u)) {
                     *t = n;
                 }
+            }
+        }
+        for (i, t) in tys.iter_mut().enumerate() {
+            if *t == Ty::I32 && self.s.accumulators.contains(&(pc, i)) {
+                *t = Ty::F64;
             }
         }
         // Slots dead here take no param.
@@ -7280,16 +7227,27 @@ impl<'s, 'a> Run<'s, 'a> {
                     Sub => ArithOp::Sub,
                     _ => ArithOp::Mul,
                 };
+                // An operand that wrapped is only right for int32 arithmetic.
+                let (a, b) = match (a.ty.num(), b.ty.num()) {
+                    (Some(Num::I32), Some(Num::I32)) => (a, b),
+                    _ => {
+                        let [pa, pb] = self.s.wrap_operands[&pc];
+                        (self.exact(pa).unwrap_or(a), self.exact(pb).unwrap_or(b))
+                    }
+                };
                 match (a.ty.num(), b.ty.num()) {
                     (Some(Num::I32), Some(Num::I32))
-                        if arith != ArithOp::Mul && self.s.wrap_ok.contains(&pc) =>
+                        if self.s.wrap_ok.contains(&pc) =>
                     {
                         // Only ToInt32 of the result is ever observed.
                         let (x, y) = (self.as_i32(a), self.as_i32(b));
+                        self.wrapped.insert(pc, (arith, [x, y]));
                         let r = self.inst(Opcode::I32Wrap(arith), vec![x, y], Some(MType::I32_TOP));
                         self.push(r, Ty::I32);
                     }
-                    (Some(Num::I32), Some(Num::I32)) => {
+                    (Some(Num::I32), Some(Num::I32))
+                        if arith != ArithOp::Mul || !(self.large_factor(a) || self.large_factor(b)) =>
+                    {
                         let (x, y) = (self.as_i32(a), self.as_i32(b));
                         let r = self.int_arith(arith, x, y);
                         self.push(r, Ty::I32);
@@ -7305,8 +7263,10 @@ impl<'s, 'a> Run<'s, 'a> {
                         let r = self.inst(Opcode::F64Arith(fop), vec![x, y], Some(MType::F64_TOP));
                         self.push(r, Ty::F64);
                     }
+                    _ if op == Sub && self.f64_or_prim(F64Op::Sub, JsBinop::Sub, a, b) => {}
+                    _ if op == Mul && self.f64_or_prim(F64Op::Mul, JsBinop::Mul, a, b) => {}
                     _ => {
-                        let (x, y) = (self.boxed(a), self.boxed(b));
+                        let (x, y) = (self.boxed_any_num(a), self.boxed_any_num(b));
                         // Neither operand a BigInt or an object (whose
                         // valueOf might give one): a Number, or a TypeError.
                         // For `+`, neither a string or an object either (no
@@ -7339,7 +7299,7 @@ impl<'s, 'a> Run<'s, 'a> {
                         Some(MType::F64_TOP),
                     );
                     self.push(r, Ty::F64);
-                } else {
+                } else if !self.f64_or_prim(F64Op::Div, JsBinop::Div, a, b) {
                     self.js_binop(JsBinop::Div, a, b);
                 }
             }
@@ -9291,6 +9251,47 @@ impl<'s, 'a> Run<'s, 'a> {
             op => return Err(format!("{op:?}")),
         }
         Ok(())
+    }
+
+    /// `a - b`, `a * b` or `a / b`, where one operand is a double and the
+    /// other is not known to be a number: the double op if it is one, else the
+    /// primitive op. The result is a number in both cases, since a double
+    /// operand rules out a BigInt result. Returns false, without building
+    /// anything, for other operands.
+    fn f64_or_prim(&mut self, op: F64Op, k: JsBinop, a: Slot, b: Slot) -> bool {
+        let other = match (a.ty, b.ty) {
+            (Ty::F64, Ty::Val(t)) if !t.intersect(TagSet::NUMBER).is_empty() => b,
+            (Ty::Val(t), Ty::F64) if !t.intersect(TagSet::NUMBER).is_empty() => a,
+            _ => return false,
+        };
+        let js = Opcode::JsBinop(k);
+        if !PRIM_OPS || mir::ops::PrimOp::of(&js).is_none() {
+            return false;
+        }
+        let (num, slow, join) = (self.new_block(), self.new_block(), self.new_block());
+        let u = self.f.add_param(num, MType::F64_TOP);
+        let r = self.f.add_param(join, MType::F64_TOP);
+        let to = |block, v| Edge {
+            block,
+            args: vec![v],
+        };
+        self.term(
+            Opcode::GuardUnbox(UnboxKind::F64Num),
+            vec![other.v],
+            vec![to(num, EdgeArg::Out(0)), Self::goto(slow)],
+        );
+        self.at(num);
+        let (x, y) = if a.ty == Ty::F64 { (a.v, u) } else { (u, b.v) };
+        let v = self.inst(Opcode::F64Arith(op), vec![x, y], Some(MType::F64_TOP));
+        self.term(Opcode::Jump, vec![], vec![to(join, EdgeArg::Value(v))]);
+        self.at(slow);
+        let (x, y) = (self.boxed_any_num(a), self.boxed_any_num(b));
+        let v = self.prim_or_js(js, vec![x, y], MType::val(TagSet::NUMBER));
+        let v = self.inst(Opcode::Unbox(UnboxKind::F64Num), vec![v], Some(MType::F64_TOP));
+        self.term(Opcode::Jump, vec![], vec![to(join, EdgeArg::Value(v))]);
+        self.at(join);
+        self.push(r, Ty::F64);
+        true
     }
 
     fn js_binop(&mut self, k: JsBinop, a: Slot, b: Slot) {

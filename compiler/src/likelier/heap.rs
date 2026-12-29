@@ -111,6 +111,8 @@ pub struct Abstraction {
     /// merge into a region that keeps its element view, an array and a
     /// non-array collapse to AnyObject) and the array-claim emission.
     pub is_array: bool,
+    /// Of an array, whether it was made by `Array(n)` and may have holes.
+    pub is_sized: bool,
     /// Whether this abstraction is a keyed collection (`AllocKind::
     /// Collection`), whose `add`/`set`/`get` move values through its
     /// `ELEMS` cell.
@@ -148,6 +150,8 @@ pub struct ClassInfo {
     /// Site classes only: whether the allocation makes a JS Array. See
     /// [`Abstraction::is_array`].
     pub is_array: bool,
+    /// Site classes only: [`Abstraction::is_sized`].
+    pub is_sized: bool,
     /// Site classes only: [`Abstraction::is_coll`].
     pub is_coll: bool,
     /// Site classes only: [`Abstraction::is_map`].
@@ -617,6 +621,7 @@ impl Solver<'_> {
             proto_of: None,
             ta_kind: None,
             is_array: false,
+            is_sized: false,
             is_coll: false,
             is_map: false,
             seeded: false,
@@ -742,6 +747,7 @@ impl Solver<'_> {
             sources: Vec::new(),
             ta_kind: None,
             is_array: false,
+            is_sized: false,
             is_coll: false,
             is_map: false,
         });
@@ -1799,6 +1805,14 @@ impl Solver<'_> {
                     AllocKind::Snapshot(oid) => self.intern_snap(oid),
                     AllocKind::Plain => self.intern_alloc(sid, pc, ctx, None, false, None),
                     AllocKind::Array => self.intern_alloc(sid, pc, ctx, None, true, None),
+                    AllocKind::SizedArray => {
+                        let a = self.intern_alloc(sid, pc, ctx, None, true, None);
+                        self.heap[a].is_sized = true;
+                        if let Some(c) = self.heap[a].class {
+                            self.heap[c].is_sized = true;
+                        }
+                        a
+                    }
                     AllocKind::TypedArray(k) => {
                         self.intern_alloc(sid, pc, ctx, None, false, Some(k))
                     }
@@ -1833,6 +1847,21 @@ impl Solver<'_> {
                         let mut out = TypeSet::default();
                         let _ = self.read_into(&rts, elems, false, user, &mut out);
                         self.engine.raise(d, &out, user);
+                    }
+                    return true;
+                }
+                if kind == ElemBuiltinKind::Hole {
+                    let sized = match rts.obj {
+                        ObjType::One(a) => self.heap[a].is_sized,
+                        ObjType::ClassAny(c) | ObjType::AnyOf(c) => self.heap[c].is_sized,
+                        _ => false,
+                    };
+                    if sized && self.is_array_recv(&rts) {
+                        let mut out = TypeSet::default();
+                        let _ = self.read_into(&rts, elems, false, user, &mut out);
+                        if out.obj != ObjType::Empty {
+                            self.engine.raise(d, &TypeSet::prim(PRIM_UNDEFINED), user);
+                        }
                     }
                     return true;
                 }
@@ -1943,6 +1972,9 @@ impl Solver<'_> {
                 let id = self.scripted_native_id(NativeKind::NumberMethod, name, &path);
                 out.fns.insert(id, &mut self.engine.sink.dropped_fns);
             }
+        }
+        if rts.prims.intersects(PRIM_STRING) && name == self.names_of.length {
+            out.join_from(&TypeSet::prim(PRIM_INT32), &self.engine.abs_labels, &mut self.engine.sink);
         }
         if rts.fns.is_multi() {
             // A lost-identity fn receiver: the property value is unknown,
@@ -2559,6 +2591,55 @@ impl Solver<'_> {
             }
             self.site_recv_class.insert(site, agreed);
         }
+    }
+
+    /// The element accesses and `length` reads whose receiver is an array in
+    /// the final state of every live context that resolves it, and in at least
+    /// one. The arrays may be of unrelated classes.
+    pub(super) fn array_recv_sites(&mut self) -> rustc_hash::FxHashSet<Site> {
+        let mut accesses = vec![];
+        for (&sid, cons) in &self.engine.script_cons {
+            for &c in cons {
+                let (recv, pc) = match &self.engine.cons[c.0 as usize] {
+                    Constraint::Read { recv, name, pc, .. }
+                        if *name == self.names_of.elems || *name == self.names_of.length =>
+                    {
+                        (*recv, *pc)
+                    }
+                    Constraint::Write { recv, name, pc, .. } if *name == self.names_of.elems => (*recv, *pc),
+                    _ => continue,
+                };
+                accesses.push((sid, recv, pc));
+            }
+        }
+        let mut sites = rustc_hash::FxHashSet::default();
+        for (sid, recv, pc) in accesses {
+            let ctxs = self.engine.live_ctxs.get(&sid).cloned().unwrap_or_default();
+            let mut any = false;
+            let all = ctxs.iter().all(|&ctx| {
+                let id = self.engine.resolve(sid, ctx, recv);
+                let ts = self.engine.ts(id);
+                if ts.is_empty() || Self::unresolved_recv(ts) {
+                    return true;
+                }
+                let class = match ts.obj {
+                    ObjType::Empty => None,
+                    ObjType::One(a) => self.heap[a].class,
+                    ObjType::ClassAny(c) => Some(c),
+                    ObjType::AnyOf(r) => Some(self.engine.region_root(r)),
+                    ObjType::AnyObject => return false,
+                };
+                let array = class.is_some_and(|c| self.heap[c].is_array && self.heap[c].ta_kind.is_none());
+                any |= array;
+                (array || ts.obj == ObjType::Empty)
+                    && ts.fns.is_empty()
+                    && ts.prims.subset_of(PRIM_UNDEFINED | PRIM_NULL)
+            });
+            if any && all {
+                sites.insert(Site::new(sid, pc));
+            }
+        }
+        sites
     }
 
     /// The `+` sites that likely concatenate strings, from the final states of

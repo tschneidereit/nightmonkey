@@ -135,6 +135,12 @@ pub struct Solver<'a> {
     pub args_escaped: rustc_hash::FxHashSet<ScriptId>,
     /// Formals some analyzed call leaves out (`facts::omitted_formals`).
     pub omitted_formals: rustc_hash::FxHashSet<(ScriptId, u32)>,
+    /// The fields of classes that get a value without any evidence.
+    pub unresolved_fields: rustc_hash::FxHashSet<(types::ClassId, crate::ids::NameId)>,
+    /// The formals that a call leaves out, and those that get one of them.
+    pub undefined_formals: rustc_hash::FxHashSet<(ScriptId, u32)>,
+    /// Formals that calls pass on to other calls: (caller, formal) -> (callee, formal).
+    pub passed_formals: HashMap<(ScriptId, u32), Vec<(ScriptId, u32)>>,
     /// The fewest actuals any analyzed call passes each script, per
     /// context it enters.
     pub min_actuals: HashMap<(ScriptId, types::CtxId), u32>,
@@ -302,14 +308,16 @@ pub struct Solver<'a> {
 }
 
 /// The property names the analysis reasons about by identity rather than
-/// by evidence: the reserved element name, `prototype` (a class bridge,
-/// never value flow), and the `Object.defineProperty` trio.
+/// by evidence: the reserved element name, `length` (an array's),
+/// `prototype` (a class bridge, never value flow), and the
+/// `Object.defineProperty` trio.
 pub struct WellKnown {
     pub elems: NameId,
     pub prototype: NameId,
     pub get: NameId,
     pub set: NameId,
     pub define_property: NameId,
+    pub length: NameId,
 }
 
 impl<'a> Solver<'a> {
@@ -325,6 +333,7 @@ impl<'a> Solver<'a> {
             get: names.intern_str("get"),
             set: names.intern_str("set"),
             define_property: names.intern_str("defineProperty"),
+            length: names.intern_str("length"),
         };
         let private_names = privates::collect(source, &mut names);
         let mut engine = Engine::default();
@@ -348,6 +357,9 @@ impl<'a> Solver<'a> {
             escaped: calls::Escaped::default(),
             args_escaped: rustc_hash::FxHashSet::default(),
             omitted_formals: Default::default(),
+            undefined_formals: Default::default(),
+            passed_formals: HashMap::default(),
+            unresolved_fields: Default::default(),
             min_actuals: HashMap::default(),
             arg_forwards: Default::default(),
             site_recv: HashMap::default(),

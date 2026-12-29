@@ -989,6 +989,10 @@ abstractly, with the operand stack and locals as SSA values.
 - **Guard-at-defs for tags.** Formals, and the results of generic reads
   and calls, are guarded to the analysis's claim. A failing result
   exits at the *next* pc with the unguarded value on the stack.
+- **Accumulators.** The analysis takes arithmetic on int32s for an int32,
+  except where a value accumulates in a loop, a property or a global
+  (`accum::accumulating_values`), which often leaves int32. Those are numbers
+  with a double history.
 - **Int-first speculation.** A number claim without a double history is
   int32 for formals, elements, names and closure variables
   (`SPECULATE_INT_FIRST`). Fields and call results are not: their claims
@@ -1235,16 +1239,21 @@ escape and loop-carried caching, they are described in
   wrong: it is the loop counter's start value, and every onramp would
   fail.
 - **Truncation demand.** `trunc_demand` rewrites `.ovf` to `.wrap` where
-  only ToInt32 sees the result. A bound on the exact sum's magnitude
-  keeps it under 2^53, so ToInt32 of the double sum is the wrapping sum.
-  A product is unchecked only where its range fits int32 (its -0 is 0
-  there).
+  only ToInt32 sees the result (a product's -0 is 0 there). A bound on the
+  exact result's magnitude keeps it under 2^53, so ToInt32 of the double
+  result is the wrapping result. A check that narrows the range of a result is
+  kept, since something may already rely on that range. Within an expression,
+  the builder omits the check from the start (`accum::int32_demand`).
 - **Exits recompute wrapped values.** An exit needs a value exactly, so
   `recover_at_exits` replaces a wrapped operand by its exact value,
   recomputed in doubles just before the exit. `trunc_demand` can then
   ignore exits that can be served this way.
 - **Representation selection** is the builder's entry-type fixpoint: an
-  int32 local stays an `I32` block param.
+  int32 local stays an `I32` block param. There are two exceptions, since
+  leaving int32 exits, and the onramp of an int32 loop param refuses a
+  double. A local that a loop multiplies, or adds unbounded values to, is an
+  `F64` param of that loop (`accum::accumulators`), unless the loop uses it as
+  an int32. A product with a constant of at least 2^22 is computed in doubles.
 
 ## 11. v1 scope
 
