@@ -418,6 +418,81 @@ pub fn successors(script: &Script) -> BTreeMap<Pc, (JSOp, Vec<Pc>)> {
         .collect()
 }
 
+/// The `GetElem`s with a variable index whose value the ops that follow in the
+/// block first test in a way that tells `undefined` apart: compare it with that,
+/// branch on it or take its type, also after storing it in locals. Such code
+/// often reads past the end of an array on purpose.
+pub fn tested_elems(script: &Script) -> std::collections::BTreeSet<Pc> {
+    use JSOp::*;
+    let ops = script.parser().visit(Collect { ops: vec![] }).ops;
+    let targets: std::collections::BTreeSet<Pc> = ops.iter().flat_map(|o| o.targets.iter().copied()).collect();
+    let bytes = |o: &OpInfo| {
+        let pc = usize::try_from(o.pc.get()).unwrap();
+        &script.bytecode[pc + 1..pc + usize::try_from(o.len).unwrap()]
+    };
+    let is_tested = |at: usize| {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Operand {
+            Element,
+            Undefined,
+            Null,
+            Other,
+        }
+        let mut stack = vec![Operand::Element];
+        // The locals that hold the element.
+        let mut locals: Vec<&[u8]> = vec![];
+        for o in ops[at + 1..].iter().take(16) {
+            if targets.contains(&o.pc) {
+                return false;
+            }
+            match o.op {
+                Undefined => stack.push(Operand::Undefined),
+                Null => stack.push(Operand::Null),
+                True | False | Zero | One | Int8 | Uint16 | Uint24 | Int32 | Double | String | GetArg => {
+                    stack.push(Operand::Other);
+                }
+                GetLocal if locals.contains(&bytes(o)) => stack.push(Operand::Element),
+                GetLocal => stack.push(Operand::Other),
+                Dup => {
+                    let Some(&top) = stack.last() else { return false };
+                    stack.push(top);
+                }
+                Pop => {
+                    stack.pop();
+                }
+                SetLocal | InitLexical => {
+                    let Some(&top) = stack.last() else { return false };
+                    locals.retain(|l| *l != bytes(o));
+                    if top == Operand::Element {
+                        locals.push(bytes(o));
+                    }
+                }
+                StrictEq | StrictNe | Eq | Ne => {
+                    let (Some(b), Some(a)) = (stack.pop(), stack.pop()) else { return false };
+                    let other = match (a, b) {
+                        (Operand::Element, x) | (x, Operand::Element) => x,
+                        _ => {
+                            stack.push(Operand::Other);
+                            continue;
+                        }
+                    };
+                    let loose = matches!(o.op, Eq | Ne);
+                    return other == Operand::Undefined || (loose && other == Operand::Null);
+                }
+                Typeof | TypeofExpr | TypeofEq | Not | IsNullOrUndefined | JumpIfFalse | JumpIfTrue | And | Or
+                | Coalesce => return stack.last() == Some(&Operand::Element),
+                _ => return false,
+            }
+        }
+        false
+    };
+    let is_constant = |op| matches!(op, Zero | One | Int8 | Uint16 | Uint24 | Int32 | String);
+    (1..ops.len())
+        .filter(|&i| ops[i].op == GetElem && !is_constant(ops[i - 1].op) && is_tested(i))
+        .map(|i| ops[i].pc)
+        .collect()
+}
+
 /// The pcs that start a basic block: pc 0, every branch target, every
 /// catch/finally handler, and the fall-through of every op that branches.
 /// Computed over all ops, reachable or not.

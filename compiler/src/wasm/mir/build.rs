@@ -23,7 +23,7 @@
 //! resume rule), and every throwing op's `err` edge goes to its pc's throw
 //! block (§5.3). Both are shared per pc and carry the whole frame, boxed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::bytecode::{BytecodeParser, JSOp, Script};
 use crate::facts::Claim;
@@ -950,6 +950,8 @@ struct Shape<'a> {
     depths: StackDepths,
     ops: Vec<Op>,
     leaders: std::collections::BTreeSet<Pc>,
+    /// The element reads whose value is tested (`layout::tested_elems`).
+    tested_elems: BTreeSet<Pc>,
     /// Loop intervals `[header, end)`.
     loops: BTreeMap<Pc, Pc>,
     /// Per pc, which of the frame's first `frame_len` slots (`this`,
@@ -1041,6 +1043,7 @@ impl<'a> Shape<'a> {
             depths,
             ops,
             leaders: layout::leaders(script),
+            tested_elems: layout::tested_elems(script),
             loops,
             live,
             wrap_ok,
@@ -2161,6 +2164,30 @@ impl<'s, 'a> Run<'s, 'a> {
             self.push(p, ty);
             return;
         }
+        self.guard_top(op, ty, next);
+    }
+
+    /// `guard_result` for an element that the program tests: `undefined` passes
+    /// too.
+    fn guard_tested(&mut self, claim: crate::facts::Claim, next: Pc) {
+        if claim.is_none() || claim.is_object() || claim.prims().is_empty() {
+            return;
+        }
+        let tags = match num_claim_ty(claim, true) {
+            Some(Ty::I32) => TagSet::INT32,
+            Some(Ty::F64) => TagSet::NUMBER,
+            _ => return,
+        };
+        let tags = tags.union(TagSet::prims(PRIM_UNDEFINED));
+        if matches!(self.top().ty, Ty::Val(t) if !t.is_nonempty_subset_of(tags)) {
+            self.guard_top(Opcode::GuardTags(tags), Ty::Val(tags), next);
+        }
+    }
+
+    /// Replace the boxed top of the stack by the output of guard `op`. On failure,
+    /// exit to `next`, before which the value was pushed.
+    fn guard_top(&mut self, op: Opcode, ty: Ty, next: Pc) {
+        let x = self.top();
         let depth = self.st.len() - self.frame_len();
         if self.s.depths.at(next) != Some(u32::try_from(depth).unwrap()) {
             return;
@@ -6901,8 +6928,12 @@ impl<'s, 'a> Run<'s, 'a> {
                 };
                 self.ta_poly_site = false;
                 self.push(r, Ty::Val(TagSet::ALL));
-                let claim = self.s.ctx.facts.elem_sites.get(&self.site(pc)).copied();
-                self.guard_result(claim.unwrap_or_default(), pc + op.len(), true);
+                let claim = self.s.ctx.facts.elem_sites.get(&self.site(pc)).copied().unwrap_or_default();
+                if self.s.tested_elems.contains(&pc) {
+                    self.guard_tested(claim, pc + op.len());
+                } else {
+                    self.guard_result(claim, pc + op.len(), true);
+                }
             }
             SetElem | StrictSetElem
                 if CONST_KEY_PROPS

@@ -456,8 +456,8 @@ pub fn build_ic_set_cold_helper(m: &mut Module, mem: waffle::Memory, mega_set_ba
 /// JSString* address, always even, so the forced low bit can never collide
 /// with a property row's small-integer atomId (the C++ fill also refuses
 /// the ambiguous range outright). Interning makes pointer equality the
-/// exact key; a non-atom string never matches a row and takes the generic
-/// helper, which is semantically its path anyway. Both are pure leaves --
+/// exact key. The get probe looks up the atom of another string in the
+/// key-atom rows, which the runtime fills. Both are pure leaves --
 /// no GC, no engine crossing -- so a hit costs a fact (the value comes back
 /// claim-free), never the track.
 ///
@@ -470,7 +470,12 @@ pub fn build_elem_mega_helpers(
     mem: waffle::Memory,
     mega_get_base: u32,
     mega_set_base: u32,
+    strlit_slot: u32,
 ) -> (Func, Func) {
+    use crate::region_shape::{
+        ELEM_ADD_ROWS, ELEM_ADD_ROW_BYTES, KEY_ATOM_ROWS, KEY_ATOM_ROW_BYTES, STRLIT_ELEM_ADD_OFF,
+    };
+    use crate::wasm::mir::abi::{STRING_ATOM_BIT, STRING_FLAGS_OFFSET};
     use crate::wasm::translate::{RawEmit, MEGA_GET_ENTRY_BYTES, MEGA_GET_SIZE};
     use waffle::{FuncDecl, SignatureData};
     const MEGA_GET_HOLDERPTR: u32 = 8;
@@ -491,7 +496,43 @@ pub fn build_elem_mega_helpers(
         let magic = e.i64c(TAG_MAGIC << 32);
         e.ret(vec![magic]);
         e.cur = probe_blk;
-        let keyptr = e.un(Operator::I32WrapI64, key_boxed, Type::I32);
+        let strptr = e.un(Operator::I32WrapI64, key_boxed, Type::I32);
+        let (atom_blk, other_blk) = (e.body.add_block(), e.body.add_block());
+        let keyptr = e.body.add_blockparam(atom_blk, Type::I32);
+        let flags = e.ld32(strptr, STRING_FLAGS_OFFSET);
+        let bit = e.i32c(STRING_ATOM_BIT);
+        let is_atom = e.bin(Operator::I32And, flags, bit, Type::I32);
+        e.body.set_terminator(
+            e.cur,
+            waffle::Terminator::CondBr {
+                cond: is_atom,
+                if_true: waffle::BlockTarget { block: atom_blk, args: vec![strptr] },
+                if_false: waffle::BlockTarget { block: other_blk, args: vec![] },
+            },
+        );
+        e.cur = other_blk;
+        let ta = e.i32c(strlit_slot);
+        let tables = e.ld32(ta, STRLIT_ELEM_ADD_OFF);
+        let four = e.i32c(4);
+        let sh = e.bin(Operator::I32ShrU, strptr, four, Type::I32);
+        let mask = e.i32c(KEY_ATOM_ROWS - 1);
+        let idx = e.bin(Operator::I32And, sh, mask, Type::I32);
+        let stride = e.i32c(KEY_ATOM_ROW_BYTES);
+        let off = e.bin(Operator::I32Mul, idx, stride, Type::I32);
+        let row = e.bin(Operator::I32Add, tables, off, Type::I32);
+        let rows_off = ELEM_ADD_ROWS * ELEM_ADD_ROW_BYTES;
+        let row_str = e.ld32(row, rows_off);
+        let row_atom = e.ld32(row, rows_off + 4);
+        let known = e.bin(Operator::I32Eq, row_str, strptr, Type::I32);
+        e.body.set_terminator(
+            e.cur,
+            waffle::Terminator::CondBr {
+                cond: known,
+                if_true: waffle::BlockTarget { block: atom_blk, args: vec![row_atom] },
+                if_false: waffle::BlockTarget { block: miss, args: vec![] },
+            },
+        );
+        e.cur = atom_blk;
         let one = e.i32c(1);
         let ekey = e.bin(Operator::I32Or, keyptr, one, Type::I32);
         let shape = e.ld32(objptr, SHAPE_OFFSET);

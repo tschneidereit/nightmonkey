@@ -309,7 +309,7 @@ pub fn build_inprocess_batch(
         super::build_elem_append_helper(&mut m, mem, env.append_cache_base, opts.instrument.guards);
     let ic_set_cold = super::build_ic_set_cold_helper(&mut m, mem, env.mega_set_base);
     let (elem_mega_get, elem_mega_set_probe) =
-        super::build_elem_mega_helpers(&mut m, mem, env.mega_get_base, env.mega_set_base);
+        super::build_elem_mega_helpers(&mut m, mem, env.mega_get_base, env.mega_set_base, env.strlit_slot);
     if direct_call_stub.index() != n_imports
         || elem_append_check.index() != n_imports + 5
         || ic_set_cold.index() != n_imports + 6

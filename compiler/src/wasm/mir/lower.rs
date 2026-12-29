@@ -71,7 +71,7 @@ use crate::wasm::mir::abi::{
     LAMBDA_CELL_GEN, LAMBDA_CELL_TEMPLATE,
     BINOP_BITAND, BINOP_BITNOT, BINOP_BITOR, BINOP_BITXOR, BINOP_DEC, BINOP_DIV, BINOP_INC,
     BINOP_LSH, BINOP_MOD, BINOP_MUL, BINOP_RSH, BINOP_SUB, BINOP_URSH, CLASS_WORD_SHALLOW,
-    CLASS_WORD_CLOSED, CLASS_WORD_SENTINEL, CLASS_WORD_SLOTS, SHAPE_SMALL_SLOTSPAN_MASK_BITS,
+    CLASS_WORD_ADV_INELIGIBLE, CLASS_WORD_CLOSED, CLASS_WORD_SENTINEL, CLASS_WORD_SLOTS, SHAPE_SMALL_SLOTSPAN_MASK_BITS,
     SHAPE_PERMUTED_SLOTS_BIT, SHAPE_SMALL_SLOTSPAN_SHIFT, TA_DATA_PAYLOAD_OFFSET, TA_LENGTH_PAYLOAD_OFFSET, ELEMENTS_LENGTH_BACK,
     ELEMENTS_CAPACITY_BACK, ELEMENTS_PUSH_BAIL_MASK, ELEMENTS_HEADER_BYTES, ALLOC_CELL_ADDR_PLACEHOLDER,
     STRING_LENGTH_OFFSET, STRING_FLAGS_OFFSET, STRING_CHARS_OFFSET, STRING_LINEAR_BIT,
@@ -79,7 +79,7 @@ use crate::wasm::mir::abi::{
     FAT_INLINE_MAX_TWO_BYTE, JSCLASS_COPS_OFFSET, JSCLASS_EMULATES_UNDEFINED, JSCLASS_FLAGS_OFFSET,
     JSCLASS_IS_PROXY, JSCLASSOPS_CALL_OFFSET, ROPE_BYTES, ROPE_LEFT_OFFSET, ROPE_RIGHT_OFFSET, CALL_CELL_ADDR_PLACEHOLDER, CALL_CELL_FUNCIDX,
     CALL_CELL_SCRIPT, EARLY_KEY_MAX, EARLY_KEY_SHIFT, IC_SET_ABSSLOT,
-    IC_SET_RECVSHAPE, IC_SET_SLOTENC, IC_TRANS_ABSSLOT, IC_TRANS_NEWSHAPE,
+    IC_SET_RECVSHAPE, IC_SET_SLOTENC, IC_TRANS_ABSSLOT, IC_TRANS_INIT_WORD, IC_TRANS_NEWSHAPE,
     IC_TRANS_OLDSHAPE, IC_TRANS_PROTO0, IC_TRANS_PROTO_HOPS, IC_TRANS_PROTO_ROW_BYTES,
     IC_TRANS_ROW_OFF, IC_TRANS_SLOTOFF, BASESHAPE_PROTO_OFFSET, IOF_CELL_ADDR_PLACEHOLDER,
     IOF_CELL_GEN, IOF_CELL_SLOTENC, CONSTRUCT_CELL_ADDR_PLACEHOLDER, CONSTRUCT_CELL_CTORSHAPE,
@@ -645,6 +645,10 @@ enum Loc {
     /// Only in its home slot.
     Slot,
 }
+
+/// The predicted (layout, offset) pairs of a name for which they aren't known:
+/// no object has the layout 0.
+pub(super) const UNKNOWN_ADD_PREDS: &[(u32, u32)] = &[(0, 0)];
 
 /// Per-script lowering choices besides the function itself.
 #[derive(Clone, Default)]
@@ -4429,7 +4433,18 @@ impl<'a> Lower<'a> {
                         let av = self.i32c(attrs);
                         (h.init_elem, vec![a[0], a[1], a[2], av])
                     }
-                    RtOp::ToPropertyKey => (h.to_property_key, vec![a[0]]),
+                    RtOp::ToPropertyKey => {
+                        // An int32 is its own key.
+                        let tag = self.tag_of(a[0]);
+                        let i = self.tag_is(tag, TAG_INT32 as u32);
+                        let (hit, miss) = (self.body.add_block(), self.body.add_block());
+                        self.cond_br(i, Self::to(hit), Self::to(miss));
+                        self.cur = hit;
+                        let t = self.edge(inst, 0, &[a[0]])?;
+                        self.terminate(Terminator::Br { target: t });
+                        self.cur = miss;
+                        (h.to_property_key, vec![a[0]])
+                    }
                     RtOp::RegExp(idx) => {
                         let script = self.script_ptr();
                         let iv = self.i32c(idx);
@@ -6938,10 +6953,25 @@ impl<'a> Lower<'a> {
         let (trans, slow) = (self.body.add_block(), self.body.add_block());
         self.set_ic_ways(inst, at, recv, val, way, trans, slow)?;
         self.cur = trans;
+        // The site's transition, or, for a receiver of another shape, the one
+        // in the element-add table, whose rows the runtime also fills for
+        // named adds at sites with several shapes.
+        self.check_recv_object(inst, recv, slow);
+        let obj = self.un(Operator::I32WrapI64, recv, Type::I32);
+        let shape = self.load_i32(obj, SHAPE_OFFSET);
         let row = self.add_off(way, IC_TRANS_ROW_OFF);
+        let old = self.load_i32(row, IC_TRANS_OLDSHAPE);
+        let own = self.bin(Operator::I32Eq, old, shape, Type::I32);
+        let (replay, probe) = (self.body.add_block(), self.body.add_block());
+        let r = self.body.add_blockparam(replay, Type::I32);
+        self.cond_br(own, BlockTarget { block: replay, args: vec![row] }, Self::to(probe));
+        self.cur = probe;
+        let row = self.add_row(shape, at, slow);
+        self.terminate(Terminator::Br { target: BlockTarget { block: replay, args: vec![row] } });
+        self.cur = replay;
         let preds = self.add_preds.get(&name).cloned().unwrap_or_default();
         let num = matches!(self.ty(self.f.insts[inst].args[1]), MType::Val(s) if s.tags.subset_of(TagSet::NUMBER));
-        self.set_ic_trans(inst, &preds, recv, val, num, row, slow)?;
+        self.set_ic_trans(inst, &preds, recv, val, num, r, slow)?;
         self.cur = slow;
         self.slow_census(inst);
         let vouch = self.vouch_types(inst, recv, val);
@@ -7300,13 +7330,35 @@ impl<'a> Lower<'a> {
         self.load_i32(f, FUNC_SCRIPT_SLOT_OFFSET)
     }
 
+    /// Check that the prototypes recorded in the add-transition row `row` have
+    /// their recorded shapes, else branch to `slow`. A row's first empty hop
+    /// ends its chain (`FillTransRow`).
+    fn check_trans_protos(&mut self, row: Value, slow: Block) {
+        let done = self.body.add_block();
+        for n in 0..IC_TRANS_PROTO_HOPS {
+            let at = IC_TRANS_PROTO0 + IC_TRANS_PROTO_ROW_BYTES * n;
+            let p = self.load_i32(row, at);
+            let hop = self.body.add_block();
+            self.cond_br(p, Self::to(hop), Self::to(done));
+            self.cur = hop;
+            let want = self.load_i32(row, at + 4);
+            let live = self.load_i32(p, SHAPE_OFFSET);
+            let same = self.bin(Operator::I32Eq, live, want, Type::I32);
+            self.check(same, slow);
+        }
+        self.terminate(Terminator::Br { target: Self::to(done) });
+        self.cur = done;
+    }
+
     /// A set IC's add-transition row replayed inline (in a
     /// sound subset): `recv` an object of the row's pre-add shape, the
     /// row's prototype hops unchanged (all four, live), and the add unable to falsify the object's class-word bits.
-    /// TYPES unless the value is a number. Then store the fresh slot, swap
     /// That holds when it has no SLOTS, or lands at the offset of one of the
     /// name's predicted (layout key, offset) pairs, and when it has no TYPES or
     /// the value is a number. An add past the object's own layout
+    /// of a name that no pair predicts for it also keeps SLOTS, but makes the
+    /// object ineligible for a restamp to a longer layout, as
+    /// `NightAddPropCheck` does. Then store the fresh slot, swap
     /// the shape word and take `ok_clean`; else branch to `slow` (the
     /// helper keeps the bits itself).
     fn set_ic_trans(
@@ -7331,17 +7383,7 @@ impl<'a> Lower<'a> {
         // prototype objects (`inheritsFrom`) puts three or four protos
         // under its instances, and a constructor's adds that fell to the
         // helper would each clear TYPES there.
-        for n in 0..IC_TRANS_PROTO_HOPS {
-            let p = self.load_i32(row, IC_TRANS_PROTO0 + IC_TRANS_PROTO_ROW_BYTES * n);
-            let empty = self.un(Operator::I32Eqz, p, Type::I32);
-            let want = self.load_i32(row, IC_TRANS_PROTO0 + IC_TRANS_PROTO_ROW_BYTES * n + 4);
-            // An empty hop's load reads the null page's first word: only
-            // its `empty` matters.
-            let live = self.load_i32(p, SHAPE_OFFSET);
-            let same = self.bin(Operator::I32Eq, live, want, Type::I32);
-            let ok = self.bin(Operator::I32Or, empty, same, Type::I32);
-            self.check(ok, slow);
-        }
+        self.check_trans_protos(row, slow);
         // The class word.
         let w = self.load_i32(obj, OBJ_CLASS_IDX_OFFSET);
         self.check_store_bits(inst, obj, w, val, num, slow);
@@ -7391,7 +7433,34 @@ impl<'a> Lower<'a> {
         let cv = self.i32c(CLASS_WORD_CLOSED);
         let open = self.bin(Operator::I32Ne, cbits, cv, Type::I32);
         let hit = self.bin(Operator::I32And, hit, open, Type::I32);
-        self.cond_br(hit, Self::to(go), Self::to(slow));
+        if preds == UNKNOWN_ADD_PREDS {
+            self.cond_br(hit, Self::to(go), Self::to(slow));
+        } else {
+            let (other, mark) = (self.body.add_block(), self.body.add_block());
+            self.cond_br(hit, Self::to(go), Self::to(other));
+            self.cur = other;
+            // The table's second word: the bound of the layout's own fields.
+            let own = self.load_i32(taddr, 4);
+            let beyond = self.bin(Operator::I32GeU, slot_off, own, Type::I32);
+            let stamped = self.un(Operator::I32Eqz, sent, Type::I32);
+            let mut ok = self.bin(Operator::I32And, beyond, stamped, Type::I32);
+            for c in [known, keyed_k, open] {
+                ok = self.bin(Operator::I32And, ok, c, Type::I32);
+            }
+            for &(key, _) in preds {
+                let kv = self.i32c(key);
+                let ne = self.bin(Operator::I32Ne, k, kv, Type::I32);
+                ok = self.bin(Operator::I32And, ok, ne, Type::I32);
+            }
+            self.cond_br(ok, Self::to(mark), Self::to(slow));
+            self.cur = mark;
+            // Reloaded: `check_store_bits` may have cleared bits.
+            let w = self.load_i32(obj, OBJ_CLASS_IDX_OFFSET);
+            let bit = self.i32c(CLASS_WORD_ADV_INELIGIBLE);
+            let w = self.bin(Operator::I32Or, w, bit, Type::I32);
+            self.store_i32(obj, OBJ_CLASS_IDX_OFFSET, w);
+            self.terminate(Terminator::Br { target: Self::to(go) });
+        }
         self.cur = go;
         let addr = self.bin(Operator::I32Add, obj, slot_off, Type::I32);
         self.store_i64(addr, 0, val);
@@ -7413,7 +7482,6 @@ impl<'a> Lower<'a> {
     /// slot predictions for an unknown name). A key that is no atom, or
     /// an index, never has a row. Else `other`.
     fn elem_add_arm(&mut self, inst: mir::Inst, recv: Value, key: Value, val: Value, other: Block) -> R<()> {
-        use crate::region_shape::{ELEM_ADD_KEY_OFF, ELEM_ADD_ROWS, ELEM_ADD_ROW_BYTES, STRLIT_ELEM_ADD_OFF};
         let kt = self.tag_of(key);
         let ks = self.tag_is(kt, TAG_STRING as u32);
         let rt = self.tag_of(recv);
@@ -7425,13 +7493,23 @@ impl<'a> Lower<'a> {
         let ekey = self.bin(Operator::I32Or, kp, one, Type::I32);
         let op = self.un(Operator::I32WrapI64, recv, Type::I32);
         let shape = self.load_i32(op, SHAPE_OFFSET);
+        let row = self.add_row(shape, ekey, other);
+        let num = matches!(self.ty(self.f.insts[inst].args[2]), MType::Val(s) if s.tags.subset_of(TagSet::NUMBER));
+        self.set_ic_trans(inst, UNKNOWN_ADD_PREDS, recv, val, num, row, other)
+    }
+
+    /// The element-add table's row for an add of `key` (an atom pointer with
+    /// its low bit set, or the atom id of a named add) to an object of
+    /// `shape`, else `other`. The caller compares the row's shape.
+    fn add_row(&mut self, shape: Value, key: Value, other: Block) -> Value {
+        use crate::region_shape::{ELEM_ADD_KEY_OFF, ELEM_ADD_ROWS, ELEM_ADD_ROW_BYTES, STRLIT_ELEM_ADD_OFF};
         // NightRuntime.cpp's CacheHash.
         let three = self.i32c(3);
         let sh = self.bin(Operator::I32ShrU, shape, three, Type::I32);
         let k1 = self.i32c(2654435761);
         let h1 = self.bin(Operator::I32Mul, sh, k1, Type::I32);
         let k2c = self.i32c(0x9e37_79b9);
-        let k2 = self.bin(Operator::I32Mul, ekey, k2c, Type::I32);
+        let k2 = self.bin(Operator::I32Mul, key, k2c, Type::I32);
         let hh = self.bin(Operator::I32Xor, h1, k2, Type::I32);
         let mask = self.i32c(ELEM_ADD_ROWS - 1);
         let idx = self.bin(Operator::I32And, hh, mask, Type::I32);
@@ -7441,10 +7519,9 @@ impl<'a> Lower<'a> {
         let tbl = self.load_i32(ta, 0);
         let row = self.bin(Operator::I32Add, tbl, off, Type::I32);
         let rkey = self.load_i32(row, ELEM_ADD_KEY_OFF);
-        let same = self.bin(Operator::I32Eq, rkey, ekey, Type::I32);
+        let same = self.bin(Operator::I32Eq, rkey, key, Type::I32);
         self.check(same, other);
-        let num = matches!(self.ty(self.f.insts[inst].args[2]), MType::Val(s) if s.tags.subset_of(TagSet::NUMBER));
-        self.set_ic_trans(inst, &[], recv, val, num, row, other)
+        row
     }
 
     /// The pristine `charCodeAt`/`charAt` on a linear string with an
@@ -7993,15 +8070,7 @@ impl<'a> Lower<'a> {
         let want = self.i32c(off);
         let at_slot = self.bin(Operator::I32Eq, slot_off, want, Type::I32);
         self.check(at_slot, slow);
-        for h in 0..IC_TRANS_PROTO_HOPS {
-            let p = self.load_i32(row, IC_TRANS_PROTO0 + IC_TRANS_PROTO_ROW_BYTES * h);
-            let empty = self.un(Operator::I32Eqz, p, Type::I32);
-            let wv = self.load_i32(row, IC_TRANS_PROTO0 + IC_TRANS_PROTO_ROW_BYTES * h + 4);
-            let live = self.load_i32(p, SHAPE_OFFSET);
-            let same = self.bin(Operator::I32Eq, live, wv, Type::I32);
-            let ok = self.bin(Operator::I32Or, empty, same, Type::I32);
-            self.check(ok, slow);
-        }
+        self.check_trans_protos(row, slow);
         // An add past the span (a field ahead of others in the row): the
         // slots it skips, which the new shape covers, hold undefined until
         // their fields come.
@@ -9150,21 +9219,25 @@ impl<'a> Lower<'a> {
     /// doesn't need the check. Other receivers may be a constructor's
     /// `this`, to which a class field initializer adds a field that isn't in
     /// the predicted layout: with `check_claims`, a receiver whose word has
-    /// SLOTS or CLOSED takes the miss. Returns the site's cache index, with
-    /// `cur` on the miss.
+    /// SLOTS or CLOSED takes the miss, unless the row records that the check does
+    /// nothing for that word. Returns the site's cache index, with `cur` on the
+    /// miss.
     fn init_prop_inline(&mut self, inst: mir::Inst, objv: Value, val: Value, check_claims: bool) -> R<u32> {
         let cache = self.atoms.next_prop_cache();
         let slow = self.body.add_block();
         let obj = self.un(Operator::I32WrapI64, objv, Type::I32);
+        let row = self.ic_addr(cache * INLINE_IC_STRIDE + IC_TRANS_ROW_OFF);
         if check_claims {
             let word = self.load_i32(obj, OBJ_CLASS_IDX_OFFSET);
             let claims = self.i32c(CLASS_WORD_SLOTS | CLASS_WORD_CLOSED);
             let held = self.bin(Operator::I32And, word, claims, Type::I32);
             let none = self.un(Operator::I32Eqz, held, Type::I32);
-            self.check(none, slow);
+            let checked = self.load_i32(row, IC_TRANS_INIT_WORD);
+            let same = self.bin(Operator::I32Eq, word, checked, Type::I32);
+            let ok = self.bin(Operator::I32Or, none, same, Type::I32);
+            self.check(ok, slow);
         }
         let shape = self.load_i32(obj, SHAPE_OFFSET);
-        let row = self.ic_addr(cache * INLINE_IC_STRIDE + IC_TRANS_ROW_OFF);
         let old = self.load_i32(row, IC_TRANS_OLDSHAPE);
         let same = self.bin(Operator::I32Eq, old, shape, Type::I32);
         self.check(same, slow);

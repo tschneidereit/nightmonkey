@@ -93,7 +93,16 @@ struct NightRuntimeData {
 
   // MIR's element-add arm's table (Night_strlitElemAddOff).
   alignas(8) uint32_t elemAdd[Night_elemAddRows * Night_elemAddRowBytes / 4] = {};
+  // The rows that follow it (Night_keyAtomRows), and whether any is filled.
+  // They stay empty if no callback clears them before minor GCs.
+  uint32_t keyAtoms[Night_keyAtomRows * Night_keyAtomRowBytes / 4] = {};
+  bool keyAtomsFilled = false;
+  bool canFillKeyAtoms = false;
 };
+static_assert(offsetof(NightRuntimeData, keyAtoms) ==
+                  offsetof(NightRuntimeData, elemAdd) +
+                      Night_elemAddRows * Night_elemAddRowBytes,
+              "compiled code finds the key atoms behind the element-add table");
 
 // The runtime's instance (runtime/NightRuntime.cpp's NightRuntimeState).
 NightRuntimeData& NightData(JSContext* cx);

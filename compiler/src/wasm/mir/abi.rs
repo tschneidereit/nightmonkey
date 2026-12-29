@@ -66,6 +66,10 @@ pub(crate) const MAX_FIXED_SLOTS: u32 = 16;
 
 pub(crate) const CLASS_WORD_SHALLOW: u32 = 0x0001_0000;
 pub(crate) const CLASS_WORD_SLOTS: u32 = 0x0002_0000;
+/// Of a stamped word (`kWordAdvIneligible`): the object got a property that no
+/// layout predicts past its own fields, so it can't be restamped to a longer
+/// layout.
+pub(crate) const CLASS_WORD_ADV_INELIGIBLE: u32 = 0x0004_0000;
 /// CLOSED, in a published (non-sentinel) word only, where bits 18..29 are
 /// free of the early key: the object has no own property outside its
 /// layout's row. Every stamp gate sets it where the object's span is the
@@ -396,6 +400,9 @@ pub(crate) const IC_TRANS_ABSSLOT: u32 = 12;
 /// First proto row; row `n` is at `IC_TRANS_PROTO0 + 8 * n`, holding the
 /// proto pointer then the shape it was validated against.
 pub(crate) const IC_TRANS_PROTO0: u32 = 16;
+/// In an `InitProp` site's row, instead of a proto: the class word for which
+/// the runtime's add check does nothing, or 0 (`FillInitRow`).
+pub(crate) const IC_TRANS_INIT_WORD: u32 = IC_TRANS_PROTO0;
 pub(crate) const IC_TRANS_PROTO_ROW_BYTES: u32 = 8;
 /// Proto rows the runtime records.
 pub(crate) const IC_TRANS_PROTO_HOPS: u32 = 4;

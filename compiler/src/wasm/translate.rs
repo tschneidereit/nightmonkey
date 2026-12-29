@@ -3832,6 +3832,7 @@ mod tests {
             mem,
             64 + 8 * BC_COUNT,
             64 + 8 * BC_COUNT + MEGA_GET_SIZE * MEGA_GET_ENTRY_BYTES,
+            0,
         );
         (
             m,

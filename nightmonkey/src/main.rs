@@ -317,6 +317,7 @@ fn main() -> Result<()> {
         mem_id,
         env.mega_get_base,
         env.mega_set_base,
+        env.strlit_slot,
     );
     let call_classify = build_call_classify_helper(&mut m, mem_id, env.fn_class_slot);
     let elem_append_check = build_elem_append_helper(

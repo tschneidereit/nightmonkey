@@ -838,6 +838,10 @@ static inline const JS::Value& SlotEncRead(const js::NativeObject* holder,
                                                    : holder->getFixedSlot(idx);
 }
 
+// The cache index of a site without its own cache: only the caches that all
+// sites share serve it.
+static constexpr uint32_t kNoCacheIdx = UINT32_MAX;
+
 // Record a receiver shape's coordinate in GET site `cacheIdx`'s inline ways:
 // the way already holding this shape is refilled (a stale holder or slot),
 // else the first empty way is taken, else nothing -- the mega table serves
@@ -847,6 +851,9 @@ static inline const JS::Value& SlotEncRead(const js::NativeObject* holder,
 static void NoteGetWay(uint32_t cacheIdx, uint32_t recvShape,
                        uint32_t holderPtr, uint32_t holderShape,
                        uint32_t slotEnc) {
+  if (cacheIdx == kNoCacheIdx) {
+    return;
+  }
   JSContext* cx = CurrentNightContext();
   uint32_t* way = nullptr;
   for (uint32_t w = 0; w < INLINE_IC_WAYS; w++) {
@@ -946,7 +953,21 @@ static inline void FillTransRow(uint32_t* row, uint32_t oldShape,
   row[0] = oldShape;  // validity marker last
 }
 
-// MIR's element-add arm's row for a SetAddRow (Night_strlitElemAddOff):
+// `InitProp`'s row (a define needs no proto guards): the transition, and in
+// place of the first proto the class word for which `NightAddPropCheck` had
+// nothing to do, or 0. Its effect depends only on the word, the name, the slot
+// and the number of fixed slots, so it does nothing for any receiver with the
+// row's old shape and this word.
+static inline void FillInitRow(uint32_t* row, uint32_t oldShape,
+                               uint32_t newShape, uint32_t slot,
+                               uint32_t nfixed, uint32_t wordBefore,
+                               uint32_t wordAfter) {
+  FillTransRow(row, oldShape, newShape, slot, nfixed, nullptr, nullptr, 0);
+  row[4] = wordBefore == wordAfter ? wordBefore : 0;
+}
+
+// The element-add table's row for a SetAddRow (Night_strlitElemAddOff), for
+// MIR's element adds and its named adds at sites with several shapes:
 // the transition in a site row's layout, then its key. A transition that
 // skips slots is the C++ replay's alone.
 static void SeedElemAddRow(JSContext* cx, const SetAddRow& t, uint32_t nfixed) {
@@ -1275,10 +1296,20 @@ static void RefreshStringAlloc(JSContext* cx) {
       header;
 }
 
+static void ClearKeyAtoms(JSContext* cx) {
+  js::night::NightRuntimeData& data = js::night::NightData(cx);
+  if (data.keyAtomsFilled) {
+    memset(data.keyAtoms, 0, sizeof(data.keyAtoms));
+    data.keyAtomsFilled = false;
+  }
+}
+
 static void NightStringAllocNurseryCallback(JSContext* cx,
                                             JS::GCNurseryProgress progress,
                                             JS::GCReason reason, void* data) {
-  if (progress == JS::GCNurseryProgress::GC_NURSERY_COLLECTION_END) {
+  if (progress == JS::GCNurseryProgress::GC_NURSERY_COLLECTION_START) {
+    ClearKeyAtoms(cx);
+  } else if (progress == JS::GCNurseryProgress::GC_NURSERY_COLLECTION_END) {
     RefreshStringAlloc(cx);
   }
 }
@@ -2113,6 +2144,7 @@ bool night_runtime_install_env(JSContext* cx,
     RefreshStringAlloc(cx);
     JS::AddGCNurseryCollectionCallback(cx, NightStringAllocNurseryCallback,
                                        nullptr);
+    js::night::NightData(cx).canFillKeyAtoms = true;
   }
 
   // Capture the defineProperty family for the binding-fuse intercept in
@@ -2411,6 +2443,21 @@ static bool DefineKeepsTypes(JSContext* cx, JSObject* obj, JS::PropertyKey id,
   return true;
 }
 
+// The property-IC miss result bitset (see NightRuntime.h). CLEAN is the
+// second-chance signal: the miss was served without running user code and
+// without GC, so nothing the compiled caller had proven about any value can
+// have been invalidated. Claimed on the pure slot lookups AND on the cached
+// add-transition replays -- an add reshapes the receiver, but the caller
+// never remembers a shape (its guards re-load them) and the class-idx word
+// its `cls` facts name is untouched.
+static constexpr uint32_t kMissErr = 0;
+static constexpr uint32_t kMissOk = 1;
+static constexpr uint32_t kMissClean = 3;
+
+static uint32_t SetPropIcMiss(JSContext* cx, uint32_t top, uint64_t recv,
+                              uint32_t atomId, uint64_t val, uint32_t cacheIdx,
+                              bool strict, bool vouched, bool skipRows = false);
+
 // `flags`: bit 0 strict; bit 1 the compiled caller vouches that `val` is of
 // the field's predicted type for the object's class (the baseline tier's
 // stores, `night_runtime_set_prop_ic_miss`'s rule): a plain slot write or
@@ -2420,11 +2467,36 @@ bool night_runtime_set_property(JSContext* cx, uint32_t top, uint64_t recv,
                                 uint32_t flags) {
   bool strict = flags & 1;
   SetNightTop(cx, top);
+  // An overwrite of a plain slot with a row in the shared cache, if the store
+  // keeps TYPES or the object has no class to lose it for. The cache has no
+  // rows for the global's shape.
+  if (JS::Value rv = JS::Value::fromRawBits(recv); rv.isObject()) {
+    JSObject* obj = &rv.toObject();
+    bool vouched = flags & 2;
+    uint32_t shape = js::night::NightObjectShape(obj);
+    const MegaSetEntry& e = *MegaSet(cx, shape, atomId);
+    if (e.shape == shape && e.atomId == atomId &&
+        (vouched || obj->externalWord() == 0)) {
+      AutoVouchedStore v(vouched);
+      obj->as<js::NativeObject>().setSlot(e.absSlot,
+                                          JS::Value::fromRawBits(val));
+      return true;
+    }
+  }
   if (JS::Value::fromRawBits(recv).isObject()) {
     NightCensusTraceSet(atomId,
                         JS::Value::fromRawBits(recv).toObject().externalWord(),
                         flags | 4);
   }
+  if (JS::Value rv = JS::Value::fromRawBits(recv);
+      rv.isObject() && !IsActiveGlobal(&rv.toObject())) {
+    bool vouched = (flags & 2) || NightStoreConforms(cx, &rv.toObject(), atomId,
+                                                     JS::Value::fromRawBits(val));
+    return SetPropIcMiss(cx, top, recv, atomId, val, kNoCacheIdx, strict,
+                         vouched) != kMissErr;
+  }
+  // A primitive, or a qualified write to the global (`globalThis.X = ...`),
+  // which may write a fused global.
   JS::HandleId id = AtomIdChecked(cx, atomId);
   JS::RootedValue recvv(cx, JS::Value::fromRawBits(recv));
   JS::RootedValue v(cx, JS::Value::fromRawBits(val));
@@ -2432,19 +2504,13 @@ bool night_runtime_set_property(JSContext* cx, uint32_t top, uint64_t recv,
   if (!obj) {
     return false;
   }
-  // Fused globals: a qualified write to the global (`globalThis.X = ...`).
   bool activeGlobal = IsActiveGlobal(obj);
   if (activeGlobal) {
     MaybeGnameFuseBlow(atomId, val);
     MaybeBlowBindingFuseAtom(atomId, val);
   }
-  {
-    bool vouched = (flags & 2) ||
-                   NightStoreConforms(cx, obj, atomId, JS::Value::fromRawBits(val));
-    AutoVouchedStore vouch(vouched && !activeGlobal && PlainStore(obj, id));
-    if (!GenericSetWithStrict(cx, obj, id, v, recvv, strict)) {
-      return false;
-    }
+  if (!GenericSetWithStrict(cx, obj, id, v, recvv, strict)) {
+    return false;
   }
   if (activeGlobal) {
     MaybeGnameFuseArmAfterStore(cx, atomId, val);
@@ -2543,17 +2609,6 @@ static bool TryLeafGetProbes(JSObject* robj, uint32_t atomId, uint32_t cacheIdx,
   WriteNightOut(top, v.asRawBits());
   return true;
 }
-
-// The property-IC miss result bitset (see NightRuntime.h). CLEAN is the
-// second-chance signal: the miss was served without running user code and
-// without GC, so nothing the compiled caller had proven about any value can
-// have been invalidated. Claimed on the pure slot lookups AND on the cached
-// add-transition replays -- an add reshapes the receiver, but the caller
-// never remembers a shape (its guards re-load them) and the class-idx word
-// its `cls` facts name is untouched.
-static constexpr uint32_t kMissErr = 0;
-static constexpr uint32_t kMissOk = 1;
-static constexpr uint32_t kMissClean = 3;
 
 // Whether `id` on `obj` resolves (pure lookup up the static proto chain) to
 // an accessor whose getter is the engine's own inlinable native `want` --
@@ -2925,10 +2980,6 @@ uint32_t night_runtime_get_prop_ic_miss(JSContext* cx, uint32_t top,
   return kMissOk;
 }
 
-static uint32_t SetPropIcMiss(JSContext* cx, uint32_t top, uint64_t recv,
-                              uint32_t atomId, uint64_t val, uint32_t cacheIdx,
-                              bool strict, bool vouched,
-                              bool skipRows = false);
 static void NightCensusTraceSet(uint32_t atomId, uint32_t word,
                                 uint32_t flags);
 
@@ -3256,6 +3307,9 @@ uint32_t night_runtime_set_prop_pure(JSContext* cx, uint32_t top,
 static void NoteSetShape(uint32_t cacheIdx, uint32_t recvShape,
                          uint32_t slotEnc, uint32_t absSlot) {
   JSContext* cx = CurrentNightContext();
+  if (cacheIdx == kNoCacheIdx) {
+    return;
+  }
   uint32_t* way0 = InlineWay(cx, cacheIdx, 0);
   if (way0[0] == 0 || way0[0] == recvShape) {
     way0[1] = 0;
@@ -3279,7 +3333,7 @@ static bool SetPropCached(JSContext* cx, uint32_t top, uint64_t recv,
   // dynamic slots, barrier-needing stores to tenured receivers, or a proto
   // mismatch). Replay in C++ (no lookup, no JS_SetPropertyById machinery);
   // the region is GC-zeroed so every cached word is a live pointer.
-  {
+  if (cacheIdx != kNoCacheIdx) {
     uint32_t* row = InlineTransRow(cx, cacheIdx);
     if (row[0]) {
       uint32_t protoPtrs[4] = {row[4], row[6], row[8], row[10]};
@@ -3312,12 +3366,17 @@ static bool SetPropCached(JSContext* cx, uint32_t top, uint64_t recv,
       // so nearly every execution of the inline add arm finds an empty row
       // and lands here instead. The site row replays two proto hops; deeper
       // chains stay on the table alone.
-      if (trow.numProtos <= 4 && (!trow.skip || skipRows)) {
+      if (cacheIdx != kNoCacheIdx && trow.numProtos <= 4 && (!trow.skip || skipRows)) {
         uint32_t* srow = InlineTransRow(cx, cacheIdx);
         uint32_t nfixed = JS::Value::fromRawBits(recv)
                               .toObject()
                               .as<js::NativeObject>()
                               .numFixedSlots();
+        // At a site that adds to objects of several shapes, compiled code
+        // finds the transitions that its row doesn't hold in the shared table.
+        if (srow[0] && srow[0] != shapeW) {
+          SeedElemAddRow(cx, trow, nfixed);
+        }
         FillTransRow(srow, trow.oldShape, trow.newShape, trow.slot, nfixed,
                      trow.protoPtrs, trow.protoShapes, trow.numProtos);
       }
@@ -3416,7 +3475,7 @@ static uint32_t SetPropIcMiss(JSContext* cx, uint32_t top, uint64_t recv,
       // served by the global table alone (its rows carry four hops), and so
       // is a transition that skips slots (the compiled replays do not
       // initialize them).
-      if (numProtos <= 4 && (!skip || skipRows)) {
+      if (cacheIdx != kNoCacheIdx && numProtos <= 4 && (!skip || skipRows)) {
         uint32_t* row = InlineTransRow(cx, cacheIdx);
         uint32_t nfixed = obj->as<js::NativeObject>().numFixedSlots();
         FillTransRow(row, shapeBefore, newShape, slot, nfixed, protoPtrs,
@@ -3969,6 +4028,7 @@ static void NightPurgeMovableCaches() {
   // MIR's element-add arm's rows hold shape and prototype pointers.
   memset(js::night::NightData(cx).elemAdd, 0,
          sizeof(js::night::NightData(cx).elemAdd));
+  ClearKeyAtoms(cx);
   // MIR's regexp arm caches a shape and RegExpShared pointers.
   if (RtState(cx).strLitBase) {
     *LinMem<uint32_t>(RtState(cx).strLitBase +
@@ -4282,6 +4342,49 @@ bool night_runtime_set_name(JSContext* cx, uint32_t top, uint64_t env,
   return true;
 }
 
+// The value of a key that is a string but not an atom, as an atom. Doesn't GC.
+// Other keys, and strings that can't be atomized, are returned as they are.
+static uint64_t WithKeyAtom(JSContext* cx, uint64_t key) {
+  JS::Value v = JS::Value::fromRawBits(key);
+  if (!v.isString() || v.toString()->isAtom()) {
+    return key;
+  }
+  JSString* str = v.toString();
+  js::night::NightRuntimeData& data = js::night::NightData(cx);
+  uint32_t addr = uint32_t(reinterpret_cast<uintptr_t>(str));
+  uint32_t* row =
+      data.keyAtoms + 2 * ((addr >> 4) & (js::night::Night_keyAtomRows - 1));
+  if (row[0] != addr) {
+    // The engine's own lookups by value do the same without a GC.
+    JSAtom* atom = js::AtomizeString(cx, str);
+    if (!atom) {
+      cx->recoverFromOutOfMemory();
+      return key;
+    }
+    if (!data.canFillKeyAtoms) {
+      return JS::StringValue(atom).asRawBits();
+    }
+    row[0] = addr;
+    row[1] = uint32_t(reinterpret_cast<uintptr_t>(atom));
+    data.keyAtomsFilled = true;
+  }
+  return JS::StringValue(LinMem<JSAtom>(row[1])).asRawBits();
+}
+
+// The key of `key`'s rows in the mega tables if it is an atom, but not an index,
+// or 0.
+static uint32_t AtomKeyWord(JSContext* cx, uint64_t key) {
+  JS::Value kv = JS::Value::fromRawBits(key);
+  uint32_t idx;
+  if (!kv.isString() || !kv.toString()->isAtom() ||
+      kv.toString()->asAtom().isIndex(&idx)) {
+    return 0;
+  }
+  uint32_t k =
+      uint32_t(reinterpret_cast<uintptr_t>(&kv.toString()->asAtom())) | 1u;
+  return k > RtNames(cx).atoms.size() ? k : 0;
+}
+
 // The pure element reads `night_runtime_get_element` and MIR's
 // `getelem.data` serve first: an in-bounds dense element, a typed array's,
 // the engine's megamorphic by-value lookup (filling the site's inline
@@ -4306,6 +4409,11 @@ static bool TryPureElementRead(JSContext* cx, uint32_t top, uint64_t recv,
           return true;
         }
       }
+      // No object on the prototype chain has elements either.
+      if (NoExtraIndexedFast(cx, nobj)) {
+        WriteNightOut(top, JS::UndefinedValue().asRawBits());
+        return true;
+      }
     }
   }
   // Typed-array fast path (pure: no GC, no user code): the inline dense arm
@@ -4327,6 +4435,10 @@ static bool TryPureElementRead(JSContext* cx, uint32_t top, uint64_t recv,
           WriteNightOut(top, out.asRawBits());
           return true;
         }
+      } else {
+        // An integer index never consults the prototypes.
+        WriteNightOut(top, JS::UndefinedValue().asRawBits());
+        return true;
       }
     }
   }
@@ -4341,6 +4453,16 @@ static bool TryPureElementRead(JSContext* cx, uint32_t top, uint64_t recv,
     JS::Value rv = JS::Value::fromRawBits(recv);
     if (rv.isObject() && rv.toObject().is<js::NativeObject>() &&
         !rv.toObject().is<js::TypedArrayObject>()) {
+      key = WithKeyAtom(cx, key);
+      JS::Value cached;
+      uint32_t akey = AtomKeyWord(cx, key);
+      if (akey && TryLeafGetProbesShape(
+                      &rv.toObject(),
+                      js::night::NightObjectShape(&rv.toObject()), akey,
+                      kNoCacheIdx, &cached)) {
+        WriteNightOut(top, cached.asRawBits());
+        return true;
+      }
       JS::Value vp[2] = {JS::Value::fromRawBits(key), JS::UndefinedValue()};
       if (js::jit::GetNativeDataPropertyByValuePure(cx, &rv.toObject(), nullptr,
                                                     vp)) {
@@ -4457,16 +4579,11 @@ bool night_runtime_get_element(JSContext* cx, uint32_t top, uint64_t recv,
 // the active global (whose stores blow fuses); 0 otherwise.
 static uint32_t ElemAtomKey(JSContext* cx, uint64_t recv, uint64_t key) {
   JS::Value rv = JS::Value::fromRawBits(recv);
-  JS::Value kv = JS::Value::fromRawBits(key);
-  uint32_t idx;
   if (!rv.isObject() || !rv.toObject().is<js::NativeObject>() ||
-      IsActiveGlobal(&rv.toObject()) || !kv.isString() ||
-      !kv.toString()->isAtom() || kv.toString()->asAtom().isIndex(&idx)) {
+      IsActiveGlobal(&rv.toObject())) {
     return 0;
   }
-  uint32_t k =
-      uint32_t(reinterpret_cast<uintptr_t>(&kv.toString()->asAtom())) | 1u;
-  return k > RtNames(cx).atoms.size() ? k : 0;
+  return AtomKeyWord(cx, key);
 }
 
 bool night_runtime_set_element(JSContext* cx, uint32_t top, uint64_t recv,
@@ -4564,11 +4681,18 @@ bool night_runtime_set_element(JSContext* cx, uint32_t top, uint64_t recv,
   // global add table's row for (shape, atomPtr | 1) -- the elem key
   // namespace, as the elem-mega rows -- replays the transition with no
   // lookup. Filled below from the generic set.
+  key = WithKeyAtom(cx, key);
   uint32_t addKey = ElemAtomKey(cx, recv, key);
   if (addKey) {
     js::NativeObject* nobj =
         &JS::Value::fromRawBits(recv).toObject().as<js::NativeObject>();
     uint32_t shapeW = js::night::NightObjectShape(nobj);
+    // An overwrite of a plain writable data property.
+    MegaSetEntry& e = *MegaSet(cx, shapeW, addKey);
+    if (e.shape == shapeW && e.atomId == addKey) {
+      nobj->setSlot(e.absSlot, JS::Value::fromRawBits(val));
+      return true;
+    }
     SetAddRow& trow = SetAddAt(cx, shapeW, addKey);
     uint32_t nfixed = nobj->numFixedSlots();
     if (trow.gen == InlineGen(cx) && trow.oldShape == shapeW &&
@@ -4736,6 +4860,7 @@ bool night_runtime_init_prop(JSContext* cx, uint32_t top, uint64_t obj,
   // without the define machinery. Populated below from the generic path.
   if (attrs == 0) {
     uint32_t shapeW = js::night::NightObjectShape(&objv.toObject());
+    uint32_t wordBefore = objv.toObject().externalWord();
     InitAddRow& row = InitAddAt(cx, shapeW, atomId);
     if (row.oldShape == shapeW && row.atomId == atomId &&
         row.gen == InlineGen(cx) &&
@@ -4747,8 +4872,8 @@ bool night_runtime_init_prop(JSContext* cx, uint32_t top, uint64_t obj,
         uint32_t* srow = InlineTransRow(cx, cacheIdx);
         uint32_t nfixed =
             objv.toObject().as<js::NativeObject>().numFixedSlots();
-        FillTransRow(srow, shapeW, row.newShape, row.slot, nfixed, nullptr,
-                     nullptr, 0);
+        FillInitRow(srow, shapeW, row.newShape, row.slot, nfixed, wordBefore,
+                    objv.toObject().externalWord());
       }
       return true;
     }
@@ -4757,6 +4882,7 @@ bool night_runtime_init_prop(JSContext* cx, uint32_t top, uint64_t obj,
   JS::RootedValue v(cx, JS::Value::fromRawBits(val));
   uint32_t shapeBefore = js::night::NightObjectShape(o);
   uint32_t spanBefore = js::night::NightObjectSlotSpanIfShared(o);
+  uint32_t wordBefore = o->externalWord();
   const MissQuiet quiet(cx);
   // A define can also replace an accessor, with the same shape change as an add.
   bool isAdd = o->is<js::NativeObject>() &&
@@ -4782,8 +4908,8 @@ bool night_runtime_init_prop(JSContext* cx, uint32_t top, uint64_t obj,
       if (cacheIdx != UINT32_MAX && !row.skip) {
         uint32_t* srow = InlineTransRow(cx, cacheIdx);
         uint32_t nfixed = o->as<js::NativeObject>().numFixedSlots();
-        FillTransRow(srow, shapeBefore, row.newShape, row.slot, nfixed, nullptr,
-                     nullptr, 0);
+        FillInitRow(srow, shapeBefore, row.newShape, row.slot, nfixed,
+                    wordBefore, o->externalWord());
       }
     }
   }
@@ -5432,17 +5558,17 @@ bool night_runtime_instanceof(JSContext* cx, uint32_t top, uint64_t l,
         if (!JS::OrdinaryHasInstance(cx, obj, lval, &cond)) {
           return false;
         }
-        // OrdinaryHasInstance can allocate (it materializes the lazy
-        // `.prototype` as an own data slot, which also changes the
-        // function's shape) and so can move `fun`; every use below must go
-        // through the rooted handle, and the cell must be armed with the
-        // live post-materialization shape, not the entry-time one.
+        // OrdinaryHasInstance can GC, and so move `fun`. It can also change
+        // the function's shape: it makes a lazy `.prototype`, and it runs the
+        // `getPrototypeOf` trap of a proxy, which can define an @@hasInstance.
         fun = &obj->as<JSFunction>();
         // Populate the per-site inline cell [funShape, gen, protoSlotEnc] so
         // subsequent instanceofs at this site skip the reactor entirely.
         // holderPtr==0 (own) is required -- the inline hit reads the slot
         // off the LIVE receiver, and same-shape guarantees the same own slot.
-        if (cellAddr) {
+        // The default @@hasInstance is only proven for the shape at entry.
+        if (cellAddr &&
+            uint32_t(reinterpret_cast<uintptr_t>(fun->shape())) == shapeBits) {
           uint32_t recvShape, holderPtr, holderShape, slotEnc;
           JS::PropertyKey protoKey = js::NameToId(cx->names().prototype);
           if (js::night::NightPopulateInlineGetIC(cx, fun, protoKey, &recvShape,

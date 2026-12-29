@@ -167,6 +167,12 @@ namespace night {
   _(elemAddRows, 1024)                                                         \
   _(elemAddRowBytes, 64)                                                       \
   _(elemAddKeyOff, 48)                                                         \
+  /* Behind that table, the atoms of strings that aren't atoms but were      */ \
+  /* used as keys: rows [string @0, atom @4], direct-mapped by the string's  */ \
+  /* address >> 4. Cleared before every minor GC and with the movable        */ \
+  /* caches.                                                                 */ \
+  _(keyAtomRows, 1024)                                                         \
+  _(keyAtomRowBytes, 8)                                                        \
   /* The regex-leaf block (NightRuntimeData::regexLeaf): [btStack @0]      */  \
   /* [btElems @4] [output pairs @8, regexLeafMaxPairs * 8 bytes] [rows]:   */  \
   /* per RegExpShared (direct-mapped by its address >> 4), [shared @0]     */  \
@@ -244,6 +250,8 @@ static_assert(Night_elemAddKeyOff >= Night_inlineIcTransBytes &&
                   Night_elemAddKeyOff + 4 <= Night_elemAddRowBytes &&
                   (Night_elemAddRows & (Night_elemAddRows - 1)) == 0,
               "an element-add row is a transition row, then its key");
+static_assert((Night_keyAtomRows & (Night_keyAtomRows - 1)) == 0,
+              "the key-atom rows are a power of two");
 static_assert(Night_regexLeafRowsOff ==
                   Night_regexLeafPairsOff + 8 * Night_regexLeafMaxPairs,
               "the regex-leaf rows follow the output pairs");

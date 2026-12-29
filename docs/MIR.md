@@ -378,6 +378,10 @@ Consequences:
   slot, except `init_field`, which fills the skipped slots.
 - An add that deviates from the prediction clears SLOTS
   (`NightAddPropCheck`).
+- An add past the object's own layout, of a name that no layout predicts for
+  it, keeps SLOTS: the object's own fields haven't moved. It makes the object
+  ineligible for a restamp to a longer layout. Compiled add arms and the
+  runtime do the same.
 
 An object literal of a predicted layout is allocated with a fixed slot
 per row field (`lit_nslots_in`): a field in a dynamic slot would clear

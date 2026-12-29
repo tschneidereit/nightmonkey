@@ -163,7 +163,12 @@ pub fn translate_script(
             let n = atoms.names.lookup(s.chars())?;
             let pairs = ctx.layout_addpred_in.get(&n)?;
             // Capped: an over-full list only costs the helper.
-            (pairs.len() <= 16).then(|| (a, pairs.iter().map(|p| (p.key.get(), p.offset)).collect()))
+            let pairs = if pairs.len() <= 16 {
+                pairs.iter().map(|p| (p.key.get(), p.offset)).collect()
+            } else {
+                lower::UNKNOWN_ADD_PREDS.to_vec()
+            };
+            Some((a, pairs))
         })
         .collect();
     let gname_fused = mm
