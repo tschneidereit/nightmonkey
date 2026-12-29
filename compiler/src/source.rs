@@ -39,6 +39,24 @@ pub struct Source {
     /// Regexps for AOT compilation to Wasm matchers, deduped by (pattern,
     /// flags).
     pub regex_programs: Vec<RegexProgramSrc>,
+    pub host: Option<HostAddrs>,
+}
+
+/// Addresses in the engine that are the same in every run of the captured
+/// module: of static data, and of parts of the runtime that never move. 0 if not
+/// known.
+#[derive(Clone, Copy, Debug)]
+pub struct HostAddrs {
+    pub function_class: u32,
+    pub extended_function_class: u32,
+    pub plain_class: u32,
+    pub array_class: u32,
+    pub nursery_position: u32,
+    pub nursery_end: u32,
+    pub static_strings: u32,
+    pub interrupt_bits: u32,
+    pub emulates_undefined_fuse: u32,
+    pub zone: u32,
 }
 
 /// One regexp's irregexp compilation artifacts (both subject encodings), as

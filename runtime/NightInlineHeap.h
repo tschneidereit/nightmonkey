@@ -50,13 +50,27 @@ struct NightAllocCell {
   uint32_t headerWord;  // the nursery cell header ahead of the object
 };
 
-// An array-literal row: an alloc cell plus the dense-elements header the
-// replay stamps ahead of element 0.
+// An alloc cell for an array, with the dense-elements header that the replay
+// stamps ahead of element 0.
 struct NightArrayAllocCell {
   NightAllocCell alloc;
   uint32_t elemFlags;
   uint32_t capacity;
   uint32_t length;
+};
+
+// A literal's row: an alloc cell, for an array the dense-elements header the
+// replay stamps ahead of element 0, and the words to allocate in the tenured heap
+// instead. Of `alloc.shape` and `freeList`, at most one is nonzero.
+struct NightLiteralCell {
+  NightAllocCell alloc;
+  uint32_t elemFlags;
+  uint32_t capacity;
+  uint32_t length;
+  uint32_t freeList;  // address of the zone's FreeSpan* for the object's kind
+  uint32_t thingSize;
+  uint32_t tenuredShape;
+  uint32_t padding;
 };
 
 // A construct site's row: an alloc cell for the fresh `this`, plus the guard
@@ -135,6 +149,28 @@ bool NightCheckIteratorLayout();
 bool NightFillAllocCellObject(NightAllocCell* cell, JSObject* obj);
 bool NightFillAllocCellArray(NightArrayAllocCell* cell, JSObject* obj,
                              uint32_t length);
+bool NightFillLiteralCellObject(JSContext* cx, NightLiteralCell* cell,
+                                uint32_t row, JSObject* obj);
+bool NightFillLiteralCellArray(JSContext* cx, NightLiteralCell* cell,
+                               uint32_t row, JSObject* obj, uint32_t length);
+
+// Pretenuring of literals. Each row has an `AllocSite`, whose nursery
+// allocations compiled code counts. The engine compares the count with the
+// number of promoted cells after a minor GC. If nearly all were promoted, the
+// site allocates in the tenured heap from then on.
+
+// Whether literals of `row` should be allocated in the tenured heap.
+bool NightIsPretenured(JSContext* cx, uint32_t row);
+// Before a minor GC: pass the sites with enough allocations to the engine.
+void NightNoteLiteralAllocations(JSContext* cx);
+// After a minor GC: empty the rows of sites that are now pretenured.
+void NightRetirePretenuredRows(JSContext* cx, NightLiteralCell* rows);
+// After a major GC: if few of the recently allocated tenured cells survived,
+// allocate in the nursery again. The rows must be empty.
+void NightMaybeStopPretenuring(JSContext* cx);
+
+// The address of the free list pointer for tenured ropes.
+uint32_t NightTenuredRopeFreeList(JSContext* cx);
 // Fill a Lambda row from `clone`, made from `canonical` (the generation is
 // the caller's to write, before `templateFun`, which this leaves to it).
 bool NightFillLambdaCell(NightLambdaCell* cell, JSObject* clone);

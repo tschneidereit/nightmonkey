@@ -1459,6 +1459,7 @@ impl Parser {
                 }
                 "complete" => a.field_types_complete = self.int::<u32>()? != 0,
                 "ta" => a.ta_poly = self.int::<u32>()? != 0,
+                "concat" => a.concat = self.int::<u32>()? != 0,
                 "targets" => {
                     self.expect_punct("[")?;
                     while !self.eat_punct("]") {

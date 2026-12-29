@@ -109,6 +109,7 @@
 #include "vm/JSScript-inl.h"         // JSScript::getRegExp
 #include "vm/NativeObject-inl.h"  // initDenseElement, setDenseInitializedLength
 #include "vm/ObjectOperations-inl.h"  // js::ClassMayResolveId
+#include "vm/StringType-inl.h"       // js::NewInlineString
 #include "vm/JSObject-inl.h"  // js::HasNoToPrimitiveMethodPure, IsNativeFunction
 
 // Defined in vm/Interpreter.cpp (reactor build): resolve a global name exactly
@@ -365,11 +366,19 @@ struct NightState {
   size_t poppedWord = 1;
   // The MIR guard-failure stress mode's call count.
   uint32_t stressCount = 0;
-  // The stamp-invalidation epoch (NightObjectWord.h). Compiled code reads
-  // it through the address published in the strlit block.
-  uint64_t stampEpoch = 0;
+  // The stamp epoch before the strlit block, which then holds it, exists.
+  uint64_t earlyStampEpoch = 0;
 };
 static NightState& RtState(JSContext* cx);
+
+// The stamp epoch (NightObjectWord.h).
+static uint64_t& StampEpoch(JSContext* cx) {
+  NightState& state = RtState(cx);
+  if (!state.strLitBase) {
+    return state.earlyStampEpoch;
+  }
+  return *LinMem<uint64_t>(state.strLitBase + js::night::Night_strlitStampEpochOff);
+}
 
 // Dense-append cache region (the inline SetElem append arm's probe table;
 // sized through NightRegionShape.h). Rows [shape, protoPtr0, protoShape0,
@@ -1287,9 +1296,13 @@ static void RefreshStringAlloc(JSContext* cx) {
   }
   uint32_t header = 0;
   uint32_t countAddr = 0;
-  if (RtState(cx).nurseryInlineOK) {
-    js::night::NightNurseryStringAlloc(cx, &header, &countAddr);
+  uint32_t freeList = 0;
+  if (RtState(cx).nurseryInlineOK &&
+      !js::night::NightNurseryStringAlloc(cx, &header, &countAddr)) {
+    freeList = js::night::NightTenuredRopeFreeList(cx);
   }
+  *LinMem<uint32_t>(RtState(cx).strLitBase +
+                    js::night::Night_strlitStrFreeListOff) = freeList;
   *LinMem<uint32_t>(RtState(cx).strLitBase +
                     js::night::Night_strlitStrCountAddrOff) = countAddr;
   *LinMem<uint32_t>(RtState(cx).strLitBase + js::night::Night_strlitStrHeaderOff) =
@@ -1304,13 +1317,18 @@ static void ClearKeyAtoms(JSContext* cx) {
   }
 }
 
-static void NightStringAllocNurseryCallback(JSContext* cx,
-                                            JS::GCNurseryProgress progress,
-                                            JS::GCReason reason, void* data) {
+static void NightAllocationNurseryCallback(JSContext* cx,
+                                           JS::GCNurseryProgress progress,
+                                           JS::GCReason reason, void* data) {
   if (progress == JS::GCNurseryProgress::GC_NURSERY_COLLECTION_START) {
     ClearKeyAtoms(cx);
-  } else if (progress == JS::GCNurseryProgress::GC_NURSERY_COLLECTION_END) {
-    RefreshStringAlloc(cx);
+    js::night::NightNoteLiteralAllocations(cx);
+    return;
+  }
+  RefreshStringAlloc(cx);
+  if (RtEnv(cx).allocCellsPtr) {
+    js::night::NightRetirePretenuredRows(
+        cx, LinMem<js::night::NightLiteralCell>(RtEnv(cx).allocCellsPtr));
   }
 }
 
@@ -1791,6 +1809,14 @@ bool night_runtime_install_env(JSContext* cx,
   *LinMem<uint32_t>(env.propicGenPtr + js::night::Night_hostFnClassOff + 4) =
       static_cast<uint32_t>(
           reinterpret_cast<uintptr_t>(&js::ExtendedFunctionClass));
+  js::night::NightCheckHostAddress(js::night::NightLayoutField::staticStrings,
+                                   cx->staticStrings().unitStaticTableBase());
+  js::night::NightCheckHostAddress(js::night::NightLayoutField::zone,
+                                   cx->zone());
+  js::night::NightCheckHostAddress(js::night::NightLayoutField::interruptBits,
+                                   cx->addressOfInterruptBits());
+  js::night::NightCheckHostAddress(js::night::NightLayoutField::emulatesUndefinedFuse,
+                                   js::night::NightEmulatesUndefinedFuseWord(cx));
   *LinMem<uint32_t>(env.propicGenPtr + js::night::Night_hostStaticStringsOff) =
       static_cast<uint32_t>(reinterpret_cast<uintptr_t>(
           cx->staticStrings().unitStaticTableBase()));
@@ -1891,16 +1917,7 @@ bool night_runtime_install_env(JSContext* cx,
       *LinMem<uint32_t>(RtState(cx).strLitBase +
                         js::night::Night_strlitGchainAddrOff) =
           static_cast<uint32_t>(reinterpret_cast<uintptr_t>(RtGChain(cx)));
-      // The strlit block's tail pad (Night_strlitStampEpochAddrOff)
-      // publishes the address of the
-      // stamp-invalidation epoch (vm/JSObject.h): compiled code compares
-      // its low word around non-quiet helper calls so a helper that ran
-      // but demoted nothing keeps FLAG_STAMPS clear -- the runtime-precise
-      // replacement for saturating the bit at every helper site.
-      *LinMem<uint32_t>(RtState(cx).strLitBase +
-                        js::night::Night_strlitStampEpochAddrOff) =
-          static_cast<uint32_t>(
-              reinterpret_cast<uintptr_t>(&RtState(cx).stampEpoch));
+      StampEpoch(cx) = RtState(cx).earlyStampEpoch;
       // The compartment's active-iterator list, which a for-in started in
       // compiled code joins (as the JIT's registerIterator, whose IC embeds
       // the same address).
@@ -2136,13 +2153,17 @@ bool night_runtime_install_env(JSContext* cx,
     uint32_t endAddr = 0;
     if (js::night::NightNurseryAddresses(cx, &posAddr, &endAddr)) {
       RtState(cx).nurseryInlineOK = true;
+      js::night::NightCheckHostAddress(js::night::NightLayoutField::nurseryPosition,
+                                       LinMem<void>(posAddr));
+      js::night::NightCheckHostAddress(js::night::NightLayoutField::nurseryEnd,
+                                       LinMem<void>(endAddr));
     }
     *LinMem<uint32_t>(env.propicGenPtr + js::night::Night_hostNurseryPosOff) =
         posAddr;
     *LinMem<uint32_t>(env.propicGenPtr + js::night::Night_hostNurseryEndOff) =
         endAddr;
     RefreshStringAlloc(cx);
-    JS::AddGCNurseryCollectionCallback(cx, NightStringAllocNurseryCallback,
+    JS::AddGCNurseryCollectionCallback(cx, NightAllocationNurseryCallback,
                                        nullptr);
     js::night::NightData(cx).canFillKeyAtoms = true;
   }
@@ -2879,12 +2900,12 @@ struct MissQuiet {
   uint64_t gc;
   uint64_t epoch;
   explicit MissQuiet(JSContext* cx)
-      : gc(cx->runtime()->gc.gcNumber()), epoch(RtState(cx).stampEpoch) {}
+      : gc(cx->runtime()->gc.gcNumber()), epoch(StampEpoch(cx)) {}
   bool noGC(JSContext* cx) const {
     return cx->runtime()->gc.gcNumber() == gc;
   }
   bool still(JSContext* cx) const {
-    return noGC(cx) && RtState(cx).stampEpoch == epoch;
+    return noGC(cx) && StampEpoch(cx) == epoch;
   }
 };
 
@@ -4012,9 +4033,9 @@ static void NightPurgeMovableCaches() {
   if (RtEnv(cx).callCellsPtr && RtEnv(cx).callCellsLen) {
     ZeroRegion(RtEnv(cx).callCellsPtr, RtEnv(cx).callCellsLen);
   }
-  // Inline-alloc cells (32-byte rows; see translate.rs ALLOC_CELL_BYTES)
-  // cache shape and alloc-site pointers; zero so a compacting major GC can
-  // never leave a stale replayable row.
+  // Inline-alloc cells (see ALLOC_CELL_BYTES in translate.rs) cache shape and
+  // alloc-site pointers. Zero them so a compacting major GC can never leave a
+  // stale replayable row.
   if (RtEnv(cx).allocCellsPtr && RtEnv(cx).allocCellsLen) {
     ZeroRegion(RtEnv(cx).allocCellsPtr, RtEnv(cx).allocCellsLen);
   }
@@ -4102,6 +4123,7 @@ static void NightGcSliceCallback(JSContext* cx, JS::GCProgress progress,
   }
   if (progress == JS::GC_CYCLE_END) {
     RefreshStringAlloc(cx);
+    js::night::NightMaybeStopPretenuring(cx);
   }
   if (RtState(cx).prevSliceCallback) {
     RtState(cx).prevSliceCallback(cx, progress, desc);
@@ -4796,6 +4818,18 @@ static unsigned InitAttrFlags(uint32_t kind) {
   }
 }
 
+// The index of the literal's row at `cell`.
+static uint32_t LiteralRow(JSContext* cx, uint32_t cell) {
+  return cell ? (cell - RtEnv(cx).allocCellsPtr) / js::night::Night_allocCellBytes
+              : 0;
+}
+
+// Where to allocate a literal of the row at `cell`, or 0 if it has none.
+static js::NewObjectKind LiteralKind(JSContext* cx, uint32_t cell, uint32_t row) {
+  return cell && js::night::NightIsPretenured(cx, row) ? js::TenuredObject
+                                                       : js::GenericObject;
+}
+
 // Object literal: a fresh empty `{}`. The translator's following init_prop/
 // init_elem calls define its properties in source order. Fills the site's
 // inline-alloc cell so subsequent allocations bump inline.
@@ -4809,17 +4843,19 @@ bool night_runtime_new_object(JSContext* cx, uint32_t top, uint32_t cell,
   // layout row is longer (`nslots`, the compiler's) gets a kind with a
   // fixed slot for each field: a predicted field in a dynamic slot clears
   // SLOTS, on every allocation.
+  uint32_t row = LiteralRow(cx, cell);
   js::gc::AllocKind kind = js::NewObjectGCKind();
   if (nslots > js::gc::GetGCKindSlots(kind)) {
     kind = js::gc::GetGCObjectKind(std::min<size_t>(nslots, js::NativeObject::MAX_FIXED_SLOTS));
   }
-  JSObject* obj = js::NewPlainObjectWithAllocKind(cx, kind);
+  JSObject* obj =
+      js::NewPlainObjectWithAllocKind(cx, kind, LiteralKind(cx, cell, row));
   if (!obj) {
     return false;
   }
   if (cell && RtState(cx).nurseryInlineOK) {
-    js::night::NightFillAllocCellObject(LinMem<js::night::NightAllocCell>(cell),
-                                        obj);
+    js::night::NightFillLiteralCellObject(
+        cx, LinMem<js::night::NightLiteralCell>(cell), row, obj);
   }
   WriteNightOut(top, JS::ObjectValue(*obj).asRawBits());
   return true;
@@ -4829,13 +4865,15 @@ bool night_runtime_new_object(JSContext* cx, uint32_t top, uint32_t cell,
 bool night_runtime_new_array(JSContext* cx, uint32_t top, uint32_t length,
                              uint32_t cell) {
   SetNightTop(cx, top);
-  JS::RootedObject arr(cx, JS::NewArrayObject(cx, length));
+  uint32_t row = LiteralRow(cx, cell);
+  JS::RootedObject arr(
+      cx, js::NewDenseFullyAllocatedArray(cx, length, LiteralKind(cx, cell, row)));
   if (!arr) {
     return false;
   }
   if (cell && RtState(cx).nurseryInlineOK) {
-    js::night::NightFillAllocCellArray(
-        LinMem<js::night::NightArrayAllocCell>(cell), arr, length);
+    js::night::NightFillLiteralCellArray(
+        cx, LinMem<js::night::NightLiteralCell>(cell), row, arr, length);
   }
   WriteNightOut(top, JS::ObjectValue(*arr).asRawBits());
   return true;
@@ -5332,7 +5370,7 @@ static void NightCensusTrace(uint32_t kind, uint64_t id) {
     RtCensus(cx).trace--;
     fprintf(stderr, "night: trace kind %u id %llu epoch %llu\n", kind,
             (unsigned long long)id,
-            (unsigned long long)RtState(cx).stampEpoch);
+            (unsigned long long)StampEpoch(cx));
   }
 }
 
@@ -5352,7 +5390,7 @@ int32_t night_runtime_census(uint32_t kind, uint32_t id) {
   if (!RtCensus(cx).counts) {
     RtCensus(cx).counts = new std::map<uint64_t, uint64_t>();
     RtCensus(cx).depart = new std::vector<NightDepartCells>{
-        {kNightNoDepart, kNightNoDepart, false, RtState(cx).stampEpoch}};
+        {kNightNoDepart, kNightNoDepart, false, StampEpoch(cx)}};
     atexit(NightCensusDump);
   }
   if (kind == 70) {
@@ -5369,13 +5407,13 @@ int32_t night_runtime_census(uint32_t kind, uint32_t id) {
   if (kind == 60) {
     if (RtCensus(cx).depart->size() < kNightDepartMaxDepth) {
       NightDepartCells c = RtCensus(cx).depart->back();
-      c.epochAtPush = RtState(cx).stampEpoch;
+      c.epochAtPush = StampEpoch(cx);
       RtCensus(cx).depart->push_back(c);
     }
   } else if (kind == 61) {
     if (RtCensus(cx).depart->size() > 1) {
       RtCensus(cx).lastCallIntact =
-          RtCensus(cx).depart->back().epochAtPush == RtState(cx).stampEpoch;
+          RtCensus(cx).depart->back().epochAtPush == StampEpoch(cx);
       RtCensus(cx).depart->pop_back();
     }
   } else if (kind == 65) {
@@ -5414,7 +5452,7 @@ extern "C++" {
 namespace js {
 void NightBumpStampEpoch(uint32_t site, uint32_t oldWord) {
   JSContext* cx = CurrentNightContext();
-  RtState(cx).stampEpoch++;
+  StampEpoch(cx)++;
   NightNoteEpochBump(site, oldWord);
 }
 
@@ -7056,6 +7094,72 @@ bool night_runtime_concat(JSContext* cx, uint32_t top, uint64_t a, uint64_t b) {
   return true;
 }
 
+// Copy `n` chars, at most 16, without a `memory.copy`, which has a high fixed
+// cost.
+static MOZ_ALWAYS_INLINE void CopyShort(JS::Latin1Char* to,
+                                        const JS::Latin1Char* from, size_t n) {
+  MOZ_ASSERT(n <= 16);
+  auto ends = [&](auto word) {
+    decltype(word) last;
+    memcpy(&word, from, sizeof(word));
+    memcpy(&last, from + n - sizeof(word), sizeof(word));
+    memcpy(to, &word, sizeof(word));
+    memcpy(to + n - sizeof(word), &last, sizeof(word));
+  };
+  if (n >= 8) {
+    ends(uint64_t(0));
+  } else if (n >= 4) {
+    ends(uint32_t(0));
+  } else if (n >= 2) {
+    ends(uint16_t(0));
+  } else if (n) {
+    *to = *from;
+  }
+}
+
+// `a + b` of a short linear Latin-1 string and an int32, in either order, as
+// one inline string. Returns null, with no error reported, for other operands
+// or if the allocation needs a GC. The empty string is left to the engine,
+// which has cached strings for many numbers.
+static JSString* ConcatShortInt32(JSContext* cx, const JS::Value& a,
+                                  const JS::Value& b) {
+  constexpr size_t kMaxLength = JSFatInlineString::MAX_LENGTH_LATIN1;
+  constexpr size_t kMaxDigits = 11;  // "-2147483648"
+  bool stringFirst = a.isString();
+  const JS::Value& num = stringFirst ? b : a;
+  const JS::Value& other = stringFirst ? a : b;
+  if (!num.isInt32() || !other.isString()) {
+    return nullptr;
+  }
+  JSString* str = other.toString();
+  size_t strLength = str->length();
+  if (!strLength || strLength > kMaxLength - kMaxDigits || !str->isLinear() ||
+      !str->hasLatin1Chars()) {
+    return nullptr;
+  }
+
+  // Written backwards from the end of `digits`.
+  JS::Latin1Char digits[kMaxDigits];
+  size_t start = kMaxDigits;
+  int32_t i = num.toInt32();
+  uint32_t rest = i < 0 ? 0 - uint32_t(i) : uint32_t(i);
+  do {
+    digits[--start] = '0' + rest % 10;
+    rest /= 10;
+  } while (rest);
+  if (i < 0) {
+    digits[--start] = '-';
+  }
+
+  size_t numLength = kMaxDigits - start;
+  JS::Latin1Char chars[kMaxLength] = {};
+  JS::AutoCheckCannotGC nogc;
+  CopyShort(chars + (stringFirst ? 0 : numLength),
+            str->asLinear().latin1Chars(nogc), strLength);
+  CopyShort(chars + (stringFirst ? strLength : 0), digits + start, numLength);
+  return js::NewInlineString<js::NoGC>(cx, chars, strLength + numLength);
+}
+
 bool night_runtime_add(JSContext* cx, uint32_t top, uint64_t a, uint64_t b) {
   SetNightTop(cx, top);
   // String + string is the dominant non-numeric `+` population (the inline
@@ -7071,6 +7175,10 @@ bool night_runtime_add(JSContext* cx, uint32_t top, uint64_t a, uint64_t b) {
       if (!res) {
         return false;
       }
+      WriteNightOut(top, JS::StringValue(res).asRawBits());
+      return true;
+    }
+    if (JSString* res = ConcatShortInt32(cx, av, bv)) {
       WriteNightOut(top, JS::StringValue(res).asRawBits());
       return true;
     }

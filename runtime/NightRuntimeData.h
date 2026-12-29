@@ -7,9 +7,15 @@
 #include <stddef.h>  // offsetof
 #include <stdint.h>  // uint32_t
 
+#include <vector>
+
 #include "js/RootingAPI.h"  // JS::PersistentRooted
 #include "js/TypeDecls.h"  // JSContext
 #include "runtime/NightRegionShape.h"  // Night_regexLeaf*
+
+namespace js::gc {
+class AllocSite;
+}  // namespace js::gc
 
 namespace js {
 namespace night {
@@ -77,6 +83,11 @@ struct NightRuntimeData {
   uint64_t regexNightFallbacks = 0;
 
   NightRegexLeafBlock regexLeaf = {};
+
+  // The allocation sites of the literal rows (NightAllocCell), by row, created
+  // when a row is first filled. Nursery cells point to them, so they are never
+  // freed.
+  std::vector<js::gc::AllocSite*> literalSites;
 
   // The global that the compiled code runs in. GC callbacks and hooks need it,
   // since they may run in another realm or in none. Null once the runtime is

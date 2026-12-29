@@ -949,6 +949,9 @@ pub fn print_func_with(m: &Module, f: &Func, note: &dyn Fn(crate::mir::entity::I
                 if at.ta_poly {
                     items.push("ta=1".to_string());
                 }
+                if at.concat {
+                    items.push("concat=1".to_string());
+                }
                 write!(out, " @{{{}}}", items.join(", ")).unwrap();
             }
             if let Some(w) = f.witness(inst) {

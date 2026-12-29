@@ -796,6 +796,7 @@ mod tests {
             objects: vec![SourceObject::Script(script)],
             global_object: None,
             selfhosted: Vec::new(),
+            host: None,
             regex_programs: Vec::new(),
         }
     }

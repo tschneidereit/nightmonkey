@@ -286,6 +286,9 @@ pub struct LikelyFacts {
     pub this_layouts: HashMap<ScriptId, (LayoutKey, LayoutKey)>,
     /// Predicted instance layout per class, keyed by layout key.
     pub classes: HashMap<LayoutKey, ClassFacts>,
+    /// Additions that likely concatenate: an operand may be a string, and the
+    /// operands aren't both possibly numbers.
+    pub concat_sites: HashSet<Site>,
     /// Per-property-site likely receiver: (lo key, hi
     /// key, predicted slot, mask). lo == hi = exact ctor-class fact
     /// (narrowed `this`); lo < hi = range fact over the group table OR a

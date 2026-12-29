@@ -18,8 +18,10 @@
 #include "vm/StringType.h"
 
 #include "gc/Nursery.h"
+#include "gc/Pretenuring.h"
 #include "gc/StoreBuffer.h"  // js::gc::StoreBuffer::putSlot (post-barrier)
 #include "gc/StoreBuffer-inl.h"  // js::gc::StoreBuffer::putWholeCell
+#include "js/Prefs.h"
 #include "js/Realm.h"        // JS::Realm::offsetOfActiveGlobal
 #include "runtime/NightRegionShape.h"  // Night_allocCellBytes, Night_constructCellBytes
 #include "runtime/NightRuntimeData.h"
@@ -286,7 +288,7 @@ static_assert(JS::shadow::String::LATIN1_CHARS_BIT == (1u << 10),
 // compiler/src/wasm/mir/lower.rs, where the loads are emitted. A construct row opens with an
 // alloc row, so NightFillAllocCellObject fills it unchanged.
 static_assert(sizeof(NightAllocCell) == 20, "ALLOC_CELL fields");
-static_assert(sizeof(NightArrayAllocCell) <= js::night::Night_allocCellBytes,
+static_assert(sizeof(NightLiteralCell) == js::night::Night_allocCellBytes,
               "ALLOC_CELL_BYTES");
 static_assert(sizeof(NightConstructCell) <= js::night::Night_constructCellBytes,
               "CONSTRUCT_CELL_BYTES");
@@ -297,12 +299,23 @@ static_assert(offsetof(NightAllocCell, elementsWord) == 12,
               "alloc cell elements@12");
 static_assert(offsetof(NightAllocCell, headerWord) == 16,
               "alloc cell header@16");
-static_assert(offsetof(NightArrayAllocCell, elemFlags) == 20,
+static_assert(offsetof(NightLiteralCell, elemFlags) == 20,
               "array cell elemFlags@20");
-static_assert(offsetof(NightArrayAllocCell, capacity) == 24,
+static_assert(offsetof(NightLiteralCell, capacity) == 24,
               "array cell capacity@24");
-static_assert(offsetof(NightArrayAllocCell, length) == 28,
+static_assert(offsetof(NightLiteralCell, length) == 28,
               "array cell length@28");
+static_assert(offsetof(NightLiteralCell, freeList) ==
+              js::night::Night_allocCellFreeListOff);
+static_assert(offsetof(NightLiteralCell, thingSize) ==
+              js::night::Night_allocCellThingSizeOff);
+static_assert(offsetof(NightLiteralCell, tenuredShape) ==
+              js::night::Night_allocCellTenuredShapeOff);
+// Compiled code finds an object's site through the nursery cell header, whose
+// low bits hold the trace kind.
+static_assert(uint32_t(JS::TraceKind::Object) == 0);
+static_assert(gc::AllocSite::offsetOfNurseryAllocCount() ==
+              js::night::Night_allocSiteCountOff);
 static_assert(offsetof(NightConstructCell, ctorShape) == 20,
               "construct cell ctorShape@20");
 static_assert(sizeof(NightLambdaCell) <= js::night::Night_constructCellBytes,
@@ -484,15 +497,93 @@ bool NightFillEnvCell(NightEnvCell* cell, JSObject* callobj) {
   return true;
 }
 
-// Only a nursery ArrayObject whose elements live inside the cell (fixed)
-// with initializedLength 0 qualifies. The in-cell layout is what makes
-// totalSize = elemOffset + capacity * sizeof(Value): the elements vector
-// fills the alloc kind exactly.
-bool NightFillAllocCellArray(NightArrayAllocCell* cell, JSObject* obj,
-                             uint32_t length) {
-  if (!cell || !gc::IsInsideNursery(obj) || !obj->is<ArrayObject>()) {
+// The address of `zone`'s free list pointer for `kind`.
+static uint32_t FreeListAddress(JS::Zone* zone, gc::AllocKind kind) {
+  // `free_list_alloc` in lower.rs loads the bounds of the list's span from
+  // these offsets.
+  MOZ_RELEASE_ASSERT(gc::FreeSpan::offsetOfFirst() == 0);
+  MOZ_RELEASE_ASSERT(gc::FreeSpan::offsetOfLast() == 2);
+  return uint32_t(
+      reinterpret_cast<uintptr_t>(zone->arenas.addressOfFreeList(kind)));
+}
+
+// The site of `row`, created if needed, or null if pretenuring is off.
+static gc::AllocSite* LiteralSite(JSContext* cx, uint32_t row) {
+  if (!JS::Prefs::site_based_pretenuring()) {
+    return nullptr;
+  }
+  auto& sites = NightData(cx).literalSites;
+  if (row >= sites.size()) {
+    sites.resize(row + 1, nullptr);
+  }
+  if (!sites[row]) {
+    // A site without a script, as the engine uses for WebAssembly structs.
+    if (auto* site = js_new<gc::AllocSite>()) {
+      site->initWasm(cx->zone());
+      sites[row] = site;
+    }
+  }
+  return sites[row];
+}
+
+// Write the words that differ between a nursery and a tenured `obj` of `shape`.
+// The shape word arms the row, so it is written last.
+static void FillLiteralCellTail(JSContext* cx, NightLiteralCell* cell,
+                                uint32_t row, NativeObject* obj) {
+  uint32_t shape = uint32_t(reinterpret_cast<uintptr_t>(obj->shape()));
+  if (gc::IsInsideNursery(obj)) {
+    if (gc::AllocSite* site = LiteralSite(cx, row)) {
+      cell->alloc.headerWord = uint32_t(
+          gc::NurseryCellHeader::MakeValue(site, JS::TraceKind::Object));
+    }
+    cell->freeList = 0;
+    cell->alloc.shape = shape;
+    return;
+  }
+  gc::AllocKind kind = obj->asTenured().getAllocKind();
+  cell->alloc.shape = 0;
+  cell->thingSize = uint32_t(gc::Arena::thingSize(kind));
+  cell->tenuredShape = shape;
+  cell->freeList = FreeListAddress(obj->zone(), kind);
+}
+
+// Whether the inline path can replay `obj`: allocated in the nursery, or in the
+// tenured heap for a pretenured row.
+static bool CanFillLiteralCell(JSContext* cx, uint32_t row, JSObject* obj) {
+  return CanAllocateInline() &&
+         gc::IsInsideNursery(obj) != NightIsPretenured(cx, row);
+}
+
+// Like `NightFillAllocCellObject`, for a literal's row.
+bool NightFillLiteralCellObject(JSContext* cx, NightLiteralCell* cell,
+                                uint32_t row, JSObject* obj) {
+  if (!cell || !CanFillLiteralCell(cx, row, obj) || !obj->is<PlainObject>()) {
     return false;
   }
+  NativeObject* nobj = &obj->as<NativeObject>();
+  if (!nobj->shape()->isShared() || nobj->shape()->asShared().slotSpan() != 0 ||
+      nobj->hasDynamicSlots()) {
+    return false;
+  }
+  if (gc::IsInsideNursery(obj)) {
+    gc::AllocKind kind = gc::GetGCObjectKind(nobj->numFixedSlots());
+    cell->alloc.totalSize =
+        uint32_t(gc::Arena::thingSize(kind) + Nursery::nurseryCellHeaderSize());
+  }
+  RawObjectWords words(obj);
+  cell->alloc.slotsWord = words.slots;
+  cell->alloc.elementsWord = words.elements;
+  cell->alloc.headerWord = words.header;
+  FillLiteralCellTail(cx, cell, row, nobj);
+  return true;
+}
+
+// Only an ArrayObject whose elements live inside the cell (fixed) with
+// initializedLength 0 qualifies. The elements then fill the alloc kind exactly,
+// so totalSize is elemOffset + capacity * sizeof(Value).
+// Fill the words that the cells of arrays have in common, all but the shape.
+template <typename Cell>
+static bool FillArrayCellWords(Cell* cell, JSObject* obj, uint32_t length) {
   ArrayObject* arr = &obj->as<ArrayObject>();
   if (!arr->shape()->isShared() || arr->getDenseInitializedLength() != 0 ||
       arr->length() != length || arr->hasDynamicSlots()) {
@@ -505,7 +596,7 @@ bool NightFillAllocCellArray(NightArrayAllocCell* cell, JSObject* obj,
     return false;  // dynamic (heap) or shared-empty elements: not replayable
   }
   uint32_t capacity = arr->getDenseCapacity();
-  if (capacity < length || arr->length() != length) {
+  if (capacity < length) {
     return false;
   }
   // ObjectElements::flags has no public accessor; read it at the engine's own
@@ -521,13 +612,100 @@ bool NightFillAllocCellArray(NightArrayAllocCell* cell, JSObject* obj,
   cell->elemFlags = elemFlags;
   cell->capacity = capacity;
   cell->length = length;
-  cell->alloc.shape = uint32_t(reinterpret_cast<uintptr_t>(arr->shape()));
   return true;
+}
+
+bool NightFillAllocCellArray(NightArrayAllocCell* cell, JSObject* obj,
+                             uint32_t length) {
+  if (!cell || !CanAllocateInline() || !gc::IsInsideNursery(obj) ||
+      !obj->is<ArrayObject>() || !FillArrayCellWords(cell, obj, length)) {
+    return false;
+  }
+  cell->alloc.shape = uint32_t(reinterpret_cast<uintptr_t>(obj->shape()));
+  return true;
+}
+
+bool NightFillLiteralCellArray(JSContext* cx, NightLiteralCell* cell,
+                               uint32_t row, JSObject* obj, uint32_t length) {
+  if (!cell || !CanFillLiteralCell(cx, row, obj) || !obj->is<ArrayObject>() ||
+      !FillArrayCellWords(cell, obj, length)) {
+    return false;
+  }
+  FillLiteralCellTail(cx, cell, row, &obj->as<ArrayObject>());
+  return true;
+}
+
+// ==========================================================================
+// Pretenuring of literals
+// ==========================================================================
+
+bool NightIsPretenured(JSContext* cx, uint32_t row) {
+  auto& sites = NightData(cx).literalSites;
+  return row < sites.size() && sites[row] &&
+         sites[row]->initialHeap() == gc::Heap::Tenured;
+}
+
+void NightNoteLiteralAllocations(JSContext* cx) {
+  auto** list = static_cast<gc::AllocSite**>(
+      cx->nursery().addressOfNurseryAllocatedSites());
+  for (gc::AllocSite* site : NightData(cx).literalSites) {
+    if (!site || site->isInAllocatedList() ||
+        site->allocCount() < gc::NormalSiteAttentionThreshold) {
+      continue;
+    }
+    // Insert the site as MacroAssembler::updateAllocSite does.
+    *reinterpret_cast<gc::AllocSite**>(
+        reinterpret_cast<uintptr_t>(site) +
+        gc::AllocSite::offsetOfNextNurseryAllocated()) = *list;
+    *list = site;
+  }
+}
+
+void NightRetirePretenuredRows(JSContext* cx, NightLiteralCell* rows) {
+  for (uint32_t row = 0; row < NightData(cx).literalSites.size(); row++) {
+    if (rows[row].alloc.shape && NightIsPretenured(cx, row)) {
+      rows[row].alloc.shape = 0;
+    }
+  }
+}
+
+void NightMaybeStopPretenuring(JSContext* cx) {
+  // The engine's threshold for sites it can't reset individually is lower. A
+  // site here is quick to pretenure again.
+  static constexpr double kMinSurvivalRate = 0.5;
+  JS::Zone* zone = NightData(cx).zone();
+  double rate;
+  if (!zone || !zone->pretenuring.calculateYoungTenuredSurvivalRate(&rate) ||
+      rate >= kMinSurvivalRate) {
+    return;
+  }
+  for (gc::AllocSite* site : NightData(cx).literalSites) {
+    if (site && site->zone() == zone &&
+        site->initialHeap() == gc::Heap::Tenured) {
+      MOZ_ASSERT(!site->isInAllocatedList());
+      // Nursery cells may still point to the site, so reuse its memory.
+      new (site) gc::AllocSite();
+      site->initWasm(zone);
+    }
+  }
+}
+
+uint32_t NightTenuredRopeFreeList(JSContext* cx) {
+  static_assert(sizeof(JSString) == 16, "ROPE_BYTES");
+  JS::Zone* zone = NightData(cx).zone();
+  if (!zone || !CanAllocateInline()) {
+    return 0;
+  }
+  return FreeListAddress(zone, gc::AllocKind::STRING);
 }
 
 // ==========================================================================
 // Write barriers
 // ==========================================================================
+
+// Like the JIT, buffer a whole object rather than one edge, unless it is large.
+// This only sets a bit in the object's arena, where an edge is hashed.
+static constexpr uint32_t kMaxWholeCellSlots = 256;
 
 void NightPostWriteBarrier(uint64_t ownerBits, uint32_t slot,
                            uint64_t valBits) {
@@ -537,7 +715,11 @@ void NightPostWriteBarrier(uint64_t ownerBits, uint32_t slot,
   MOZ_ASSERT(cell->storeBuffer(), "post-barrier called for a tenured value");
   NativeObject* owner =
       &JS::Value::fromRawBits(ownerBits).toObject().as<NativeObject>();
-  cell->storeBuffer()->putSlot(owner, HeapSlot::Slot, slot, 1);
+  if (owner->slotSpan() > kMaxWholeCellSlots) {
+    cell->storeBuffer()->putSlot(owner, HeapSlot::Slot, slot, 1);
+  } else {
+    cell->storeBuffer()->putWholeCell(owner);
+  }
 }
 
 // The element edge is a DIFFERENT store-buffer edge than the slot one, and
@@ -551,8 +733,12 @@ void NightPostWriteBarrierElem(uint64_t ownerBits, uint32_t index,
   MOZ_ASSERT(cell->storeBuffer(), "post-barrier called for a tenured value");
   NativeObject* owner =
       &JS::Value::fromRawBits(ownerBits).toObject().as<NativeObject>();
-  cell->storeBuffer()->putSlot(owner, HeapSlot::Element,
-                               owner->unshiftedIndex(index), 1);
+  if (owner->getDenseInitializedLength() > kMaxWholeCellSlots) {
+    cell->storeBuffer()->putSlot(owner, HeapSlot::Element,
+                                 owner->unshiftedIndex(index), 1);
+  } else {
+    cell->storeBuffer()->putWholeCell(owner);
+  }
 }
 
 // The JIT's whole-cell post barrier (jit::PostWriteBarrier): tenured `cell`

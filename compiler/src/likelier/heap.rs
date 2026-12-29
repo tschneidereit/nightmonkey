@@ -2460,6 +2460,40 @@ impl Solver<'_> {
         }
     }
 
+    /// The `+` sites that likely concatenate strings, from the final states of
+    /// the live contexts: values that nothing is known about don't count.
+    pub(super) fn concat_sites(&mut self) -> rustc_hash::FxHashSet<Site> {
+        let mut adds = vec![];
+        for (&sid, cons) in &self.engine.script_cons {
+            for &c in cons {
+                if let Constraint::Arith { op: super::types::NumOp::Add, a, b: Some(b), pc, .. } =
+                    &self.engine.cons[c.0 as usize]
+                {
+                    adds.push((sid, *a, *b, *pc));
+                }
+            }
+        }
+        let mut sites = rustc_hash::FxHashSet::default();
+        for (sid, a, b, pc) in adds {
+            let ctxs = self.engine.live_ctxs.get(&sid).cloned().unwrap_or_default();
+            let mut prims = [Prims::EMPTY; 2];
+            for ctx in ctxs {
+                for (p, k) in prims.iter_mut().zip([a, b]) {
+                    let id = self.engine.resolve(sid, ctx, k);
+                    let ts = self.engine.ts(id);
+                    if !Self::unresolved_recv(ts) {
+                        *p |= ts.prims;
+                    }
+                }
+            }
+            let num = |p: Prims| p.intersects(crate::opsem::NUM);
+            if prims.iter().any(|p| p.intersects(PRIM_STRING)) && !(num(prims[0]) && num(prims[1])) {
+                sites.insert(Site::new(sid, pc));
+            }
+        }
+        sites
+    }
+
     fn observe_final_recv(agreed: &mut Agreed<ClassId>, ts: &TypeSet, sv: &Self) {
         if Self::unresolved_recv(ts) {
             return;
@@ -2529,6 +2563,7 @@ mod tests {
             objects: Vec::new(),
             global_object: None,
             selfhosted: Vec::new(),
+            host: None,
             regex_programs: Vec::new(),
         }
     }

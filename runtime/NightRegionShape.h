@@ -112,18 +112,20 @@ namespace night {
   _(argsDynCodeFuseOff, 12)                                                    \
   /* Inline string block, right after the args metadata: [emptyString @0, */  \
   /* string nursery header @4, its alloc site's count address @8, the    */  \
-  /* guarded-chain table's address @12, &MapObject::class_ @16, unused   */  \
-  /* @20..@28, stamp-epoch                                                */  \
-  /* address @28, unused (0) @32,                                         */  \
+  /* guarded-chain table's address @12, &MapObject::class_ @16, the      */  \
+  /* address of the tenured strings' free list pointer @20, or 0 unless   */  \
+  /* the header word is 0, the global lexical environment @24, unused @28,  */  \
+  /* the active iterators' address @32,                                   */  \
   /* &PlainObject::class_ @36]. The header word is 0 while the zone does  */  \
   /* not allocate strings in the nursery; the runtime refreshes it after  */  \
   /* every GC, the only place the zone's flag moves.                      */  \
-  _(strlitBlockBytes, 56)                                                      \
+  _(strlitBlockBytes, 144)                                                     \
   _(strlitEmptyStringOff, 0)                                                   \
   _(strlitStrHeaderOff, 4)                                                     \
   _(strlitStrCountAddrOff, 8)                                                  \
   _(strlitGchainAddrOff, 12)                                                   \
   _(strlitMapClassOff, 16)                                                     \
+  _(strlitStrFreeListOff, 20)                                                  \
   _(strlitGlobalLexicalOff, 24)                                                \
   /* A binding row's entry has this bit if the slot is in the global       */  \
   /* lexical environment, whose address the strlit block then holds.       */  \
@@ -148,7 +150,9 @@ namespace night {
   _(icPrimNumberShape, 2)                                                      \
   _(icPrimBooleanShape, 3)                                                     \
   _(icPrimStringShape, 6)                                                      \
-  _(strlitStampEpochAddrOff, 28)                                               \
+  /* The stamp epoch (u64): the runtime and compiled code add to it when a  */ \
+  /* class word loses a claim.                                              */ \
+  _(strlitStampEpochOff, 128)                                                  \
   _(strlitEnumeratorsOff, 32)                                                  \
   _(strlitPlainClassOff, 36)                                                   \
   /* A regexp exec/test with no match, decided in compiled code (MIR's     */  \
@@ -191,7 +195,15 @@ namespace night {
   /* its structs against them. (The call, intrinsic and inline-of cell rows */ \
   /* are written only by compiled code and read back only by it, so their   */ \
   /* sizes are not shared and stay in translate.rs.)                        */ \
-  _(allocCellBytes, 32)                                                        \
+  _(allocCellBytes, 48)                                                        \
+  /* A row's words for allocating in the tenured heap: the address of the  */  \
+  /* free list pointer (0 if the site isn't pretenured), the cell size and */  \
+  /* the shape.                                                            */  \
+  _(allocCellFreeListOff, 32)                                                  \
+  _(allocCellThingSizeOff, 36)                                                 \
+  _(allocCellTenuredShapeOff, 40)                                              \
+  /* js::gc::AllocSite::nurseryAllocCount                                  */  \
+  _(allocSiteCountOff, 16)                                                     \
   _(constructCellBytes, 56)                                                    \
   /* Per-binding value-fuse cells (gGlobalVals, after the slot rows):      */  \
   /* [bits u64 @0][fuse word u32 @8][pad]. Fuse states: 0 unarmed, 1       */  \
@@ -234,8 +246,8 @@ static_assert(Night_taClassDdaFuseOff + 4 <= Night_taClassBlockBytes,
               "the emulates-undefined fuse address must fit the TA pad");
 static_assert(Night_argsDynCodeFuseOff + 4 <= Night_argsClassBlockBytes,
               "the dyncode fuse word must fit the args block");
-static_assert(Night_strlitStampEpochAddrOff + 4 <= Night_strlitBlockBytes,
-              "the stamp-epoch address must fit the strlit block");
+static_assert(Night_strlitStampEpochOff + 8 <= Night_strlitBlockBytes,
+              "the stamp epoch must fit the strlit block");
 static_assert(Night_strlitEnumeratorsOff + 4 <= Night_strlitBlockBytes,
               "the active-iterator list address must fit the strlit block");
 static_assert((Night_bindingFuseArmed & 1) && (Night_bindingFusePredicted & 1) &&
@@ -259,8 +271,6 @@ static_assert((Night_regexLeafRows & (Night_regexLeafRows - 1)) == 0,
               "the regex-leaf rows are a power of two");
 static_assert(Night_strlitPlainClassOff + 4 <= Night_strlitBlockBytes,
               "the plain-object class must fit the strlit block");
-static_assert(Night_strlitMapClassOff + 4 <= Night_strlitStampEpochAddrOff,
-              "the strlit host words must not overlap the epoch address");
 
 // The three block bases C++ recomputes off propicGenPtr, in one place so the
 // arithmetic exists once. `genBase` is `gEnv.propicGenPtr`.

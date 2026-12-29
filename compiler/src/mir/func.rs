@@ -219,6 +219,9 @@ pub struct Attachment {
     /// An element site whose receivers are typed arrays of several kinds
     /// (`elem_poly_sites`): its generic op probes them (`ta=1`).
     pub ta_poly: bool,
+    /// An addition that likely concatenates strings (`concat_sites`): its
+    /// lowering tests for them first (`concat=1`).
+    pub concat: bool,
 }
 
 /// A prediction witness (§4.5): what likelier says the op may invalidate.

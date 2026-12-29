@@ -187,6 +187,7 @@ pub fn translate_script(
         &f,
         baseline::layout::FrameLayout::of(script),
         lower::LowerOpts {
+            host: ctx.source.host,
             stress: ctx.opts.mir_stress,
             exit_census: ctx.opts.instrument.mir_exits,
             block_census: ctx.opts.instrument.blocks,

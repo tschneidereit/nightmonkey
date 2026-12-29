@@ -52,6 +52,7 @@ use waffle::{
 use crate::ids::{Pc, ScriptId};
 use crate::mir;
 use crate::mir::func::{Edge, EdgeArg, RootKind};
+use crate::mir::module::Region;
 use crate::mir::ops::{
     frame_parts, ArithOp, BindingCheck, BitOp, Cc, ConstVal, F64Op, JsBinop, JsCc, JsUnop, MathFn,
     NumRepr, Opcode, UnboxKind,
@@ -212,6 +213,9 @@ impl waffle::PrintDecorator for VizMarks {
 /// A generic call of a native goes straight to it (`native_dispatch`).
 const NATIVE_ROUTE: bool = true;
 
+/// The fewest cases for which `switch.str` branches on the length first.
+const SWITCH_BY_LENGTH_CASES: usize = 8;
+
 /// A for-in's start from its object's shape's cached iterator, inline
 /// (`iter_from_shape`).
 const ITER_FROM_SHAPE: bool = true;
@@ -320,6 +324,13 @@ pub fn resume_words(f: &mir::Func) -> Vec<ResumeWord> {
     out.into_iter().collect()
 }
 
+/// Whether a Value of type `t` is an object with a layout claim or `null`:
+/// only `mir::rejoin` makes this type.
+fn is_proven_or_null(t: &MType) -> bool {
+    let tags = TagSet::OBJECT.union(TagSet::prims(PRIM_NULL));
+    matches!(t, MType::Val(v) if v.tags == tags && v.obj.layout.is_some())
+}
+
 /// The tags a value of MIR type `t` may have, boxed.
 fn value_tags(t: &MType) -> TagSet {
     match t {
@@ -407,6 +418,9 @@ fn is_managed(t: &MType) -> bool {
 
 struct Lower<'a> {
     h: Helpers,
+    /// A boxed value and its possible tags, if the next instruction branches on
+    /// its ToBoolean (`only_branches`).
+    branch_value: Option<(Value, TagSet)>,
     f: &'a mir::Func,
     layout: FrameLayout,
     body: FunctionBody,
@@ -528,6 +542,7 @@ struct Lower<'a> {
     cur_frame: u32,
     baseline_calls: Vec<Value>,
     /// The stress mode's period (`Options::mir_stress`); 0 = off.
+    host: Option<crate::source::HostAddrs>,
     stress: u32,
     /// While a `guard.layout` is lowered: its word, identity and keys, for
     /// the guard census's miss reason.
@@ -619,6 +634,13 @@ struct Lower<'a> {
     /// Each property name's predicted (layout stamp key, byte offset)
     /// pairs (`layout_addpred_in`), for the inline add arm.
     add_preds: BTreeMap<mir::entity::AtomId, Vec<(u32, u32)>>,
+    /// The results of array literals' allocations, with their lengths
+    /// (`array_literals`).
+    array_literals: BTreeMap<mir::Value, u32>,
+    /// The address of the element that each `load_elem` lowered so far reads.
+    elem_addrs: BTreeMap<mir::Inst, Value>,
+    /// The `store_elem`s lowered so far that `loaded_elem` had an address for.
+    loaded_stores: BTreeSet<mir::Inst>,
 }
 
 /// An edge into a block not entered yet: its own waffle block, filled in
@@ -653,6 +675,8 @@ pub(super) const UNKNOWN_ADD_PREDS: &[(u32, u32)] = &[(0, 0)];
 /// Per-script lowering choices besides the function itself.
 #[derive(Clone, Default)]
 pub struct LowerOpts {
+    /// `Source::host`.
+    pub host: Option<crate::source::HostAddrs>,
     /// The stress mode's period (`Options::mir_stress`); 0 = off.
     pub stress: u32,
     /// Count every exit (`--mir-exit-census`).
@@ -730,6 +754,40 @@ fn lazy_switch_strs(f: &mir::Func) -> BTreeMap<mir::Value, mir::entity::AtomId> 
     strs
 }
 
+/// The block params that always hold the array an array literal's
+/// `js.rt.newarray` made, with the literal's length.
+fn array_literals(f: &mir::Func) -> BTreeMap<mir::Value, u32> {
+    use crate::mir::ops::RtOp;
+    let mut sources: BTreeMap<mir::Value, Option<mir::Inst>> = BTreeMap::new();
+    for &b in &f.layout {
+        for &i in &f.blocks[b].insts {
+            let d = &f.insts[i];
+            let array = matches!(d.op, Opcode::JsRt(RtOp::NewArray(_)));
+            for e in &d.succs {
+                for (&p, arg) in f.blocks[e.block].params.iter().zip(&e.args) {
+                    let source = (array && *arg == EdgeArg::Out(0)).then_some(i);
+                    let known = *sources.entry(p).or_insert(source);
+                    if known != source {
+                        sources.insert(p, None);
+                    }
+                }
+            }
+        }
+    }
+    for r in &f.roots {
+        for p in &f.blocks[r.block].params {
+            sources.remove(p);
+        }
+    }
+    sources
+        .into_iter()
+        .filter_map(|(p, source)| match f.insts[source?].op {
+            Opcode::JsRt(RtOp::NewArray(len)) => Some((p, len)),
+            _ => None,
+        })
+        .collect()
+}
+
 pub fn lower<'a>(
     m: &mut Module,
     h: Helpers,
@@ -758,6 +816,7 @@ pub fn lower<'a>(
     let root_base = layout.operand(0);
     let mut l = Lower {
         h,
+        branch_value: None,
         f,
         layout,
         body,
@@ -782,6 +841,9 @@ pub fn lower<'a>(
         framed: BTreeMap::new(),
         pending_retain: vec![],
         lazy_strs: lazy_switch_strs(f),
+        array_literals: array_literals(f),
+        elem_addrs: BTreeMap::new(),
+        loaded_stores: BTreeSet::new(),
         cur_mblock: mir::Block::from_u32(0),
         cold: false,
         epoch_same: None,
@@ -805,6 +867,7 @@ pub fn lower<'a>(
         frame_layouts: vec![layout],
         cur_frame: 0,
         baseline_calls: vec![],
+        host: o.host,
         stress: o.stress,
         guard_word: None,
         script_memo: BTreeMap::new(),
@@ -968,11 +1031,7 @@ impl<'a> Lower<'a> {
     }
 
     fn cond_br(&mut self, cond: Value, if_true: BlockTarget, if_false: BlockTarget) {
-        self.terminate(Terminator::CondBr {
-            cond,
-            if_true,
-            if_false,
-        });
+        crate::wasm::branch_on(&mut self.body, self.cur, cond, if_true, if_false);
     }
 
     fn ret(&mut self, err: Value) {
@@ -985,9 +1044,30 @@ impl<'a> Lower<'a> {
     // --- boxing ------------------------------------------------------------------
 
     fn tag_of(&mut self, v: Value) -> Value {
+        if let Some((addr, memory)) = self.just_loaded(v) {
+            let memory = MemoryArg { align: 2, offset: memory.offset + 4, ..memory };
+            return self.un(Operator::I32Load { memory }, addr, Type::I32);
+        }
         let sh = self.i64c(32);
         let hi = self.bin(Operator::I64ShrU, v, sh, Type::I64);
         self.un(Operator::I32WrapI64, hi, Type::I32)
+    }
+
+    /// The address that `v` was loaded from as an i64, if the current block did
+    /// so and hasn't written memory since.
+    fn just_loaded(&self, v: Value) -> Option<(Value, MemoryArg)> {
+        for &i in self.body.blocks[self.cur].insts.iter().rev() {
+            let ValueDef::Operator(op, args, _) = &self.body.values[i] else {
+                return None;
+            };
+            match op {
+                Operator::I64Load { memory } if i == v => return Some((self.body.arg_pool[*args][0], *memory)),
+                Operator::I32Load { .. } | Operator::I64Load { .. } => {}
+                op if op.is_pure() => {}
+                _ => return None,
+            }
+        }
+        None
     }
 
     fn tag_is(&mut self, tag: Value, t: u32) -> Value {
@@ -1001,8 +1081,18 @@ impl<'a> Lower<'a> {
         self.bin(Operator::I64Or, t, p, Type::I64)
     }
 
+    /// `x` with any NaN replaced by the canonical one, for an f64 from outside
+    /// of JS numbers. A NaN with other bits could look like a tagged Value. All
+    /// f64s in MIR are canonical: Wasm's arithmetic returns a canonical NaN,
+    /// possibly negative, unless an operand is another NaN.
+    fn canonical_nan(&mut self, x: Value) -> Value {
+        let nan = self.bin(Operator::F64Ne, x, x, Type::I32);
+        let c = self.f64c(CANONICAL_NAN_BITS);
+        self.select(Type::F64, c, x, nan)
+    }
+
     /// Box an f64 as `NumberValue` does: an int32 when it is one exactly
-    /// (not -0), else a double, with NaN canonicalized.
+    /// (not -0), else a double.
     fn box_number(&mut self, x: Value) -> Value {
         let i = self.un(Operator::I32TruncSatF64S, x, Type::I32);
         let back = self.un(Operator::F64ConvertI32S, i, Type::F64);
@@ -1011,11 +1101,8 @@ impl<'a> Lower<'a> {
         let negz = self.i64c(1 << 63);
         let not_negz = self.bin(Operator::I64Ne, bits, negz, Type::I32);
         let is_int = self.bin(Operator::I32And, exact, not_negz, Type::I32);
-        let nan = self.bin(Operator::F64Ne, x, x, Type::I32);
-        let canon = self.i64c(CANONICAL_NAN_BITS);
-        let dbl = self.select(Type::I64, canon, bits, nan);
         let int = self.box_tagged(TAG_INT32, i);
-        self.select(Type::I64, int, dbl, is_int)
+        self.select(Type::I64, int, bits, is_int)
     }
 
     /// A value of type `t` (lowered as `v`) as a boxed Value.
@@ -1180,6 +1267,7 @@ impl<'a> Lower<'a> {
     fn load_elem_unboxed(&mut self, inst: mir::Inst, g: mir::Inst, kind: UnboxKind, p: mir::Value, obj: Value, idx: Value) -> R<()> {
         let fail = self.body.add_block();
         let (addr, _) = self.elem_addr(obj, idx, fail, false);
+        self.elem_addrs.insert(inst, addr);
         let v = self.load_i64(addr, 0);
         let tag = self.tag_of(v);
         // The guard's edges see the loaded value as its block's param.
@@ -1245,14 +1333,23 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// A number Value (int32 or double) as an f64.
+    /// A number Value (int32 or double) as an f64. It branches, since engines
+    /// have no conditional move for floats.
     fn to_f64(&mut self, v: Value) -> Value {
+        let (int, dbl, join) = (self.body.add_block(), self.body.add_block(), self.body.add_block());
+        let x = self.body.add_blockparam(join, Type::F64);
         let tag = self.tag_of(v);
         let is_int = self.tag_is(tag, TAG_INT32 as u32);
+        self.cond_br(is_int, Self::to(int), Self::to(dbl));
+        self.cur = int;
         let low = self.un(Operator::I32WrapI64, v, Type::I32);
         let fi = self.un(Operator::F64ConvertI32S, low, Type::F64);
+        self.terminate(Terminator::Br { target: BlockTarget { block: join, args: vec![fi] } });
+        self.cur = dbl;
         let fd = self.un(Operator::F64ReinterpretI64, v, Type::F64);
-        self.select(Type::F64, fi, fd, is_int)
+        self.terminate(Terminator::Br { target: BlockTarget { block: join, args: vec![fd] } });
+        self.cur = join;
+        x
     }
 
     /// JS ToInt32 of an f64: its integer part modulo 2^32. `x - trunc(x /
@@ -1450,7 +1547,7 @@ impl<'a> Lower<'a> {
                 for p in &f.blocks[b].params {
                     live.remove(p);
                 }
-                live.retain(|&v| machine(&f.values[v].ty).is_some());
+                live.retain(|v| machine(&f.values[*v].ty).is_some() && !self.lazy_strs.contains_key(v));
                 if self.live_in.get(&b) != Some(&live) {
                     self.live_in.insert(b, live);
                     changed = true;
@@ -1627,6 +1724,7 @@ impl<'a> Lower<'a> {
                 },
             );
         }
+        crate::wasm::remove_unused(&mut self.body);
         waffle::passes::empty_blocks::run(&mut self.body);
         self.instrument_values();
         Ok(())
@@ -1804,7 +1902,8 @@ impl<'a> Lower<'a> {
     /// computes `crossed_out`.
     fn homes(&mut self, reach: &BTreeSet<mir::Block>, order: &[mir::Block]) {
         let f = self.f;
-        let managed = |v: mir::Value| is_managed(&f.values[v].ty);
+        let lazy_strs = self.lazy_strs.clone();
+        let managed = |v: mir::Value| is_managed(&f.values[v].ty) && !lazy_strs.contains_key(&v);
         // Per block: the managed values live after each may-GC instruction,
         // and the values live after each definition (block params first).
         let mut cand: BTreeSet<mir::Value> = BTreeSet::new();
@@ -2841,19 +2940,39 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// The stamp epoch (`gNightStampEpoch`, low word), which every
+    /// Whether `clasp` is a function's class.
+    fn is_function_class(&mut self, clasp: Value) -> Value {
+        let slot = self.h.fn_class_slot;
+        let function = self.host_addr(|h| h.function_class, slot);
+        let extended = self.host_addr(|h| h.extended_function_class, slot + 4);
+        let is_fn = self.bin(Operator::I32Eq, clasp, function, Type::I32);
+        let is_ext = self.bin(Operator::I32Eq, clasp, extended, Type::I32);
+        self.bin(Operator::I32Or, is_fn, is_ext, Type::I32)
+    }
+
+    /// An address in the engine, which the runtime also stores at `slot` at
+    /// startup.
+    fn host_addr(&mut self, addr: impl Fn(&crate::source::HostAddrs) -> u32, slot: u32) -> Value {
+        match self.host.as_ref().map(addr) {
+            Some(addr) if addr != 0 => self.i32c(addr),
+            _ => {
+                let slot = self.i32c(slot);
+                self.load_i32(slot, 0)
+            }
+        }
+    }
+
+    /// The stamp epoch (its low word), which every
     /// demotion of a stamped object's class word bumps: unchanged across
     /// a call, no layout fact was invalidated.
     fn epoch(&mut self) -> Value {
-        let slot = self.i32c(self.h.strlit_slot + crate::region_shape::STRLIT_STAMP_EPOCH_ADDR_OFF);
-        let addr = self.load_i32(slot, 0);
+        let addr = self.i32c(self.h.strlit_slot + crate::region_shape::STRLIT_STAMP_EPOCH_OFF);
         self.load_i32(addr, 0)
     }
 
     /// Bump the stamp epoch (a demotion in compiled code).
     fn bump_epoch(&mut self) {
-        let slot = self.i32c(self.h.strlit_slot + crate::region_shape::STRLIT_STAMP_EPOCH_ADDR_OFF);
-        let addr = self.load_i32(slot, 0);
+        let addr = self.i32c(self.h.strlit_slot + crate::region_shape::STRLIT_STAMP_EPOCH_OFF);
         let v = self.load_i64(addr, 0);
         let one = self.i64c(1);
         let n = self.bin(Operator::I64Add, v, one, Type::I64);
@@ -3195,6 +3314,11 @@ impl<'a> Lower<'a> {
                 return Ok(());
             }
         }
+        if let Some((v, tags)) = self.branch_value.take() {
+            let (yes, no) = (self.edge(inst, 0, &[])?, self.edge(inst, 1, &[])?);
+            self.branch_on_bool(v, tags, yes, no);
+            return Ok(());
+        }
         let a = self.args(inst)?;
         let at = |i: usize| self.f.values[d.args[i]].ty;
         match d.op {
@@ -3230,15 +3354,19 @@ impl<'a> Lower<'a> {
                 self.def(inst, v);
             }
             Opcode::BoxDouble => {
-                let bits = self.un(Operator::I64ReinterpretF64, a[0], Type::I64);
-                let nan = self.bin(Operator::F64Ne, a[0], a[0], Type::I32);
-                let canon = self.i64c(CANONICAL_NAN_BITS);
-                let v = self.select(Type::I64, canon, bits, nan);
+                let v = self.un(Operator::I64ReinterpretF64, a[0], Type::I64);
                 self.def(inst, v);
             }
             Opcode::Unbox(k) => {
                 let v = match k {
-                    UnboxKind::F64Num => self.to_f64(a[0]),
+                    UnboxKind::F64Num => {
+                        let have = value_tags(&at(0));
+                        if have.is_nonempty_subset_of(TagSet::prims(PRIM_DOUBLE)) {
+                            self.un(Operator::F64ReinterpretI64, a[0], Type::F64)
+                        } else {
+                            self.to_f64(a[0])
+                        }
+                    }
                     _ => self.un(Operator::I32WrapI64, a[0], Type::I32),
                 };
                 self.def(inst, v);
@@ -3286,6 +3414,7 @@ impl<'a> Lower<'a> {
                     // Wasm has no fmod: the leaf helper (`js::NumberMod`).
                     F64Op::Mod => {
                         let v = self.call1(self.h.fmod, &[a[0], a[1]], Type::F64);
+                        let v = self.canonical_nan(v);
                         self.def(inst, v);
                         return Ok(());
                     }
@@ -3353,10 +3482,14 @@ impl<'a> Lower<'a> {
                     // wasm's min/max are JS's: NaN wins, -0 < +0.
                     MathFn::Min => self.bin(Operator::F64Min, a[0], a[1], Type::F64),
                     MathFn::Max => self.bin(Operator::F64Max, a[0], a[1], Type::F64),
-                    MathFn::Pow => self.call1(self.h.math_pow, &[a[0], a[1]], Type::F64),
+                    MathFn::Pow => {
+                        let v = self.call1(self.h.math_pow, &[a[0], a[1]], Type::F64);
+                        self.canonical_nan(v)
+                    }
                     MathFn::Sin | MathFn::Cos => {
                         let k = self.i32c(u32::from(m == MathFn::Cos));
-                        self.call1(self.h.math_unary, &[k, a[0]], Type::F64)
+                        let v = self.call1(self.h.math_unary, &[k, a[0]], Type::F64);
+                        self.canonical_nan(v)
                     }
                     _ => return Err(format!("lowering: math {m:?}")),
                 };
@@ -3396,8 +3529,13 @@ impl<'a> Lower<'a> {
                 self.def(inst, v);
             }
             Opcode::JsToBool => {
-                let v = self.to_bool(a[0]);
-                self.def(inst, v);
+                let tags = value_tags(&at(0));
+                if self.only_branches(inst) {
+                    self.branch_value = Some((a[0], tags));
+                } else {
+                    let v = self.to_bool(a[0], tags);
+                    self.def(inst, v);
+                }
             }
 
             // --- terminators ---
@@ -3466,6 +3604,14 @@ impl<'a> Lower<'a> {
                 let tag = self.tag_of(a[0]);
                 let have = value_tags(&self.ty(d.args[0]));
                 self.unbox_num_edges(inst, a[0], tag, have)?;
+            }
+            // A join's proven receiver or `null` (`mir::rejoin`), whose payload
+            // is 0.
+            Opcode::GuardUnbox(UnboxKind::Obj) if is_proven_or_null(&self.ty(d.args[0])) => {
+                let o = self.un(Operator::I32WrapI64, a[0], Type::I32);
+                let z = self.i32c(0);
+                let some = self.bin(Operator::I32Ne, o, z, Type::I32);
+                self.guard(inst, some, &[o])?;
             }
             Opcode::GuardUnbox(k) => {
                 let v = a[0];
@@ -3840,7 +3986,7 @@ impl<'a> Lower<'a> {
                 // everything else through the helper (for `getelem.data`,
                 // its pure read, failing where the read would run code).
                 let slow = self.body.add_block();
-                let v = self.dense_element(a[0], a[1], slow);
+                let v = self.dense_element(Some(inst), a[0], a[1], slow);
                 let t = self.edge(inst, 0, &[v])?;
                 self.terminate(Terminator::Br { target: t });
                 self.cur = slow;
@@ -3887,7 +4033,7 @@ impl<'a> Lower<'a> {
                     // A typed array of any kind: the
                     // probe's value, or the magic tag on a miss.
                     let generic = self.body.add_block();
-                    let (obj, idx) = self.obj_int(a[0], a[1], generic);
+                    let (obj, idx) = self.obj_int(inst, a[0], a[1], generic);
                     let r = self.call1(self.h.ta_get_poly, &[obj, idx], Type::I64);
                     let tag = self.tag_of(r);
                     let miss = self.tag_is(tag, TAG_MAGIC as u32);
@@ -3926,15 +4072,14 @@ impl<'a> Lower<'a> {
                 // (no MIR fact rests on it; the epoch bump tells callers').
                 let num = matches!(self.ty(d.args[2]), MType::Val(s) if s.tags.subset_of(TagSet::NUMBER));
                 let slow = self.body.add_block();
-                let (obj, elements, idx, addr, old) = self.dense_slot(a[0], a[1], slow);
-                let back = self.i32c(ELEMENTS_FLAGS_BACK);
-                let header = self.bin(Operator::I32Sub, elements, back, Type::I32);
+                let (obj, elements, idx, addr) = self.dense_slot_or_hole(Some(inst), a[0], a[1], slow);
+                let header = self.elem_header_addr(elements, ELEMENTS_FLAGS_BACK);
                 let flags = self.load_i32(header, 0);
                 let fz = self.i32c(ELEMENTS_FROZEN_FLAG);
                 let frozen = self.bin(Operator::I32And, flags, fz, Type::I32);
                 let good = self.un(Operator::I32Eqz, frozen, Type::I32);
                 self.check(good, slow);
-                self.pre_barrier_of(old, num);
+                self.check_overwrite(addr, num, slow);
                 self.store_i64(addr, 0, a[2]);
                 if !num {
                     let f = self.h.post_write_barrier_elem;
@@ -3951,7 +4096,7 @@ impl<'a> Lower<'a> {
                 if self.ta_poly(inst) {
                     // A typed array of any kind (the poly-TA store probe).
                     let generic = self.body.add_block();
-                    let (obj, idx) = self.obj_int(a[0], a[1], generic);
+                    let (obj, idx) = self.obj_int(inst, a[0], a[1], generic);
                     let ok = self.call1(self.h.ta_set_poly, &[obj, idx, a[2]], Type::I32);
                     let hit = self.body.add_block();
                     self.cond_br(ok, Self::to(hit), Self::to(generic));
@@ -3983,8 +4128,7 @@ impl<'a> Lower<'a> {
             Opcode::LengthArray => {
                 // The elements header's length word, unsigned.
                 let elements = self.load_i32(a[0], OBJ_ELEMENTS_OFFSET);
-                let back = self.i32c(ELEMENTS_LENGTH_BACK);
-                let la = self.bin(Operator::I32Sub, elements, back, Type::I32);
+                let la = self.elem_header_addr(elements, ELEMENTS_LENGTH_BACK);
                 let len = self.load_i32(la, 0);
                 let r = self.un(Operator::I64ExtendI32U, len, Type::I64);
                 self.def(inst, r);
@@ -4004,20 +4148,26 @@ impl<'a> Lower<'a> {
             }
             Opcode::IntToI32 => {
                 let x = a[0];
-                let lo = self.i64c(i64::from(i32::MIN) as u64);
-                let hi = self.i64c(i64::from(i32::MAX) as u64);
-                let ge = self.bin(Operator::I64GeS, x, lo, Type::I32);
-                let le = self.bin(Operator::I64LeS, x, hi, Type::I32);
-                let ok = self.bin(Operator::I32And, ge, le, Type::I32);
+                let range = match at(0) {
+                    MType::Int(r) => r,
+                    t => return Err(format!("lowering: int.to_i32 of {}", mir::print::type_str(&t))),
+                };
                 let i = self.un(Operator::I32WrapI64, x, Type::I32);
+                let ok = if range.lo >= 0 && range.hi <= i64::from(u32::MAX) {
+                    // An array's length, for example.
+                    let z = self.i32c(0);
+                    self.bin(Operator::I32GeS, i, z, Type::I32)
+                } else {
+                    let r = self.un(Operator::I64ExtendI32S, i, Type::I64);
+                    self.bin(Operator::I64Eq, x, r, Type::I32)
+                };
                 self.guard(inst, ok, &[i])?;
             }
             Opcode::GuardKind(ObjKind::Array) => {
                 let shape = self.load_i32(a[0], SHAPE_OFFSET);
                 let base = self.load_i32(shape, SHAPE_BASESHAPE_OFFSET);
                 let clasp = self.load_i32(base, BASESHAPE_CLASP_OFFSET);
-                let aslot = self.i32c(self.h.array_class_slot);
-                let arr_class = self.load_i32(aslot, 0);
+                let arr_class = self.host_addr(|h| h.array_class, self.h.array_class_slot);
                 let is_arr = self.bin(Operator::I32Eq, clasp, arr_class, Type::I32);
                 self.guard(inst, is_arr, &[a[0]])?;
             }
@@ -4030,8 +4180,7 @@ impl<'a> Lower<'a> {
                 let shape = self.load_i32(a[0], SHAPE_OFFSET);
                 let base = self.load_i32(shape, SHAPE_BASESHAPE_OFFSET);
                 let clasp = self.load_i32(base, BASESHAPE_CLASP_OFFSET);
-                let pslot = self.i32c(self.h.strlit_slot + crate::region_shape::STRLIT_PLAIN_CLASS_OFF);
-                let plain_class = self.load_i32(pslot, 0);
+                let plain_class = self.host_addr(|h| h.plain_class, self.h.strlit_slot + crate::region_shape::STRLIT_PLAIN_CLASS_OFF);
                 let is_plain = self.bin(Operator::I32Eq, clasp, plain_class, Type::I32);
                 self.guard(inst, is_plain, &[a[0]])?;
             }
@@ -4092,11 +4241,7 @@ impl<'a> Lower<'a> {
                             } else {
                                 self.un(Operator::F64Load { memory: m }, addr, Type::F64)
                             };
-                            // Any NaN as the canonical one: a boxed double
-                            // must not look like a tag.
-                            let nan = self.bin(Operator::F64Ne, d, d, Type::I32);
-                            let c = self.f64c(f64::NAN.to_bits());
-                            self.select(Type::F64, c, d, nan)
+                            self.canonical_nan(d)
                         }
                     };
                     vec![v]
@@ -4146,7 +4291,8 @@ impl<'a> Lower<'a> {
             Opcode::LoadElem => {
                 // An in-bounds, non-hole dense element; else `fail`.
                 let fail = self.body.add_block();
-                let (_, v) = self.elem_addr(a[0], a[1], fail, true);
+                let (addr, v) = self.elem_addr(a[0], a[1], fail, true);
+                self.elem_addrs.insert(inst, addr);
                 let t = self.edge(inst, 0, &[v.unwrap()])?;
                 self.terminate(Terminator::Br { target: t });
                 self.cur = fail;
@@ -4159,16 +4305,19 @@ impl<'a> Lower<'a> {
                 // `fail`.
                 let num = matches!(self.ty(d.args[2]), MType::Val(s) if s.tags.subset_of(TagSet::NUMBER));
                 let fail = self.body.add_block();
-                let (addr, old) = self.elem_addr(a[0], a[1], fail, true);
+                let loaded = self.loaded_elem(inst);
+                let addr = match loaded {
+                    Some(addr) => addr,
+                    None => self.elem_addr(a[0], a[1], fail, false).0,
+                };
                 let elements = self.load_i32(a[0], OBJ_ELEMENTS_OFFSET);
-                let back = self.i32c(ELEMENTS_FLAGS_BACK);
-                let header = self.bin(Operator::I32Sub, elements, back, Type::I32);
+                let header = self.elem_header_addr(elements, ELEMENTS_FLAGS_BACK);
                 let flags = self.load_i32(header, 0);
                 let fz = self.i32c(ELEMENTS_FROZEN_FLAG);
                 let frozen = self.bin(Operator::I32And, flags, fz, Type::I32);
                 let thawed = self.un(Operator::I32Eqz, frozen, Type::I32);
                 self.check(thawed, fail);
-                self.pre_barrier_of(old.unwrap(), num);
+                self.check_overwrite(addr, num, fail);
                 self.store_i64(addr, 0, a[2]);
                 if !num {
                     let f = self.h.post_write_barrier_elem;
@@ -4180,7 +4329,11 @@ impl<'a> Lower<'a> {
                 // Past the initialized length or into a hole: the append
                 // arm, where the prototypes' proof allows (it writes the
                 // lengths, and runs no JS); else `fail`.
-                if APPEND_ARM && append {
+                if loaded.is_some() {
+                    // Frozen elements. `loaded_elem` relies on the exit: the
+                    // runtime could GC.
+                    self.loaded_stores.insert(inst);
+                } else if APPEND_ARM && append {
                     let miss = self.body.add_block();
                     let recv = self.box_tagged(TAG_OBJECT, a[0]);
                     let key = self.box_tagged(TAG_INT32, a[1]);
@@ -5394,6 +5547,18 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let (x, y) = (a[0], a[1]);
+        // `"" + s` is `s`.
+        for (lit, v) in [(d.args[0], y), (d.args[1], x)] {
+            if self.str_literal(lit).is_some_and(|k| self.mm.atoms[k].chars().is_empty()) {
+                let t = self.tag_of(v);
+                let is = self.tag_is(t, TAG_STRING as u32);
+                let other = self.body.add_block();
+                let t = self.edge(inst, 0, &[v])?;
+                self.cond_br(is, t, Self::to(other));
+                self.cur = other;
+                return Ok(());
+            }
+        }
         let tx = self.tag_of(x);
         let sx = self.tag_is(tx, TAG_STRING as u32);
         let ty = self.tag_of(y);
@@ -5449,8 +5614,7 @@ impl<'a> Lower<'a> {
         // No dense elements (the iterator lists only named properties).
         let no_elems = |l: &mut Self, o: Value| {
             let elements = l.load_i32(o, OBJ_ELEMENTS_OFFSET);
-            let back = l.i32c(ELEMENTS_INITLEN_BACK);
-            let header = l.bin(Operator::I32Sub, elements, back, Type::I32);
+            let header = l.elem_header_addr(elements, ELEMENTS_INITLEN_BACK);
             let initlen = l.load_i32(header, 0);
             l.un(Operator::I32Eqz, initlen, Type::I32)
         };
@@ -5591,8 +5755,7 @@ impl<'a> Lower<'a> {
         self.cur = go;
         let ud = self.i32c(NI_FLAG_UNVISITED_DELETION);
         let deletions = self.bin(Operator::I32And, flags, ud, Type::I32);
-        let zone = self.load_i32(self.cx, JSCONTEXT_ZONE_OFFSET);
-        let marking = self.load_i32(zone, ZONE_NEEDS_BARRIER_OFFSET);
+        let marking = self.is_marking();
         let slow = self.bin(Operator::I32Or, deletions, marking, Type::I32);
         self.cond_br(slow, Self::to(helper), Self::to(inline));
         self.cur = helper;
@@ -5708,12 +5871,7 @@ impl<'a> Lower<'a> {
         let shape = self.load_i32(obj, SHAPE_OFFSET);
         let base = self.load_i32(shape, SHAPE_BASESHAPE_OFFSET);
         let clasp = self.load_i32(base, BASESHAPE_CLASP_OFFSET);
-        let slot = self.i32c(self.h.fn_class_slot);
-        let fn_class = self.load_i32(slot, 0);
-        let ext_class = self.load_i32(slot, 4);
-        let is_fn = self.bin(Operator::I32Eq, clasp, fn_class, Type::I32);
-        let is_ext = self.bin(Operator::I32Eq, clasp, ext_class, Type::I32);
-        let is_fn = self.bin(Operator::I32Or, is_fn, is_ext, Type::I32);
+        let is_fn = self.is_function_class(clasp);
         let (fun_b, other_b, helper_b) = (self.body.add_block(), self.body.add_block(), self.body.add_block());
         self.cond_br(is_fn, Self::to(fun_b), Self::to(other_b));
         self.cur = fun_b;
@@ -5747,8 +5905,9 @@ impl<'a> Lower<'a> {
     /// does, taking edge 0: either half when the other is empty, else a
     /// nursery rope over the two. A result short enough to be an inline
     /// string (which the engine flattens rather than ropes), one past the
-    /// maximum length, a zone that does not allocate strings in the nursery
-    /// (the runtime's header word is 0) and a full nursery take `helper`.
+    /// maximum length and a full nursery take `helper`. If the zone doesn't
+    /// allocate strings in the nursery (the runtime's header word is 0), the
+    /// rope is allocated from the tenured heap's free list.
     /// No GC, no user code: nothing live needs rooting.
     fn rope_concat(&mut self, inst: mir::Inst, x: Value, y: Value, helper: Block) -> R<()> {
         let (xp, yp) = (self.un(Operator::I32WrapI64, x, Type::I32), self.un(Operator::I32WrapI64, y, Type::I32));
@@ -5777,22 +5936,41 @@ impl<'a> Lower<'a> {
         let max = self.i32c(STRING_MAX_LENGTH);
         let fits = self.bin(Operator::I32LeU, total, max, Type::I32);
         self.check(fits, helper);
-        let hslot = self.i32c(self.h.strlit_slot + crate::region_shape::STRLIT_STR_HEADER_OFF);
+        let hslot = self.i32c(self.h.strlit_slot + region_shape::STRLIT_STR_HEADER_OFF);
         let hdr = self.load_i32(hslot, 0);
-        let armed = self.bin(Operator::I32Ne, hdr, z, Type::I32);
-        self.check(armed, helper);
+        let tenured = self.body.add_block();
+        let init = self.body.add_block();
+        let s = self.body.add_blockparam(init, Type::I32);
+        self.check(hdr, tenured);
         let size = self.i32c(NURSERY_HEADER_BYTES + ROPE_BYTES);
         let pos = self.nursery_bump(size, helper);
         self.store_i32(pos, 0, hdr);
         // The catch-all site's count, as the engine's allocation bumps it.
-        let cslot = self.i32c(self.h.strlit_slot + crate::region_shape::STRLIT_STR_COUNT_ADDR_OFF);
+        let cslot = self.i32c(self.h.strlit_slot + region_shape::STRLIT_STR_COUNT_ADDR_OFF);
         let caddr = self.load_i32(cslot, 0);
-        let n = self.load_i32(caddr, 0);
-        let one = self.i32c(1);
-        let n1 = self.bin(Operator::I32Add, n, one, Type::I32);
-        self.store_i32(caddr, 0, n1);
+        self.bump_i32(caddr, 0);
         let hb = self.i32c(NURSERY_HEADER_BYTES);
-        let s = self.bin(Operator::I32Add, pos, hb, Type::I32);
+        let nursery_s = self.bin(Operator::I32Add, pos, hb, Type::I32);
+        self.terminate(Terminator::Br { target: BlockTarget { block: init, args: vec![nursery_s] } });
+
+        // The zone allocates strings in the tenured heap. A tenured rope with a
+        // nursery child would need a barrier: leave it to the helper.
+        self.cur = tenured;
+        let lslot = self.i32c(self.h.strlit_slot + region_shape::STRLIT_STR_FREE_LIST_OFF);
+        let list = self.load_i32(lslot, 0);
+        self.check(list, helper);
+        let mask = self.i32c(NOT_CHUNK_MASK);
+        for p in [xp, yp] {
+            let chunk = self.bin(Operator::I32And, p, mask, Type::I32);
+            let sb = self.load_i32(chunk, CHUNK_STORE_BUFFER_OFFSET);
+            let old = self.un(Operator::I32Eqz, sb, Type::I32);
+            self.check(old, helper);
+        }
+        let size = self.i32c(ROPE_BYTES);
+        let tenured_s = self.free_list_alloc(list, size, helper);
+        self.terminate(Terminator::Br { target: BlockTarget { block: init, args: vec![tenured_s] } });
+
+        self.cur = init;
         self.store_i32(s, STRING_FLAGS_OFFSET, flags);
         self.store_i32(s, STRING_LENGTH_OFFSET, total);
         self.store_i32(s, ROPE_LEFT_OFFSET, xp);
@@ -5897,9 +6075,18 @@ impl<'a> Lower<'a> {
     fn prim_op(&mut self, inst: mir::Inst, p: crate::mir::ops::PrimOp, a: &[Value]) -> R<()> {
         use crate::mir::ops::PrimOp;
         let g = p.generic();
-        self.numeric_fast_arms(inst, &g, a)?;
-        if p == PrimOp::Add {
-            let d = self.f.insts[inst].clone();
+        let d = self.f.insts[inst].clone();
+        // Strings first where they are likely, or where no number can be.
+        let num = crate::opsem::NUM;
+        let numeric = d.args.iter().all(|&v| !value_tags(&self.ty(v)).intersect(TagSet::prims(num)).is_empty());
+        let concat = d.attach.is_some_and(|at| self.f.attachments[at].concat);
+        if p == PrimOp::Add && (concat || !numeric) {
+            self.concat_arm(inst, &d, a)?;
+        }
+        if numeric {
+            self.numeric_fast_arms(inst, &g, a)?;
+        }
+        if p == PrimOp::Add && !concat && numeric {
             self.concat_arm(inst, &d, a)?;
         }
         if let PrimOp::Compare(cc) = p {
@@ -6370,15 +6557,11 @@ impl<'a> Lower<'a> {
         let slow = self.body.add_block();
         let num_b = if num.is_some() { self.body.add_block() } else { slow };
         if let Some(int) = int {
-            let mut all = self.i32c(1);
-            for &v in ops {
-                let t = self.tag_of(v);
+            let tags: Vec<Value> = ops.iter().map(|&v| self.tag_of(v)).collect();
+            for t in tags {
                 let is = self.tag_is(t, TAG_INT32 as u32);
-                all = self.bin(O::I32And, all, is, Type::I32);
+                self.check(is, num_b);
             }
-            let int_b = self.body.add_block();
-            self.cond_br(all, Self::to(int_b), Self::to(num_b));
-            self.cur = int_b;
             let x = self.un(O::I32WrapI64, ops[0], Type::I32);
             let y = if n == 2 { self.un(O::I32WrapI64, ops[1], Type::I32) } else { x };
             let one = self.i32c(1);
@@ -6455,18 +6638,13 @@ impl<'a> Lower<'a> {
         }
         if let Some(num) = num {
             self.cur = num_b;
-            let mut all = self.i32c(1);
-            for &v in ops {
-                let t = self.tag_of(v);
-                let int = self.tag_is(t, TAG_INT32 as u32);
-                let clear = self.i32c(TAG_CLEAR);
-                let dbl = self.bin(O::I32LtU, t, clear, Type::I32);
-                let is = self.bin(O::I32Or, int, dbl, Type::I32);
-                all = self.bin(O::I32And, all, is, Type::I32);
+            let tags: Vec<Value> = ops.iter().map(|&v| self.tag_of(v)).collect();
+            for t in tags {
+                // Only a double's high word is below the int32 tag.
+                let k = self.i32c(TAG_INT32 as u32);
+                let is = self.bin(O::I32LeU, t, k, Type::I32);
+                self.check(is, slow);
             }
-            let go = self.body.add_block();
-            self.cond_br(all, Self::to(go), Self::to(slow));
-            self.cur = go;
             let x = self.to_f64(ops[0]);
             let y = if n == 2 { self.to_f64(ops[1]) } else { x };
             let out = match num {
@@ -6496,59 +6674,109 @@ impl<'a> Lower<'a> {
     /// Whether an object that emulates `undefined` (`document.all`) may
     /// exist: the runtime's fuse word, nonzero once one's class is seen.
     fn dda_possible(&mut self) -> Value {
-        let slot = self.i32c(self.h.dda_fuse_addr_slot);
-        let addr = self.load_i32(slot, 0);
+        let addr = self.host_addr(|h| h.emulates_undefined_fuse, self.h.dda_fuse_addr_slot);
         self.load_i32(addr, 0)
     }
 
-    /// ToBoolean of boxed `v`, inline for int32, boolean, null, undefined
-    /// and (while no object emulates `undefined`) objects; the leaf helper
-    /// otherwise.
-    fn to_bool(&mut self, v: Value) -> Value {
-        let join = self.body.add_block();
-        let r = self.body.add_blockparam(join, Type::I32);
+    /// Goes to `yes` or `no` by ToBoolean of boxed `v`, whose tag is in `tags`.
+    /// Inline for int32, boolean, null, undefined, strings and (while no object
+    /// emulates `undefined`) objects. A leaf helper tests the rest.
+    fn branch_on_bool(&mut self, v: Value, tags: TagSet, yes: BlockTarget, no: BlockTarget) {
+        // These have adjacent tags, and are true if their payload isn't zero.
+        const _: () = assert!(TAG_BOOLEAN == TAG_INT32 + 1 && TAG_UNDEFINED == TAG_INT32 + 2 && TAG_NULL == TAG_INT32 + 3);
+        let by_payload = TagSet::INT32
+            .union(TagSet::BOOLEAN)
+            .union(TagSet::prims(crate::opsem::PRIM_UNDEFINED))
+            .union(TagSet::prims(crate::opsem::PRIM_NULL));
+        let slow = self.body.add_block();
         let tag = self.tag_of(v);
         let low = self.un(Operator::I32WrapI64, v, Type::I32);
-        // int32 and boolean: the payload.
-        let int = self.tag_is(tag, TAG_INT32 as u32);
-        let boolean = self.tag_is(tag, TAG_BOOLEAN as u32);
-        let payload = self.bin(Operator::I32Or, int, boolean, Type::I32);
-        let nz = self.i32c(0);
-        let low_t = self.bin(Operator::I32Ne, low, nz, Type::I32);
-        let next = self.body.add_block();
-        self.cond_br(payload, BlockTarget { block: join, args: vec![low_t] }, Self::to(next));
-        self.cur = next;
-        let null = self.tag_is(tag, TAG_NULL as u32);
-        let undef = self.tag_is(tag, TAG_UNDEFINED as u32);
-        let nullish = self.bin(Operator::I32Or, null, undef, Type::I32);
-        let zero = self.i32c(0);
-        let next = self.body.add_block();
-        self.cond_br(nullish, BlockTarget { block: join, args: vec![zero] }, Self::to(next));
-        self.cur = next;
-        let obj = self.tag_is(tag, TAG_OBJECT as u32);
-        let (obj_blk, slow) = (self.body.add_block(), self.body.add_block());
-        self.cond_br(obj, Self::to(obj_blk), Self::to(slow));
-        self.cur = obj_blk;
-        let dda = self.dda_possible();
-        let one = self.i32c(1);
-        self.cond_br(dda, Self::to(slow), BlockTarget { block: join, args: vec![one] });
+        let mut rest = tags;
+        for arm in [by_payload, TagSet::OBJECT, TagSet::STRING] {
+            if rest.intersect(arm).is_empty() {
+                continue;
+            }
+            rest = rest.minus(arm);
+            let next = self.body.add_block();
+            if !rest.is_empty() {
+                let is = if arm == TagSet::OBJECT {
+                    self.tag_is(tag, TAG_OBJECT as u32)
+                } else if arm == TagSet::STRING {
+                    self.tag_is(tag, TAG_STRING as u32)
+                } else {
+                    let first = self.i32c(TAG_INT32 as u32);
+                    let k = self.bin(Operator::I32Sub, tag, first, Type::I32);
+                    let n = self.i32c(4);
+                    self.bin(Operator::I32LtU, k, n, Type::I32)
+                };
+                let this = self.body.add_block();
+                self.cond_br(is, Self::to(this), Self::to(next));
+                self.cur = this;
+            }
+            if arm == TagSet::OBJECT {
+                let dda = self.dda_possible();
+                self.cond_br(dda, Self::to(slow), yes.clone());
+            } else {
+                let x = if arm == TagSet::STRING {
+                    self.load_i32(low, STRING_LENGTH_OFFSET)
+                } else {
+                    low
+                };
+                self.cond_br(x, yes.clone(), no.clone());
+            }
+            if rest.is_empty() {
+                break;
+            }
+            self.cur = next;
+        }
+        if !rest.is_empty() {
+            self.terminate(Terminator::Br { target: Self::to(slow) });
+        }
         self.cur = slow;
         // A leaf: no GC, no JS.
         let t = self.call1(self.h.to_boolean, &[self.cx, v], Type::I32);
-        self.terminate(Terminator::Br { target: BlockTarget { block: join, args: vec![t] } });
+        self.cond_br(t, yes, no);
+    }
+
+    /// ToBoolean of boxed `v`, whose tag is in `tags` (`branch_on_bool`).
+    fn to_bool(&mut self, v: Value, tags: TagSet) -> Value {
+        let join = self.body.add_block();
+        let r = self.body.add_blockparam(join, Type::I32);
+        let (one, zero) = (self.i32c(1), self.i32c(0));
+        let to = |x: Value| BlockTarget { block: join, args: vec![x] };
+        self.branch_on_bool(v, tags, to(one), to(zero));
         self.cur = join;
         r
     }
 
+    /// Whether the only use of `inst`'s result is the branch right after it.
+    fn only_branches(&self, inst: mir::Inst) -> bool {
+        let r = self.f.insts[inst].results[0];
+        let &[.., i, br] = self.f.blocks[self.cur_mblock].insts.as_slice() else { return false };
+        let d = &self.f.insts[br];
+        i == inst
+            && d.op == Opcode::Br
+            && d.args[0] == r
+            && d.succs.iter().all(|e| {
+                !self.live_in.get(&e.block).is_some_and(|l| l.contains(&r))
+                    && !e.args.iter().any(|a| matches!(a, EdgeArg::Value(v) if *v == r))
+            })
+    }
+
     /// Whether `v` is a string literal (an atom): a `const.str`, boxed
     /// and weakened.
-    fn is_str_literal(&self, mut v: mir::Value) -> bool {
+    fn is_str_literal(&self, v: mir::Value) -> bool {
+        self.str_literal(v).is_some()
+    }
+
+    /// The string literal that `v` is, if any.
+    fn str_literal(&self, mut v: mir::Value) -> Option<mir::entity::AtomId> {
         loop {
-            let mir::func::ValueDef::Result(i, _) = self.f.values[v].def else { return false };
+            let mir::func::ValueDef::Result(i, _) = self.f.values[v].def else { return None };
             match self.f.insts[i].op {
-                Opcode::ConstStr(_) => return true,
+                Opcode::ConstStr(k) => return Some(k),
                 Opcode::Box | Opcode::Weaken => v = self.f.insts[i].args[0],
-                _ => return false,
+                _ => return None,
             }
         }
     }
@@ -6611,7 +6839,8 @@ impl<'a> Lower<'a> {
     /// default. An atom equals a case exactly when it is that atom, so its
     /// tag, flags and pointer are tested once and each case is one compare
     /// of pointers (where a chain of `===`s retests the tag and the flags
-    /// and reloads the atom table at every case). Another linear string
+    /// and reloads the atom table at every case). With many cases, a branch on
+    /// the length picks the ones to compare. Another linear string
     /// compares lengths, then characters (a pure leaf); a rope takes
     /// `fail`.
     fn switch_str(&mut self, inst: mir::Inst, a: &[Value], n: u32) -> R<()> {
@@ -6645,15 +6874,44 @@ impl<'a> Lower<'a> {
         let (atom_b, other_b) = (self.body.add_block(), self.body.add_block());
         self.cond_br(atom, Self::to(atom_b), Self::to(other_b));
         self.cur = atom_b;
-        for k in 0..n {
-            let c = case(self, k);
-            let same = self.bin(Operator::I32Eq, p, c, Type::I32);
-            let next = self.body.add_block();
-            let t = self.edge(inst, k, &[])?;
-            self.cond_br(same, t, Self::to(next));
-            self.cur = next;
+        // Many cases: only those of the atom's length, in their order.
+        let lens: Vec<usize> = margs[1..=n]
+            .iter()
+            .map_while(|&m| self.str_literal(m).map(|k| self.mm.atoms[k].chars().len()))
+            .collect();
+        let (min, max) = (lens.iter().min().copied().unwrap_or(0), lens.iter().max().copied().unwrap_or(0));
+        let mut groups: Vec<(Block, Vec<usize>)> = vec![];
+        if n >= SWITCH_BY_LENGTH_CASES && lens.len() == n && max - min < 64 {
+            let len = self.load_i32(p, STRING_LENGTH_OFFSET);
+            let lo = self.i32c(u32::try_from(min).unwrap());
+            let value = self.bin(Operator::I32Sub, len, lo, Type::I32);
+            let mut targets = vec![];
+            for l in min..=max {
+                let g: Vec<usize> = (0..n).filter(|&k| lens[k] == l).collect();
+                if g.is_empty() {
+                    targets.push(default.clone());
+                } else {
+                    let b = self.body.add_block();
+                    targets.push(Self::to(b));
+                    groups.push((b, g));
+                }
+            }
+            self.terminate(Terminator::Select { value, targets, default: default.clone() });
+        } else {
+            groups.push((self.cur, (0..n).collect()));
         }
-        self.terminate(Terminator::Br { target: default.clone() });
+        for (b, g) in groups {
+            self.cur = b;
+            for k in g {
+                let c = case(self, k);
+                let same = self.bin(Operator::I32Eq, p, c, Type::I32);
+                let next = self.body.add_block();
+                let t = self.edge(inst, k, &[])?;
+                self.cond_br(same, t, Self::to(next));
+                self.cur = next;
+            }
+            self.terminate(Terminator::Br { target: default.clone() });
+        }
         // Not an atom: linear, then by length and characters.
         self.cur = other_b;
         let lb = self.i32c(STRING_LINEAR_BIT);
@@ -7081,18 +7339,31 @@ impl<'a> Lower<'a> {
         self.cur = cont;
     }
 
-    /// `pre_barrier` for a loaded value `old`. If `likely_number`, its tag is
-    /// tested first.
-    fn pre_barrier_of(&mut self, old: Value, likely_number: bool) {
+    /// Before an overwrite of the element at `addr`: `fail` if it's a hole, else
+    /// the pre-barrier of its value. If `likely_number`, one comparison rules out
+    /// both a hole and a GC thing, and a GC thing that needs the barrier takes
+    /// `fail`, so that there's no call here for which registers must be saved.
+    fn check_overwrite(&mut self, addr: Value, likely_number: bool, fail: Block) {
+        const { assert!(TAG_MAGIC as u32 + 1 == VAL_GCTHING_TAG_MIN) };
         let (marking, cont) = (self.body.add_block(), self.body.add_block());
         if likely_number {
-            let gc_thing = self.body.add_block();
-            let tag = self.tag_of(old);
-            let min = self.i32c(VAL_GCTHING_TAG_MIN);
-            let is_gc = self.bin(Operator::I32GeU, tag, min, Type::I32);
-            self.cond_br(is_gc, Self::to(gc_thing), Self::to(cont));
-            self.cur = gc_thing;
+            let other = self.body.add_block();
+            let tag = self.load_i32(addr, 4);
+            let magic = self.i32c(TAG_MAGIC as u32);
+            let plain = self.bin(Operator::I32LtU, tag, magic, Type::I32);
+            self.cond_br(plain, Self::to(cont), Self::to(other));
+            self.cur = other;
+            let value = self.bin(Operator::I32Ne, tag, magic, Type::I32);
+            self.check(value, fail);
+            self.br_if_marking(fail, cont);
+            self.cur = cont;
+            return;
         }
+        let old = self.load_i64(addr, 0);
+        let tag = self.tag_of(old);
+        let hole = self.tag_is(tag, TAG_MAGIC as u32);
+        let value = self.un(Operator::I32Eqz, hole, Type::I32);
+        self.check(value, fail);
         self.br_if_marking(marking, cont);
         self.cur = marking;
         self.call(self.h.pre_write_barrier, &[old], &[]);
@@ -7100,10 +7371,18 @@ impl<'a> Lower<'a> {
         self.cur = cont;
     }
 
+    /// Whether the zone needs pre-barriers. All compiled code runs in one zone.
+    fn is_marking(&mut self) -> Value {
+        let zone = match self.host {
+            Some(h) if h.zone != 0 => self.i32c(h.zone),
+            _ => self.load_i32(self.cx, JSCONTEXT_ZONE_OFFSET),
+        };
+        self.load_i32(zone, ZONE_NEEDS_BARRIER_OFFSET)
+    }
+
     /// Branch to `marking` if the zone needs pre-barriers, else to `other`.
     fn br_if_marking(&mut self, marking: Block, other: Block) {
-        let zone = self.load_i32(self.cx, JSCONTEXT_ZONE_OFFSET);
-        let flag = self.load_i32(zone, ZONE_NEEDS_BARRIER_OFFSET);
+        let flag = self.is_marking();
         self.cond_br(flag, Self::to(marking), Self::to(other));
     }
 
@@ -7622,8 +7901,7 @@ impl<'a> Lower<'a> {
 
     /// The static unit string of code `c` (< 256), boxed.
     fn unit_string(&mut self, c: Value) -> Value {
-        let slot = self.i32c(self.h.static_strings_slot);
-        let tbl = self.load_i32(slot, 0);
+        let tbl = self.host_addr(|h| h.static_strings, self.h.static_strings_slot);
         let two = self.i32c(2);
         let off = self.bin(Operator::I32Shl, c, two, Type::I32);
         let e = self.bin(Operator::I32Add, tbl, off, Type::I32);
@@ -7634,25 +7912,26 @@ impl<'a> Lower<'a> {
     /// `x.length` for a string (its length word) or an array (its elements
     /// header's, when an int32), taking `ok_clean`; else branch to `other`.
     fn length_arms(&mut self, inst: mir::Inst, x: Value, other: Block) -> R<()> {
-        let tag = self.tag_of(x);
-        let (s_b, o_chk) = (self.body.add_block(), self.body.add_block());
-        let is_str = self.tag_is(tag, TAG_STRING as u32);
-        self.cond_br(is_str, Self::to(s_b), Self::to(o_chk));
-        self.cur = s_b;
-        let sp = self.un(Operator::I32WrapI64, x, Type::I32);
-        let slen = self.load_i32(sp, STRING_LENGTH_OFFSET);
-        let r = self.box_tagged(TAG_INT32, slen);
-        let t = self.edge(inst, 0, &[r])?;
-        self.terminate(Terminator::Br { target: t });
-        self.cur = o_chk;
-        let is_obj = self.tag_is(tag, TAG_OBJECT as u32);
-        self.check(is_obj, other);
+        if !value_tags(&self.ty(self.f.insts[inst].args[0])).is_nonempty_subset_of(TagSet::OBJECT) {
+            let tag = self.tag_of(x);
+            let (s_b, o_chk) = (self.body.add_block(), self.body.add_block());
+            let is_str = self.tag_is(tag, TAG_STRING as u32);
+            self.cond_br(is_str, Self::to(s_b), Self::to(o_chk));
+            self.cur = s_b;
+            let sp = self.un(Operator::I32WrapI64, x, Type::I32);
+            let slen = self.load_i32(sp, STRING_LENGTH_OFFSET);
+            let r = self.box_tagged(TAG_INT32, slen);
+            let t = self.edge(inst, 0, &[r])?;
+            self.terminate(Terminator::Br { target: t });
+            self.cur = o_chk;
+            let is_obj = self.tag_is(tag, TAG_OBJECT as u32);
+            self.check(is_obj, other);
+        }
         let obj = self.un(Operator::I32WrapI64, x, Type::I32);
         let shape = self.load_i32(obj, SHAPE_OFFSET);
         let base = self.load_i32(shape, SHAPE_BASESHAPE_OFFSET);
         let clasp = self.load_i32(base, BASESHAPE_CLASP_OFFSET);
-        let aslot = self.i32c(self.h.array_class_slot);
-        let arr_class = self.load_i32(aslot, 0);
+        let arr_class = self.host_addr(|h| h.array_class, self.h.array_class_slot);
         let is_arr = self.bin(Operator::I32Eq, clasp, arr_class, Type::I32);
         let (arr_b, args_chk) = (self.body.add_block(), self.body.add_block());
         self.cond_br(is_arr, Self::to(arr_b), Self::to(args_chk));
@@ -7678,8 +7957,7 @@ impl<'a> Lower<'a> {
         self.terminate(Terminator::Br { target: t });
         self.cur = arr_b;
         let elements = self.load_i32(obj, OBJ_ELEMENTS_OFFSET);
-        let back = self.i32c(ELEMENTS_LENGTH_BACK);
-        let la = self.bin(Operator::I32Sub, elements, back, Type::I32);
+        let la = self.elem_header_addr(elements, ELEMENTS_LENGTH_BACK);
         let alen = self.load_i32(la, 0);
         let z = self.i32c(0);
         let fits = self.bin(Operator::I32GeS, alen, z, Type::I32);
@@ -8210,16 +8488,39 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Add 1 to the `u32` at `base + off`.
+    fn bump_i32(&mut self, base: Value, off: u32) {
+        let n = self.load_i32(base, off);
+        let one = self.i32c(1);
+        let n = self.bin(Operator::I32Add, n, one, Type::I32);
+        self.store_i32(base, off, n);
+    }
+
+    /// Allocate a tenured cell of `size` bytes from the current span of the
+    /// free list whose pointer is at `list`, as the JIT does. An empty span and
+    /// a span's last cell go to `slow`, for the engine to find the next span.
+    fn free_list_alloc(&mut self, list: Value, size: Value, slow: Block) -> Value {
+        let m = |offset| MemoryArg { align: 1, offset, memory: self.h.mem };
+        let (first_m, last_m) = (m(0), m(2));
+        let span = self.load_i32(list, 0);
+        let first = self.un(Operator::I32Load16U { memory: first_m }, span, Type::I32);
+        let last = self.un(Operator::I32Load16U { memory: last_m }, span, Type::I32);
+        let more = self.bin(Operator::I32LtU, first, last, Type::I32);
+        self.check(more, slow);
+        let next = self.bin(Operator::I32Add, first, size, Type::I32);
+        self.op(Operator::I32Store16 { memory: first_m }, &[span, next], None);
+        // The span is at the start of its arena, and `first` is relative to it.
+        self.bin(Operator::I32Add, span, first, Type::I32)
+    }
+
     /// Bump `total` bytes off the nursery, or branch to `slow` where it has
     /// no room; returns the new cell's start (where its nursery header
     /// goes).
     fn nursery_bump(&mut self, total: Value, slow: Block) -> Value {
-        let posp_slot = self.i32c(self.h.nursery_pos_slot);
-        let posp = self.load_i32(posp_slot, 0);
+        let posp = self.host_addr(|h| h.nursery_position, self.h.nursery_pos_slot);
         let pos = self.load_i32(posp, 0);
         let newpos = self.bin(Operator::I32Add, pos, total, Type::I32);
-        let endp_slot = self.i32c(self.h.nursery_end_slot);
-        let endp = self.load_i32(endp_slot, 0);
+        let endp = self.host_addr(|h| h.nursery_end, self.h.nursery_end_slot);
         let end = self.load_i32(endp, 0);
         let fits = self.bin(Operator::I32LeU, newpos, end, Type::I32);
         self.check(fits, slow);
@@ -8648,8 +8949,7 @@ impl<'a> Lower<'a> {
         let at = self.bin(Operator::I32Add, chars, idx, Type::I32);
         let m = self.mem(0, 0);
         let c = self.un(Operator::I32Load8U { memory: m }, at, Type::I32);
-        let tslot = self.i32c(self.h.static_strings_slot);
-        let tbl = self.load_i32(tslot, 0);
+        let tbl = self.host_addr(|h| h.static_strings, self.h.static_strings_slot);
         let two = self.i32c(2);
         let off = self.bin(Operator::I32Shl, c, two, Type::I32);
         let ea = self.bin(Operator::I32Add, tbl, off, Type::I32);
@@ -8657,8 +8957,10 @@ impl<'a> Lower<'a> {
         self.box_tagged(TAG_STRING, atom)
     }
 
-    fn dense_element(&mut self, recv: Value, key: Value, fail: Block) -> Value {
-        self.dense_slot(recv, key, fail).4
+    /// The dense element `key` of native object `recv`, or `fail`. `inst` is as
+    /// for `check_obj_int`.
+    fn dense_element(&mut self, inst: Option<mir::Inst>, recv: Value, key: Value, fail: Block) -> Value {
+        self.dense_slot(inst, recv, key, fail).4
     }
 
     /// `dense_element`'s checks, returning the object, its elements, the
@@ -8667,8 +8969,7 @@ impl<'a> Lower<'a> {
     /// `fail` unless in bounds (and, with `load`, the value, unless a hole).
     fn elem_addr(&mut self, obj: Value, idx: Value, fail: Block, load: bool) -> (Value, Option<Value>) {
         let elements = self.load_i32(obj, OBJ_ELEMENTS_OFFSET);
-        let back = self.i32c(ELEMENTS_INITLEN_BACK);
-        let header = self.bin(Operator::I32Sub, elements, back, Type::I32);
+        let header = self.elem_header_addr(elements, ELEMENTS_INITLEN_BACK);
         let initlen = self.load_i32(header, 0);
         let in_bounds = self.bin(Operator::I32LtU, idx, initlen, Type::I32);
         self.check(in_bounds, fail);
@@ -8686,13 +8987,19 @@ impl<'a> Lower<'a> {
         (addr, Some(v))
     }
 
-    fn dense_slot(&mut self, recv: Value, key: Value, fail: Block) -> (Value, Value, Value, Value, Value) {
-        let tag = self.tag_of(recv);
-        let is_obj = self.tag_is(tag, TAG_OBJECT as u32);
-        let ktag = self.tag_of(key);
-        let is_int = self.tag_is(ktag, TAG_INT32 as u32);
-        let both = self.bin(Operator::I32And, is_obj, is_int, Type::I32);
-        self.check(both, fail);
+    fn dense_slot(&mut self, inst: Option<mir::Inst>, recv: Value, key: Value, fail: Block) -> (Value, Value, Value, Value, Value) {
+        let (obj, elements, idx, addr) = self.dense_slot_or_hole(inst, recv, key, fail);
+        let v = self.load_i64(addr, 0);
+        let tag = self.tag_of(v);
+        let hole = self.tag_is(tag, TAG_MAGIC as u32);
+        let not_hole = self.un(Operator::I32Eqz, hole, Type::I32);
+        self.check(not_hole, fail);
+        (obj, elements, idx, addr, v)
+    }
+
+    /// `dense_slot` without the element's value and the test for a hole.
+    fn dense_slot_or_hole(&mut self, inst: Option<mir::Inst>, recv: Value, key: Value, fail: Block) -> (Value, Value, Value, Value) {
+        self.check_obj_int(inst, recv, key, fail);
         let obj = self.un(Operator::I32WrapI64, recv, Type::I32);
         let shape = self.load_i32(obj, SHAPE_OFFSET);
         let flags = self.load_i32(shape, SHAPE_IMMUTABLE_FLAGS_OFFSET);
@@ -8700,8 +9007,7 @@ impl<'a> Lower<'a> {
         let native = self.bin(Operator::I32And, flags, bit, Type::I32);
         self.check(native, fail);
         let elements = self.load_i32(obj, OBJ_ELEMENTS_OFFSET);
-        let back = self.i32c(ELEMENTS_INITLEN_BACK);
-        let header = self.bin(Operator::I32Sub, elements, back, Type::I32);
+        let header = self.elem_header_addr(elements, ELEMENTS_INITLEN_BACK);
         let initlen = self.load_i32(header, 0);
         let idx = self.un(Operator::I32WrapI64, key, Type::I32);
         let in_bounds = self.bin(Operator::I32LtU, idx, initlen, Type::I32);
@@ -8709,12 +9015,45 @@ impl<'a> Lower<'a> {
         let eight = self.i32c(8);
         let off = self.bin(Operator::I32Mul, idx, eight, Type::I32);
         let addr = self.bin(Operator::I32Add, elements, off, Type::I32);
-        let v = self.load_i64(addr, 0);
-        let vtag = self.tag_of(v);
-        let hole = self.tag_is(vtag, TAG_MAGIC as u32);
-        let not_hole = self.un(Operator::I32Eqz, hole, Type::I32);
-        self.check(not_hole, fail);
-        (obj, elements, idx, addr, v)
+        (obj, elements, idx, addr)
+    }
+
+    /// The address of the element that `store_elem` instruction `inst` writes, if
+    /// a `load_elem` has just read it: nothing that ran since could have made it
+    /// a hole or moved it. Only looks at blocks with a single way in.
+    fn loaded_elem(&self, inst: mir::Inst) -> Option<Value> {
+        const MAX_INSTS: usize = 200;
+        let f = self.f;
+        let keeps = |i: mir::Inst| {
+            let d = &f.insts[i];
+            let args: Vec<MType> = d.args.iter().map(|&v| self.ty(v)).collect();
+            let fx = mir::ops::effects(&d.op, &args, self.mm);
+            let writes_elem = |r: &Region| matches!(r, Region::Elements(_) | Region::ArrayLength(_) | Region::Unknown);
+            // Overwriting an element doesn't make another one a hole.
+            matches!(d.op, Opcode::StoreElem(false))
+                || self.loaded_stores.contains(&i)
+                || !(self.may_gc(i) || fx.may_gc || fx.may_run_js || fx.writes.iter().any(writes_elem))
+        };
+        let mut block = self.cur_mblock;
+        let mut last = f.blocks[block].insts.iter().position(|&i| i == inst)?;
+        let mut visited = 0;
+        loop {
+            let insts = &f.blocks[block].insts[..last];
+            visited += insts.len() + 1;
+            if visited > MAX_INSTS || !insts.iter().all(|&i| keeps(i)) || f.roots.iter().any(|r| r.block == block) {
+                return None;
+            }
+            let &[pred] = self.preds.get(&block)?.as_slice() else { return None };
+            let t = f.terminator(pred)?;
+            if f.insts[t].op == Opcode::LoadElem && f.insts[t].args[..] == f.insts[inst].args[..2] {
+                return self.elem_addrs.get(&t).copied().filter(|_| f.insts[t].succs[0].block == block);
+            }
+            if !keeps(t) {
+                return None;
+            }
+            block = pred;
+            last = f.blocks[block].insts.len() - 1;
+        }
     }
 
     /// A dense append, or a store into a hole, call-free: with
@@ -8783,15 +9122,30 @@ impl<'a> Lower<'a> {
         self.f.insts[inst].attach.is_some_and(|a| self.f.attachments[a].ta_poly)
     }
 
-    /// Boxed `recv` as an object pointer and `key` as an int32, else
-    /// `miss`.
-    fn obj_int(&mut self, recv: Value, key: Value, miss: Block) -> (Value, Value) {
-        let tag = self.tag_of(recv);
-        let is_obj = self.tag_is(tag, TAG_OBJECT as u32);
-        let ktag = self.tag_of(key);
-        let is_int = self.tag_is(ktag, TAG_INT32 as u32);
-        let both = self.bin(Operator::I32And, is_obj, is_int, Type::I32);
-        self.check(both, miss);
+    /// Check that `recv` and `key` are an object and an int32. If they are the
+    /// first two operands of `inst`, test only what their types don't prove.
+    fn check_obj_int(&mut self, inst: Option<mir::Inst>, recv: Value, key: Value, miss: Block) {
+        let mut both = None;
+        for (n, v, want, tag) in [(0, recv, TagSet::OBJECT, TAG_OBJECT), (1, key, TagSet::INT32, TAG_INT32)] {
+            if inst.is_some_and(|i| value_tags(&self.ty(self.f.insts[i].args[n])).is_nonempty_subset_of(want)) {
+                continue;
+            }
+            let t = self.tag_of(v);
+            let is = self.tag_is(t, tag as u32);
+            both = Some(match both {
+                Some(b) => self.bin(Operator::I32And, b, is, Type::I32),
+                None => is,
+            });
+        }
+        if let Some(b) = both {
+            self.check(b, miss);
+        }
+    }
+
+    /// The first two operands of `inst`, boxed: `recv` as an object pointer
+    /// and `key` as an int32, else `miss`.
+    fn obj_int(&mut self, inst: mir::Inst, recv: Value, key: Value, miss: Block) -> (Value, Value) {
+        self.check_obj_int(Some(inst), recv, key, miss);
         let obj = self.un(Operator::I32WrapI64, recv, Type::I32);
         let idx = self.un(Operator::I32WrapI64, key, Type::I32);
         (obj, idx)
@@ -9154,7 +9508,8 @@ impl<'a> Lower<'a> {
 
     /// An object or array literal (`array_len`) from the site's
     /// inline-alloc cell: with the cell filled
-    /// and room in the nursery, bump and write the header the cell holds
+    /// and room in the nursery (or, for a pretenured site, in the free list's
+    /// span), bump and write the header the cell holds
     /// (an array's elements inline, empty), taking `ok_clean`. Returns the
     /// cell, for the helper that fills it, with `cur` on the miss.
     fn alloc_inline(&mut self, inst: mir::Inst, array_len: Option<u32>) -> R<Value> {
@@ -9162,23 +9517,35 @@ impl<'a> Lower<'a> {
         let idx = self.atoms.next_alloc_cell();
         self.alloc_cell_patches.push((cell, idx));
         let slow = self.body.add_block();
-        let shape = self.load_i32(cell, 0);
-        self.check(shape, slow);
-        let posp_slot = self.i32c(self.h.nursery_pos_slot);
-        let posp = self.load_i32(posp_slot, 0);
-        let pos = self.load_i32(posp, 0);
+        let tenured = self.body.add_block();
+        let init = self.body.add_block();
+        let obj = self.body.add_blockparam(init, Type::I32);
+        let shape = self.body.add_blockparam(init, Type::I32);
+        let nursery_shape = self.load_i32(cell, 0);
+        self.check(nursery_shape, tenured);
         let total = self.load_i32(cell, 4);
-        let newpos = self.bin(Operator::I32Add, pos, total, Type::I32);
-        let endp_slot = self.i32c(self.h.nursery_end_slot);
-        let endp = self.load_i32(endp_slot, 0);
-        let end = self.load_i32(endp, 0);
-        let fits = self.bin(Operator::I32LeU, newpos, end, Type::I32);
-        self.check(fits, slow);
-        self.store_i32(posp, 0, newpos);
+        let pos = self.nursery_bump(total, slow);
         let hdr = self.load_i32(cell, 16);
         self.store_i32(pos, 0, hdr);
+        // The site's count, as the engine's allocation bumps it.
+        self.bump_i32(hdr, region_shape::ALLOC_SITE_COUNT_OFF);
         let hb = self.i32c(NURSERY_HEADER_BYTES);
-        let obj = self.bin(Operator::I32Add, pos, hb, Type::I32);
+        let nursery_obj = self.bin(Operator::I32Add, pos, hb, Type::I32);
+        self.terminate(Terminator::Br {
+            target: BlockTarget { block: init, args: vec![nursery_obj, nursery_shape] },
+        });
+
+        self.cur = tenured;
+        let list = self.load_i32(cell, region_shape::ALLOC_CELL_FREE_LIST_OFF);
+        self.check(list, slow);
+        let size = self.load_i32(cell, region_shape::ALLOC_CELL_THING_SIZE_OFF);
+        let tenured_obj = self.free_list_alloc(list, size, slow);
+        let tenured_shape = self.load_i32(cell, region_shape::ALLOC_CELL_TENURED_SHAPE_OFF);
+        self.terminate(Terminator::Br {
+            target: BlockTarget { block: init, args: vec![tenured_obj, tenured_shape] },
+        });
+
+        self.cur = init;
         self.store_i32(obj, SHAPE_OFFSET, shape);
         let z = self.i32c(0);
         self.store_i32(obj, OBJ_CLASS_IDX_OFFSET, z);
@@ -9309,6 +9676,7 @@ impl<'a> Lower<'a> {
             self.cond_br(trig, Self::to(trig_b), Self::to(opc));
             self.cur = trig_b;
             let r = self.call1(self.h.math_unary, &[cos, f], Type::F64);
+            let r = self.canonical_nan(r);
             self.terminate(Terminator::Br { target: BlockTarget { block: done, args: vec![r] } });
             self.cur = opc;
             let a = self.bin(Operator::I32Or, sqrt, abs, Type::I32);
@@ -9362,6 +9730,7 @@ impl<'a> Lower<'a> {
             self.cond_br(pow, Self::to(pow_b), Self::to(mm));
             self.cur = pow_b;
             let r = self.call1(self.h.math_pow, &[fx, fy], Type::F64);
+            let r = self.canonical_nan(r);
             self.terminate(Terminator::Br { target: BlockTarget { block: done, args: vec![r] } });
             self.cur = mm;
             let any = self.bin(Operator::I32Or, min, max, Type::I32);
@@ -9383,10 +9752,25 @@ impl<'a> Lower<'a> {
     /// FIXED, and the initialized length at `index` with room, store (with
     /// the post-barrier a tenured literal owes a nursery value) and bump it,
     /// taking `ok_clean`;
-    /// `cur` is left on the miss.
+    /// `cur` is left on the miss. For the array of a literal still under
+    /// construction, only the value needs a check: nothing else can reach the
+    /// array, and the elements are initialized in order. If the value's type
+    /// excludes the hole, `cur` is then unreachable.
     fn init_elem_inline(&mut self, inst: mir::Inst, arr: Value, index: u32, val: Value) -> R<()> {
         use crate::wasm::mir::abi::ELEMENTS_FLAG_FIXED;
         let slow = self.body.add_block();
+        let value_tags = value_tags(&self.ty(self.f.insts[inst].args[2]));
+        if self.is_array_literal(self.f.insts[inst].args[0], index) {
+            if value_tags.magic {
+                let vt = self.tag_of(val);
+                let magic = self.i32c(TAG_MAGIC as u32);
+                let v_ok = self.bin(Operator::I32Ne, vt, magic, Type::I32);
+                self.check(v_ok, slow);
+            }
+            let obj = self.un(Operator::I32WrapI64, arr, Type::I32);
+            let elems = self.load_i32(obj, OBJ_ELEMENTS_OFFSET);
+            return self.init_elem_store(inst, obj, elems, index, val, value_tags, slow);
+        }
         let vt = self.tag_of(val);
         let magic = self.i32c(TAG_MAGIC as u32);
         let v_ok = self.bin(Operator::I32Ne, vt, magic, Type::I32);
@@ -9411,11 +9795,42 @@ impl<'a> Lower<'a> {
         let b = self.bin(Operator::I32And, c_ok, l_ok, Type::I32);
         let all = self.bin(Operator::I32And, a, b, Type::I32);
         self.check(all, slow);
+        self.init_elem_store(inst, obj, elems, index, val, value_tags, slow)
+    }
+
+    /// Whether `arr` is the array of a literal with more than `index` elements,
+    /// still under construction.
+    fn is_array_literal(&self, mut arr: mir::Value, index: u32) -> bool {
+        loop {
+            if let Some(&len) = self.array_literals.get(&arr) {
+                return index < len;
+            }
+            let mir::func::ValueDef::Result(i, _) = self.f.values[arr].def else { return false };
+            if self.f.insts[i].op != Opcode::Weaken {
+                return false;
+            }
+            arr = self.f.insts[i].args[0];
+        }
+    }
+
+    /// `init_elem_inline`'s store, after its checks.
+    #[allow(clippy::too_many_arguments)]
+    fn init_elem_store(
+        &mut self,
+        inst: mir::Inst,
+        obj: Value,
+        elems: Value,
+        index: u32,
+        val: Value,
+        value_tags: TagSet,
+        slow: Block,
+    ) -> R<()> {
         self.store_i64(elems, index * 8, val);
         let nl = self.i32c(index + 1);
         self.set_elem_header(elems, ELEMENTS_INITLEN_BACK, nl);
-        if !value_tags(&self.ty(self.f.insts[inst].args[2])).subset_of(GC_FREE_TAGS) {
+        if !value_tags.subset_of(GC_FREE_TAGS) {
             let f = self.h.post_write_barrier_elem;
+            let iv = self.i32c(index);
             self.post_barrier(f, obj, iv, val);
         }
         let t = self.edge(inst, 0, &[])?;
@@ -9817,8 +10232,8 @@ impl<'a> Lower<'a> {
     /// The address of the elements header word `back` bytes below
     /// `elements`.
     fn elem_header_addr(&mut self, elements: Value, back: u32) -> Value {
-        let k = self.i32c(back);
-        self.bin(Operator::I32Sub, elements, k, Type::I32)
+        let k = self.i32c(back.wrapping_neg());
+        self.bin(Operator::I32Add, elements, k, Type::I32)
     }
 
     fn elem_header(&mut self, elements: Value, back: u32) -> Value {
@@ -9846,8 +10261,7 @@ impl<'a> Lower<'a> {
         let shape = self.load_i32(obj, SHAPE_OFFSET);
         let base = self.load_i32(shape, SHAPE_BASESHAPE_OFFSET);
         let clasp = self.load_i32(base, BASESHAPE_CLASP_OFFSET);
-        let aslot = self.i32c(self.h.array_class_slot);
-        let arr_class = self.load_i32(aslot, 0);
+        let arr_class = self.host_addr(|h| h.array_class, self.h.array_class_slot);
         let is_arr = self.bin(Operator::I32Eq, clasp, arr_class, Type::I32);
         self.check(is_arr, other);
         let elements = self.load_i32(obj, OBJ_ELEMENTS_OFFSET);
@@ -9860,8 +10274,7 @@ impl<'a> Lower<'a> {
         let len_eq = self.bin(Operator::I32Eq, len, initlen, Type::I32);
         let z = self.i32c(0);
         let nonempty = self.bin(Operator::I32Ne, len, z, Type::I32);
-        let zone = self.load_i32(self.cx, JSCONTEXT_ZONE_OFFSET);
-        let needs = self.load_i32(zone, ZONE_NEEDS_BARRIER_OFFSET);
+        let needs = self.is_marking();
         let no_barrier = self.un(Operator::I32Eqz, needs, Type::I32);
         let a = self.bin(Operator::I32And, flags_ok, len_eq, Type::I32);
         let b = self.bin(Operator::I32And, nonempty, no_barrier, Type::I32);
@@ -10014,12 +10427,7 @@ impl<'a> Lower<'a> {
                 let shape = self.load_i32(a[0], SHAPE_OFFSET);
                 let base = self.load_i32(shape, SHAPE_BASESHAPE_OFFSET);
                 let clasp = self.load_i32(base, BASESHAPE_CLASP_OFFSET);
-                let slot = self.i32c(self.h.fn_class_slot);
-                let fn_class = self.load_i32(slot, 0);
-                let ext_class = self.load_i32(slot, 4);
-                let is_fn = self.bin(Operator::I32Eq, clasp, fn_class, Type::I32);
-                let is_ext = self.bin(Operator::I32Eq, clasp, ext_class, Type::I32);
-                self.bin(Operator::I32Or, is_fn, is_ext, Type::I32)
+                self.is_function_class(clasp)
             }
         };
         if chains && self.preds.get(&fail_m).is_some_and(|p| p.len() == 1) {

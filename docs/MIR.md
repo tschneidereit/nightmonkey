@@ -333,9 +333,16 @@ sentinel in, because a set may equal an identity.
   the word.
 - **Where a failure goes.** A method's `this` is guarded once at entry
   and exits. A typed site reads through its IC on a miss, unless the
-  receiver was already proven (`ObjHint`), in which case it exits.
+  receiver was already proven (`ObjHint`), in which case it exits. Under
+  TYPES, a value from the IC that doesn't have the field's claimed tags
+  exits after the read, so the join has the claimed type.
 - **Loads feed the claimed type out.** With `types`, `load_field` yields
   the field's claim; without it, any `Val`, guarded at its definition.
+- **Doubles keep their tag in fields that admit them.** `box` turns an
+  integral double into an int32, as the engine's `NumberValue` does. That
+  test is on the critical path of every number stored. A field whose claim
+  admits Double takes the double as it is (`box.double`), since every typed
+  read of the field accepts both tags. So do the operands of `prim.*`.
 - **Stores expect the claimed type in.** `store_field` with `types`
   requires a conforming value, so it never clears TYPES and is not a
   fence for it.
@@ -482,6 +489,12 @@ whose value is exactly one scripted function.
   and the frame does not hold the value already. Stores that weren't
   emitted before their inline frame was left are dropped, since another
   frame can be in its place.
+- **Pretenuring.** Each object or array literal has one of the engine's
+  allocation sites, and compiled code counts its nursery allocations. If a
+  minor GC promotes at least 90% of a site's objects, the site allocates from
+  the tenured heap's free lists from then on, also inline. If a major GC
+  finds that less than half of the recently allocated tenured cells survived,
+  the sites use the nursery again. `new` and closures always use the nursery.
 - **Limitation.** Retention is not exact across an exit at a pc where
   the local is dead: the exit leaves the frame slot as the last
   retaining store left it. Exact retention would need dead home slots
@@ -706,7 +719,8 @@ number of copies can be exponential in the number of loops.
   it, and its baseline body accepts a resume at every op.
 - **Guards.** The callee is compared by script (`guard.script`): a
   function class, the script slot, and a compiled script, with a cell
-  that learns only callees that passed the whole test. A miss runs the
+  that records a callee and its shape once they passed the whole test.
+  A new closure of that shape needs only the script test. A miss runs the
   ordinary call; a site may chain several targets. A callee whose type
   proves its script (§3, §4.3, a known closure) needs no guard.
 - **Context.** A callee build depends on the closures the call passes
@@ -885,7 +899,8 @@ abstractly, with the operand stack and locals as SSA values.
   constant is built as the property access of that name.
 - **`length`** is `length.string` for a proven string, and for a
   receiver with array evidence `guard.kind Array`, `length.array`,
-  `int.to_i32`.
+  `int.to_i32`. The evidence is an array layout, or a site that only sees
+  arrays, of whatever classes (`array_recv_sites`).
 - **Narrowing.** A type test that a branch consumes narrows the value on
   the side it proves (`fuse_test`). `x instanceof C` makes `x` an object
   on the true side (`narrow_instanceof`); a primitive that answers true,
@@ -899,7 +914,8 @@ abstractly, with the operand stack and locals as SSA values.
 - **Environments** are read through the frame's env slot (§5.1). Direct
   eval is `call.eval` over the frame's environment.
 - **`switch` over string constants** (three or more cases) is
-  `switch.str`.
+  `switch.str`. From eight cases on (`SWITCH_BY_LENGTH_CASES`), its
+  lowering branches on the string's length first.
 - **Witnesses** are attached to every op with a static kill (§4.5).
 
 ## 9. MIR to waffle
@@ -925,8 +941,8 @@ the helper. Those whose correctness rests on an invariant:
 - *Property adds* replay a transition row (`set_ic_trans`): the old
   shape and every recorded prototype hop must match, and the add must
   not falsify a class-word bit. A CLOSED receiver goes to the helper.
-  Named adds use the site's row; `obj[atom] = v` uses a global table
-  keyed by shape and atom (`elem_add_arm`).
+  Named adds use the site's row, then a global table keyed by shape and
+  atom, as `obj[atom] = v` does (`elem_add_arm`).
 - *Stores* run the incremental pre-barrier and generational
   post-barrier inline and call the runtime only when they fire. The
   pre-barrier depends on the value replaced. It is left out only for a new slot
@@ -950,11 +966,17 @@ the helper. Those whose correctness rests on an invariant:
   successful one, a helper updates the statics, and the generic path builds the
   result of `exec` from the match positions.
 - *Concatenation* past the inline-string limit makes a rope in the
-  nursery (`rope_concat`), while the zone allocates strings there.
+  nursery (`rope_concat`), while the zone allocates strings there. An
+  addition that likely concatenates (`concat_sites`) tests for strings
+  before numbers.
+- *Builtins* called by name (`push`, `charCodeAt`, `Math.max`) are tested
+  for where the callee was read from a property of that name, or its
+  origin is unknown.
 - *`load_elem` followed by an unbox* tests the unbox's tag first
   (`load_elem_unboxed`): a hole never has that tag.
-- *Equality, ToBoolean, typeof* are decided by tag, class and pointer
-  where that suffices, under the emulates-undefined fuse where needed.
+- *Equality, ToBoolean, typeof* are decided by tag, class, pointer and
+  string length where that suffices, under the emulates-undefined fuse
+  where needed.
 
 **Cells and rows hold raw GC pointers and are not traced.** A major GC
 drops or refreshes them all. This is the whole invalidation strategy for
@@ -972,9 +994,9 @@ reasons of each script.
 Local-first guarding (§8) is acceptable only because guards fold (§10.1)
 and hoist (§10.2). The optimizer is `mir::opt::optimize`: a fixpoint over
 the passes below and those of `docs/MIR-MEMORY.md`, then `pea` and
-`promote` once each (with the fixpoint again after either), then
-`sink_to_exits`. `forward_params` and `thread_jumps` clean up between
-passes. Textual tests are in `compiler/src/mir/tests/`, end-to-end ones
+`promote` once each (with the fixpoint again after each one), then
+`rejoin` with one more round of guard folding, then `sink_to_exits`.
+`forward_params` and `thread_jumps` clean up between passes. Textual tests are in `compiler/src/mir/tests/`, end-to-end ones
 in `tests/jit-test/night/`.
 
 ### 10.1 Guard folding (GVN on guards)
@@ -984,7 +1006,7 @@ in `tests/jit-test/night/`.
 - **The problem.** Guards are terminators, so merging two is *branch
   folding*, not value numbering.
 - **Guard identity:** the kind, the static params, and the operand up to
-  `unbox`.
+  `unbox`. For `guard.layout`, also up to `box` and `weaken`.
 - **The condition.** A guard `G2` is redundant given `G1` if `G1`'s
   output implies `G2`'s and could legally be used at `G2`: it dominates,
   and no fence on any path between kills its type. That is the
@@ -999,8 +1021,10 @@ in `tests/jit-test/night/`.
   need not be monotone in its operands. `check.fuse` and `check.binding`
   are dropped at any op that may run JS, and `method.load` at any op
   that may run JS, write or kill.
-- **Joins carry facts through param types.** If every predecessor
-  passes a value carrying the fact, the param's type carries it.
+- **Joins keep facts through param types.** If the fact holds for the
+  value passed by every predecessor, the param's type includes it. A
+  `guard.layout` of a boxed copy of such a param folds into the param
+  while its claim is live.
 - **Type-based folding.** A guard that its operand's type proves becomes
   a `jump`.
 
@@ -1037,6 +1061,13 @@ The canonical case is `loop { a.x; f(); a.x }`
   clean path.
 
 A loop containing a static fence keeps its post-fence guard in the loop.
+
+**Proofs across a rejoin** (`mir/rejoin.rs`). A typed access whose
+receiver has another layout runs an inline cache and rejoins (§4.3), so
+the join has no proof about the receiver. If a later access tests the
+same object for the same layout, with no fence in between that kills the
+claim, the join gets a param: the receiver, typed with its layout, or
+`null` if the inline cache ran. The later access tests that param.
 
 ### 10.4 Box, unbox and weaken cleanup
 

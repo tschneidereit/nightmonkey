@@ -25,6 +25,7 @@ pub mod parse;
 pub mod pea;
 pub mod print;
 pub mod promote;
+pub mod rejoin;
 pub mod types;
 pub mod verify;
 

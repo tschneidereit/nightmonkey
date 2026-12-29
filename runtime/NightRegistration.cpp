@@ -17,6 +17,8 @@
 #include "runtime/Night.h"
 #include "runtime/NightContext.h"
 #include "runtime/NightEnv.h"
+#include "runtime/NightInlineHeap.h"
+#include "runtime/NightOps.h"
 #include "runtime/NightStack.h"
 #include "vm/ArrayObject.h"
 #include "vm/JSContext.h"
@@ -28,6 +30,7 @@
 #include "vm/Scope.h"
 #include "vm/Shape.h"
 #include "vm/SharedStencil.h"
+#include "vm/StaticStrings.h"
 #include "vm/StringType.h"
 
 #include "vm/JSScript-inl.h"
@@ -45,7 +48,19 @@ static NightLayoutDescriptor gNightLayoutDescriptor;
 static PersistentRooted<GCVector<JSScript*, 0, SystemAllocPolicy>>*
     gNightRoots = nullptr;
 
-void NightBuildLayoutDescriptor() {
+static uint32_t NurseryWord(JSContext* cx, bool end) {
+  uint32_t position = 0;
+  uint32_t currentEnd = 0;
+  NightNurseryAddresses(cx, &position, &currentEnd);
+  return end ? currentEnd : position;
+}
+
+void NightCheckHostAddress(NightLayoutField field, const void* addr) {
+  uint32_t known = gNightLayoutDescriptor.fields[uint32_t(field)];
+  MOZ_RELEASE_ASSERT(!known || known == uint32_t(reinterpret_cast<uintptr_t>(addr)));
+}
+
+void NightBuildLayoutDescriptor(JSContext* cx) {
   NightLayoutDescriptor& d = gNightLayoutDescriptor;
   d.abiVersion = NightAotAbiVersion;
   d.buildIdHash = 0;
@@ -307,7 +322,7 @@ JS_PUBLIC_API bool JS::NightRegisterRoot(JSContext* cx,
                                          bool executedAtInit) {
   NightRegistration& reg = gNightRegistration;
   if (reg.numRoots == 0) {
-    NightBuildLayoutDescriptor();
+    NightBuildLayoutDescriptor(cx);
     reg.abiVersion = NightAotAbiVersion;
     reg.layoutDescriptor =
         uint32_t(reinterpret_cast<uintptr_t>(&gNightLayoutDescriptor));

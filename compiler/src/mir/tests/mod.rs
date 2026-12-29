@@ -1228,3 +1228,136 @@ b5(v21: val):\n  v10 = const.i32 1\n  i32.add.ovf v6, v10 -> ok b4(v11: i32), fa
         "no reload after the call:\n{text}"
     );
 }
+
+/// Reads `v2.x` and `v2.y`, each with an inline-cache arm for a receiver
+/// that isn't an `L3`, with `between` from b14 to b20.
+fn two_reads(between: &str) -> String {
+    format!(
+        "module {{\n  layout L3 = {{ x: val, y: val }}\n}}\n\
+func @s1 (formals=1, locals=0, depths={{0:0}}) {{\n  root entry b0\n\
+b0(v0: obj{{Function(s1)}}, v1: val, v2: val):\n  guard.unbox.obj v2 -> ok b11(v20: obj), fail b13\n\
+b11(v20: obj):\n  guard.layout v20 L3 types slots -> ok b12(v21: obj{{L3 types slots}}), fail b13\n\
+b12(v21: obj{{L3 types slots}}):\n  v22 = load_slot v21 x\n  jump b14(v22)\n\
+b13:\n  getprop.data v2 x -> ok b14(v23: val), fail b9\n\
+b14(v23: val):\n{between}\
+b20:\n  guard.unbox.obj v2 -> ok b21(v30: obj), fail b23\n\
+b21(v30: obj):\n  guard.layout v30 L3 types slots -> ok b22(v31: obj{{L3 types slots}}), fail b23\n\
+b22(v31: obj{{L3 types slots}}):\n  v32 = load_slot v31 y\n  jump b24(v32)\n\
+b23:\n  getprop.data v2 y -> ok b24(v33: val), fail b9\n\
+b24(v33: val):\n  js.add v23, v33 -> ok_clean b25(v34: val), ok_dirty b25(v34: val), err b10\n\
+b25(v34: val):\n  return v34\n\
+b9:\n  exit pc=0 this=v1 args=[v2] locals=[] rval=v1 stack=[]\n\
+b10:\n  exit.throw pc=0 this=v1 args=[v2] locals=[] rval=v1 stack=[]\n}}\n"
+    )
+}
+
+#[test]
+fn layout_proof_outlives_a_rejoin() {
+    // The second read tests the first join's param, not the class word.
+    let text = optimized(&two_reads("  jump b20\n"));
+    assert_eq!(text.matches("guard.layout").count(), 1, "{text}");
+    assert_eq!(text.matches("guard.unbox.obj").count(), 2, "{text}");
+    assert!(text.contains("const.val null"), "{text}");
+    assert_eq!(text.matches("getprop.data").count(), 2, "{text}");
+}
+
+#[test]
+fn layout_proof_ends_at_a_call() {
+    // The call may change the receiver's layout.
+    let text = optimized(&two_reads(
+        "  call v2, v1 -> ok_clean b20, ok_dirty b20, err b10 !pred{layout,types,constructing,fuse,binding,native,closed}\n",
+    ));
+    assert_eq!(text.matches("guard.layout").count(), 2, "{text}");
+    assert!(!text.contains("const.val null"), "{text}");
+}
+
+#[test]
+fn call_joins_a_reused_proof_through_its_own_block() {
+    // The join's param claims a layout, and the `ok_dirty` edge of the
+    // property read kills such claims.
+    let src = two_reads("  jump b20\n").replace(
+        "getprop.data v2 x -> ok b14(v23: val), fail b9",
+        "js.getprop v2 x -> ok_clean b14(v23: val), ok_dirty b14(v23: val), err b10",
+    );
+    let text = optimized(&src);
+    assert_eq!(text.matches("guard.layout").count(), 1, "{text}");
+    assert!(text.contains("const.val null"), "{text}");
+}
+
+/// A loop around `body` (b3 to b8, which ends by jumping to b8). The layout
+/// of its receiver `v3` is proven before the loop.
+fn proven_receiver_loop(body: &str) -> String {
+    format!(
+        "module {{\n  layout L3 = {{ x: val{{int32}} }}\n}}\n\
+func @s1 (formals=1, locals=0, depths={{0:0}}) {{\n  root entry b0\n  loop b2 preheader=b1\n\n\
+b0(v0: obj{{Function(s1)}}, v1: val, v2: val):\n  guard.unbox.obj v2 -> ok b11(v20: obj), fail b9\n\n\
+b11(v20: obj):\n  guard.layout v20 L3 types slots -> ok b12(v21: obj{{L3 types slots}}), fail b9\n\n\
+b12(v21: obj{{L3 types slots}}):\n  jump b1(v21)\n\n\
+b1(v3: obj{{L3 types slots}}):\n  v5 = const.i32 0\n  jump b2(v5)\n\n\
+b2(v6: i32):\n  v7 = box v3\n  v8: val{{object}} = weaken v7\n  v9 = unbox.obj v8\n\
+  guard.layout v9 L3 types slots -> ok b3(v10: obj{{L3 types slots}}), fail b9\n\n\
+b3(v10: obj{{L3 types slots}}):\n  v11 = load_slot v10 x\n{body}\n\
+b8:\n  v12 = const.i32 1\n  i32.add.ovf v6, v12 -> ok b4(v13: i32), fail b9\n\n\
+b4(v13: i32):\n  v14 = const.i32 100\n  v15 = i32.cmp.lt v13, v14\n  br v15 -> then b2(v13), else b5\n\n\
+b5:\n  return v1\n\n\
+b9:\n  exit pc=0 this=v1 args=[v2] locals=[] rval=v1 stack=[]\n\n\
+b10:\n  exit.throw pc=0 this=v1 args=[v2] locals=[] rval=v1 stack=[]\n}}\n"
+    )
+}
+
+#[test]
+fn boxed_copy_of_a_proven_receiver_needs_no_guard() {
+    // The loop guards a boxed copy of the preheader's param.
+    let text = optimized(&proven_receiver_loop("  jump b8\n"));
+    assert_eq!(text.matches("guard.layout").count(), 1, "{text}");
+}
+
+#[test]
+fn boxed_copy_is_guarded_after_a_call() {
+    // The receiver is weakened before the loop, as the claim can't be live
+    // across the call.
+    let src = proven_receiver_loop(
+        "  call v1, v1 -> ok_clean b8, ok_dirty b8, err b10 !pred{layout,types,constructing,fuse,binding,native,closed}\n",
+    )
+    .replace("jump b1(v21)", "v22: obj = weaken v21\n  jump b1(v22)")
+    .replace("b1(v3: obj{L3 types slots})", "b1(v3: obj)");
+    let text = optimized(&src);
+    assert_eq!(text.matches("guard.layout").count(), 2, "{text}");
+}
+
+#[test]
+fn unused_ops_are_removed() {
+    let mut m = parse_ok(
+        "module {\n}\n\
+func @s1 (formals=1, locals=0, depths={0:0}) {\n  root entry b0\n  loop b1 preheader=b0\n\
+b0(v0: obj{Function(s1)}, v1: val, v2: val):\n  v3 = js.typeof v2\n  v4 = js.typeof v2\n  v5 = js.typeof v4\n\
+  v6 = js.typeof v2\n  v7 = js.typeof v2\n  jump b1(v7)\n\
+b1(v8: val{string}):\n  v9 = iter.more v2\n  v10 = js.tobool v1\n  br v10 -> then b1(v8), else b2\n\
+b2:\n  exit pc=0 this=v6 args=[v8] locals=[] rval=v1 stack=[]\n}\n",
+    );
+    let mut f = m.funcs.pop().unwrap();
+    let state = f.insts[f.blocks[f.layout[0]].insts[0]].results.clone();
+    let slots = vec![true, false, false];
+    f.loops[0].entry = Some(crate::mir::func::LoopEntry { pc: crate::ids::Pc::new(0), slots, state });
+    assert_eq!(crate::mir::opt::remove_unused(&m, &mut f), 2);
+    m.funcs.push(f);
+    let text = print_module(&m);
+    verify_module(&m).unwrap_or_else(|es| panic!("invalid: {es:?}\n{text}"));
+    assert_eq!(text.matches("js.typeof").count(), 3, "{text}");
+    assert!(text.contains("iter.more"), "{text}");
+}
+
+#[test]
+fn guards_that_never_pass_are_removed() {
+    // `v2` is a number. Passing the second guard would leave it without a type.
+    let src = with_module(
+        "",
+        "b0(v0: obj{Function(s1)}, v1: val):\n  guard.tags v1 {int32,double} -> ok b1(v2: val{int32,double}), fail b4\n\
+         b1(v2: val{int32,double}):\n  guard.tags v2 {undefined,null} -> ok b2(v3: val{}), fail b3\n\
+         b2(v3: val{}):\n  return v3\n\
+         b3:\n  return v2\n\
+         b4:\n  exit pc=0 this=v1 args=[] locals=[] rval=v1 stack=[]\n",
+    );
+    let text = optimized(&src);
+    assert!(!text.contains("{undefined,null}"), "{text}");
+}

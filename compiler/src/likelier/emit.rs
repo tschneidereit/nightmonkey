@@ -1809,6 +1809,7 @@ impl Solver<'_> {
         let totals = self.emit_site_facts(&mut facts, &plan);
         self.emit_arg_cls(&mut facts, &plan);
         self.emit_class_rows(&mut facts, &plan, &totals.typed_read_positions);
+        facts.concat_sites = self.concat_sites();
         facts.n_classes = self.heap.classes.len();
         facts.n_cons = self.engine.cons.len();
         // Drops the fixpoint recorded but never reported, plus everything

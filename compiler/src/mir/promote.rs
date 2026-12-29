@@ -518,7 +518,7 @@ fn promote_one(
 
 /// Split edge `k` of terminator `t`: a new block that jumps on to the old
 /// target with the edge's args, received as its params.
-fn split_edge(f: &mut Func, t: Inst, k: usize) -> Block {
+pub(crate) fn split_edge(f: &mut Func, t: Inst, k: usize) -> Block {
     let e = f.insts[t].succs[k].clone();
     let nb = f.add_block();
     let mut args = vec![];

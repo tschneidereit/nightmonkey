@@ -94,6 +94,33 @@ enum Num {
     F64,
 }
 
+/// Whether `typeof` a value with a tag in `tags` is the type `ty` (a `JSType`),
+/// if the tag settles it. An object's type depends on its class: it may be
+/// callable, or emulate `undefined`.
+fn typeof_by_tags(tags: TagSet, ty: u8) -> Option<bool> {
+    let prims = match ty {
+        0 => TagSet::prims(PRIM_UNDEFINED),
+        1 => TagSet::prims(PRIM_NULL),
+        2 => TagSet::NONE,
+        3 => TagSet::STRING,
+        4 => TagSet::NUMBER,
+        5 => TagSet::BOOLEAN,
+        6 => TagSet::prims(crate::opsem::PRIM_SYMBOL),
+        7 => TagSet::prims(PRIM_BIGINT),
+        _ => return None,
+    };
+    let possible = if ty <= 2 { prims.union(TagSet::OBJECT) } else { prims };
+    if tags.magic {
+        None
+    } else if tags.is_nonempty_subset_of(prims) {
+        Some(true)
+    } else if !tags.is_empty() && tags.intersect(possible).is_empty() {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 impl Ty {
     fn mir(self) -> MType {
         match self {
@@ -770,8 +797,10 @@ fn build_at<'a>(
         }
     }
     let mut table: BTreeMap<Pc, Vec<Ty>> = BTreeMap::new();
-    // Loop-header slots guarded on the way into their loop (§10.2).
+    // Loop-header slots guarded on the way into their loop (§10.2), and those
+    // that aren't, because their loop then brings back another type.
     let mut hoist: BTreeMap<(Pc, usize), Ty> = BTreeMap::new();
+    let mut unhoisted: BTreeSet<(Pc, usize)> = BTreeSet::new();
     // Within a run, a block's entry types join every forward edge into it
     // (`Run::pending`), so a run misses only what a loop's back edges
     // bring. Each rerun widens some loop header's entry types, and there
@@ -782,7 +811,7 @@ fn build_at<'a>(
         let new_hoists: Vec<((Pc, usize), Ty)> = run
             .hoist_req
             .iter()
-            .filter(|(k, _)| !hoist.contains_key(k))
+            .filter(|(k, _)| !hoist.contains_key(k) && !unhoisted.contains(k))
             .map(|(&k, &t)| (k, t))
             .collect();
         if !run.widen && new_hoists.is_empty() {
@@ -792,13 +821,19 @@ fn build_at<'a>(
             return Ok((mm, run.finish(), this_out, sites));
         }
         let out = std::mem::take(&mut run.out);
+        let misses = std::mem::take(&mut run.hoist_miss);
         drop(run);
         if !new_hoists.is_empty() {
             // Entry types only widen across runs: a narrower header starts
-            // them over (the hoist set only grows, so this terminates).
+            // them over (each slot is hoisted at most once, so this terminates).
             hoist.extend(new_hoists);
             table.clear();
             continue;
+        }
+        // A request may come from a run whose types were still too narrow.
+        for k in misses {
+            hoist.remove(&k);
+            unhoisted.insert(k);
         }
         for (pc, tys) in out {
             let e = table.entry(pc).or_insert_with(|| tys.clone());
@@ -1118,6 +1153,8 @@ struct Run<'s, 'a> {
     /// Loop-header slots whose back edges bring a narrow object type where
     /// the header has a `Val`: guarded on entry in the next run.
     hoist_req: BTreeMap<(Pc, usize), Ty>,
+    /// Slots of `hoist` for which a back edge brings a value of another type.
+    hoist_miss: BTreeSet<(Pc, usize)>,
     /// The types flowing into each block this run (joined).
     out: BTreeMap<Pc, Vec<Ty>>,
     f: mir::Func,
@@ -1231,6 +1268,7 @@ impl<'s, 'a> Run<'s, 'a> {
             table,
             hoist,
             hoist_req: BTreeMap::new(),
+            hoist_miss: BTreeSet::new(),
             out: BTreeMap::new(),
             f,
             mm: mir::Module {
@@ -1332,6 +1370,17 @@ impl<'s, 'a> Run<'s, 'a> {
             self.f.insts[inst].attach = Some(a);
             return;
         }
+        if self.f.insts[inst].op == Opcode::Prim(mir::ops::PrimOp::Add)
+            && self.s.ctx.facts.concat_sites.contains(&self.site(self.pc))
+        {
+            let a = self.f.attachments.push(mir::func::Attachment {
+                site: Some(self.site(self.pc)),
+                concat: true,
+                ..Default::default()
+            });
+            self.f.insts[inst].attach = Some(a);
+            return;
+        }
         if self.f.insts[inst].op != Opcode::Call || self.likely_targets.is_empty() {
             return;
         }
@@ -1345,6 +1394,7 @@ impl<'s, 'a> Run<'s, 'a> {
             field_types_complete: false,
             targets,
             ta_poly: false,
+            concat: false,
         });
         self.f.insts[inst].attach = Some(a);
     }
@@ -1935,6 +1985,38 @@ impl<'s, 'a> Run<'s, 'a> {
         self.weaken(v, MType::val(x.ty.tags()))
     }
 
+    /// `x` boxed as an operand of an op that takes a number of either tag: a
+    /// raw double keeps the double tag, which is cheaper than testing whether
+    /// it is an int32.
+    fn boxed_any_num(&mut self, x: Slot) -> mir::Value {
+        if x.ty != Ty::F64 || self.boxed_as.contains_key(&x.v) {
+            return self.boxed(x);
+        }
+        let t = mir::ops::signature(&Opcode::BoxDouble, &[self.f.ty(x.v)], &self.mm).expect("doubles box").results[0];
+        let v = self.inst(Opcode::BoxDouble, vec![x.v], Some(t));
+        self.weaken(v, MType::val(TagSet::DOUBLE))
+    }
+
+    /// `x` boxed for a field with the claim `ctags`, and its tags. If the
+    /// claim admits doubles, so does every typed read of the field, and a raw
+    /// double keeps the double tag.
+    fn boxed_for_field(&mut self, x: Slot, ctags: TagSet) -> (mir::Value, TagSet) {
+        if ctags != TagSet::ALL && TagSet::DOUBLE.subset_of(ctags) && x.ty == Ty::F64 && !self.boxed_as.contains_key(&x.v) {
+            (self.boxed_any_num(x), TagSet::DOUBLE)
+        } else {
+            (self.boxed(x), x.ty.tags())
+        }
+    }
+
+    /// The tags that every class a store expects predicts for its field, if
+    /// those are all the classes with such a field.
+    fn mask_tags(&self) -> TagSet {
+        match &self.store_mask {
+            Some((classes, true)) => classes.iter().fold(TagSet::ALL, |a, &(_, t)| a.intersect(t)),
+            _ => TagSet::ALL,
+        }
+    }
+
     /// `x` converted to type `to`, which it fits.
     fn convert(&mut self, x: Slot, to: Ty) -> mir::Value {
         match (x.ty, to) {
@@ -2387,8 +2469,8 @@ impl<'s, 'a> Run<'s, 'a> {
             MType::Val(s) => s.tags,
             _ => TagSet::ALL,
         };
-        let x = self.boxed(v);
-        let x = if v.ty.tags().is_nonempty_subset_of(ctags) {
+        let (x, xtags) = self.boxed_for_field(v, ctags);
+        let x = if xtags.is_nonempty_subset_of(ctags) {
             self.weaken(x, claim)
         } else {
             self.guard(Opcode::GuardTags(ctags), vec![x], claim)
@@ -3041,13 +3123,19 @@ impl<'s, 'a> Run<'s, 'a> {
             }
             let x = self.boxed(recv);
             let join = self.new_block();
-            let jr = self.f.add_param(join, MType::VAL_TOP);
+            // Under TYPES the value has the field's predicted tags on the
+            // fast path. The IC arm exits after the read if its value has
+            // others, so the join keeps them.
+            let depth = self.st.len() + 1 - self.frame_len();
+            let typed = data && site.types && self.s.depths.at(next) == Some(u32::try_from(depth).unwrap());
+            let tags = if typed { site.load_tags } else { TagSet::ALL };
+            let jr = self.f.add_param(join, MType::val(tags));
             let generic = self.new_block();
             let o = self.guard_layout_or(x, &site, generic);
             let r = self
                 .js_dirty_exits(Opcode::LoadField(a), vec![o], Some(site.claim_ty()), next, None)
                 .unwrap();
-            let r = self.weaken(r, MType::VAL_TOP);
+            let r = self.weaken(r, MType::val(tags));
             self.term(
                 Opcode::Jump,
                 vec![],
@@ -3057,7 +3145,10 @@ impl<'s, 'a> Run<'s, 'a> {
                 }],
             );
             self.at(generic);
-            let r = if data {
+            let r = if typed {
+                let r = self.data_get(a, x);
+                self.guard_read_tags(r, tags, next)
+            } else if data {
                 self.data_get(a, x)
             } else {
                 self.js(Opcode::JsGetProp(a), vec![x], MType::VAL_TOP)
@@ -3071,7 +3162,7 @@ impl<'s, 'a> Run<'s, 'a> {
                 }],
             );
             self.at(join);
-            self.push(jr, Ty::Val(TagSet::ALL));
+            self.push(jr, Ty::Val(tags));
             self.guard_result(site.claim, next, false);
         } else {
             let x = self.boxed(recv);
@@ -3145,7 +3236,7 @@ impl<'s, 'a> Run<'s, 'a> {
                         o = self.weaken(o, MType::Obj(info));
                     }
                 }
-                let mut x = self.boxed(v);
+                let mut x = self.boxed_for_field(v, site.store_tags).0;
                 if site.types {
                     x = self.weaken(x, MType::val(site.store_tags));
                 }
@@ -3158,7 +3249,7 @@ impl<'s, 'a> Run<'s, 'a> {
                 let join = self.new_block();
                 let generic = self.new_block();
                 let o = self.guard_layout_or(r, &site, generic);
-                let mut x = self.boxed(v);
+                let mut x = self.boxed_for_field(v, site.store_tags).0;
                 if site.types {
                     x = self.weaken(x, MType::val(site.store_tags));
                 }
@@ -3171,7 +3262,8 @@ impl<'s, 'a> Run<'s, 'a> {
                 self.at(join);
             }
             None => {
-                let (x, y) = (self.boxed(recv), self.boxed(v));
+                let x = self.boxed(recv);
+                let y = self.boxed_for_field(v, self.mask_tags()).0;
                 self.set_prop(a, strict, x, y, v);
             }
         }
@@ -3428,6 +3520,38 @@ impl<'s, 'a> Run<'s, 'a> {
         );
         self.at(ok);
         r
+    }
+
+    /// The value `r` just read, not yet on the stack, with tags `tags`, or
+    /// an exit at `next` with it on the stack.
+    fn guard_read_tags(&mut self, r: mir::Value, tags: TagSet, next: Pc) -> mir::Value {
+        if tags == TagSet::ALL {
+            return r;
+        }
+        let mut st = self.st.clone();
+        st.push(Slot { v: r, ty: Ty::Val(TagSet::ALL) });
+        let saved = (self.cur, self.live);
+        let fail = self.new_block();
+        self.at(fail);
+        let ops = self.exit_operands(next, &st);
+        let op = self.exit_op(next, false);
+        self.term(op, ops, vec![]);
+        (self.cur, self.live) = saved;
+        let ok = self.new_block();
+        let p = self.f.add_param(ok, MType::val(tags));
+        self.term(
+            Opcode::GuardTags(tags),
+            vec![r],
+            vec![
+                Edge {
+                    block: ok,
+                    args: vec![EdgeArg::Out(0)],
+                },
+                Self::goto(fail),
+            ],
+        );
+        self.at(ok);
+        p
     }
 
     /// `x.a = y` (`post` the value, left on the stack) through the IC: a
@@ -4819,6 +4943,11 @@ impl<'s, 'a> Run<'s, 'a> {
         };
         if want.len() != tys.len() || !tys.iter().zip(&want).all(|(a, b)| a.fits(*b)) {
             self.widen = true;
+            for (i, (a, &b)) in tys.iter().zip(&want).enumerate() {
+                if !a.fits(b) && self.hoist.get(&(to, i)) == Some(&b) {
+                    self.hoist_miss.insert((to, i));
+                }
+            }
             return None;
         }
         if HOIST_NATIVE && self.s.loops.contains_key(&to) {
@@ -4911,6 +5040,49 @@ impl<'s, 'a> Run<'s, 'a> {
         self.at(fb);
         self.jump_to(outside, Some(bpc));
         true
+    }
+
+    /// Push whether `typeof a` is the type in `operand`, as `JSOp::TypeofEq`
+    /// encodes it, or branch on it.
+    fn typeof_eq(&mut self, a: Slot, operand: u8) {
+        let negate = operand & 0x80 != 0;
+        if let Some(is) = typeof_by_tags(a.ty.tags(), operand & 0x0f) {
+            let r = self.inst(Opcode::ConstBool(is != negate), vec![], Some(MType::Bool));
+            self.push(r, Ty::Bool);
+            return;
+        }
+        // A type whose values are exactly some tags (no object is
+        // one): a tag test.
+        let exact = match operand & 0x0f {
+            3 => Some(TagSet::STRING),
+            4 => Some(TagSet::NUMBER),
+            5 => Some(TagSet::BOOLEAN),
+            6 => Some(TagSet::prims(crate::opsem::PRIM_SYMBOL)),
+            7 => Some(TagSet::prims(PRIM_BIGINT)),
+            _ => None,
+        };
+        if exact.is_some_and(|t| self.fuse_test(a, t, negate)) {
+            return;
+        }
+        let x = self.boxed(a);
+        let r = self.inst(Opcode::JsTypeofEq(operand), vec![x], Some(MType::Bool));
+        self.push(r, Ty::Bool);
+    }
+
+    /// If `t` is `typeof x` and `name` the constant name of a type, `x` and that
+    /// type's `JSType`. The bytecode emitter only fuses such a comparison if `x`
+    /// is a variable.
+    fn typeof_test(&self, t: Slot, name: Slot) -> Option<(Slot, u8)> {
+        const TYPES: [&str; 8] = ["undefined", "object", "function", "string", "number", "boolean", "symbol", "bigint"];
+        let mir::func::ValueDef::Result(i, 0) = self.f.values[t.v].def else { return None };
+        if self.f.insts[i].op != Opcode::JsTypeof {
+            return None;
+        }
+        let name = self.mm.atoms[self.const_key_atom(name)?].chars();
+        let ty = (0u8..).zip(TYPES).find(|(_, n)| name.iter().copied().eq(n.encode_utf16()))?.0;
+        let v = self.f.insts[i].args[0];
+        let MType::Val(claim) = self.f.ty(v) else { return None };
+        Some((Slot { v, ty: Ty::Val(claim.tags) }, ty))
     }
 
     /// Narrowing from `x instanceof C` (§8), whose boolean is on top of
@@ -6275,6 +6447,17 @@ impl<'s, 'a> Run<'s, 'a> {
                     StrictEq => (Cc::Eq, JsCc::StrictEq),
                     _ => (Cc::Ne, JsCc::StrictNe),
                 };
+                if let Some((x, ty)) = self.typeof_test(a, b).or_else(|| self.typeof_test(b, a)) {
+                    let negate = match op {
+                        Eq | StrictEq => Some(0),
+                        Ne | StrictNe => Some(0x80),
+                        _ => None,
+                    };
+                    if let Some(n) = negate {
+                        self.typeof_eq(x, ty | n);
+                        return Ok(());
+                    }
+                }
                 // Against a null or undefined constant: tag tests, which
                 // run no user code (no fence).
                 // A strict comparison needs a constant that is known to be one
@@ -6328,7 +6511,7 @@ impl<'s, 'a> Run<'s, 'a> {
                         self.inst(Opcode::Cmp(NumRepr::F64, cc), vec![x, y], Some(MType::Bool))
                     }
                     _ => {
-                        let (x, y) = (self.boxed(a), self.boxed(b));
+                        let (x, y) = (self.boxed_any_num(a), self.boxed_any_num(b));
                         self.prim_or_js(Opcode::JsCompare(jcc), vec![x, y], MType::Bool)
                     }
                 };
@@ -6630,12 +6813,22 @@ impl<'s, 'a> Run<'s, 'a> {
                 if exact.is_some_and(|t| self.fuse_test(a, t, op == StrictConstantNe)) {
                     return Ok(());
                 }
-                let x = self.boxed(a);
-                let mut r = self.inst(
-                    Opcode::JsConstantStrictEq(operand),
-                    vec![x],
-                    Some(MType::Bool),
-                );
+                let small = i32::from((operand & 0xFF) as u8 as i8);
+                let mut r = match a.ty {
+                    // A number against an int8.
+                    Ty::I32 if operand >> 8 < 2 => {
+                        let c = self.const_i32(small);
+                        self.inst(Opcode::Cmp(NumRepr::I32, Cc::Eq), vec![a.v, c], Some(MType::Bool))
+                    }
+                    Ty::F64 if operand >> 8 < 2 => {
+                        let c = self.const_f64(f64::from(small));
+                        self.inst(Opcode::Cmp(NumRepr::F64, Cc::Eq), vec![a.v, c], Some(MType::Bool))
+                    }
+                    _ => {
+                        let x = self.boxed(a);
+                        self.inst(Opcode::JsConstantStrictEq(operand), vec![x], Some(MType::Bool))
+                    }
+                };
                 if op == StrictConstantNe {
                     r = self.not(r);
                 }
@@ -6663,22 +6856,7 @@ impl<'s, 'a> Run<'s, 'a> {
             TypeofEq => {
                 let operand = p.next_uint8().unwrap();
                 let a = self.pop();
-                // A type whose values are exactly some tags (no object is
-                // one): a tag test.
-                let exact = match operand & 0x0f {
-                    3 => Some(TagSet::STRING),
-                    4 => Some(TagSet::NUMBER),
-                    5 => Some(TagSet::BOOLEAN),
-                    6 => Some(TagSet::prims(crate::opsem::PRIM_SYMBOL)),
-                    7 => Some(TagSet::prims(PRIM_BIGINT)),
-                    _ => None,
-                };
-                if exact.is_some_and(|t| self.fuse_test(a, t, operand & 0x80 != 0)) {
-                    return Ok(());
-                }
-                let x = self.boxed(a);
-                let r = self.inst(Opcode::JsTypeofEq(operand), vec![x], Some(MType::Bool));
-                self.push(r, Ty::Bool);
+                self.typeof_eq(a, operand);
             }
 
             // --- generic names, properties, elements and calls ---
@@ -7931,7 +8109,7 @@ impl<'s, 'a> Run<'s, 'a> {
     }
 
     fn js_binop(&mut self, k: JsBinop, a: Slot, b: Slot) {
-        let (x, y) = (self.boxed(a), self.boxed(b));
+        let (x, y) = (self.boxed_any_num(a), self.boxed_any_num(b));
         // A BigInt result needs both operands BigInt after ToNumeric; an
         // operand that is no BigInt and no object (whose valueOf might
         // give one) makes it a Number, or a TypeError for mixing.

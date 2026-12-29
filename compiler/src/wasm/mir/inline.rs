@@ -64,25 +64,32 @@ fn dirty_exit_blocks(f: &Func, mm: &Module) -> BTreeSet<Block> {
     out
 }
 
+/// Whether block `b` ends by leaving `f` for baseline: with an exit, or with
+/// an inlined callee's exit if both of its continuations leave as well.
+fn always_exits(f: &Func, b: Block) -> bool {
+    let Some(&i) = f.blocks[b].insts.last() else { return false };
+    let d = &f.insts[i];
+    match d.op {
+        Opcode::Exit { .. } => true,
+        Opcode::ExitInline { .. } => always_exits(f, d.succs[0].block) && always_exits(f, d.succs[1].block),
+        _ => false,
+    }
+}
+
 /// Whether `f` has a fence (`Callee::fenced`).
 pub(crate) fn fenced(f: &Func, mm: &Module) -> bool {
     use mir::ops::KillSite;
-    let exits = |b: Block| {
-        f.blocks[b]
-            .insts
-            .last()
-            .is_some_and(|&i| matches!(f.insts[i].op, Opcode::Exit { .. }))
-    };
     f.layout.iter().flat_map(|&b| f.blocks[b].insts.iter()).any(|&i| {
         let d = &f.insts[i];
         let tys: Vec<Type> = d.args.iter().map(|&v| f.ty(v)).collect();
         let fx = mir::ops::effects(&d.op, &tys, mm);
         match d.op.kill_site(&fx) {
             KillSite::OkEdge => true,
-            KillSite::DirtyEdge => !exits(d.succs[1].block),
+            KillSite::DirtyEdge => !always_exits(f, d.succs[1].block),
             // A fuse write (a caller's fuse facts); publishing kills only
-            // claims on the object under construction.
-            KillSite::Op => !matches!(d.op, Opcode::PublishLayout),
+            // claims on the object under construction, and nothing follows
+            // a throw.
+            KillSite::Op => !matches!(d.op, Opcode::PublishLayout | Opcode::JsThrow),
             KillSite::None => false,
         }
     })

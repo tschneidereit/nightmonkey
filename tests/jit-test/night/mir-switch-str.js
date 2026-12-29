@@ -52,6 +52,21 @@ function cases() {
   ];
 }
 
+// The subject is allocated right before the switch, after its cases' atoms.
+function literal(n) {
+  var r = 0;
+  for (var i = 0; i < n; i++) {
+    switch (({ p: i })) {
+      case "alpha": r += 1; break;
+      case "beta": r += 10;
+      case "gamma": r += 100; break;
+      default: r += 1000;
+    }
+  }
+  return r;
+}
+assertEq(literal(500), 500000);
+
 for (var i = 0; i < 300; i++) {
   var cs = cases();
   for (var j = 0; j < cs.length; j++) assertEq(kind(cs[j][0]), cs[j][1]);

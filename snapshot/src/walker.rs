@@ -10,7 +10,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use night_compiler::bytecode::{ScopeNote, Script, TryNote, TryNoteKind};
 use night_compiler::ids::Pc;
 use night_compiler::source::{
-    ObjectData, ObjectKind, Primitive, ScopeData, Source, SourceObject, SourceObjectId,
+    HostAddrs, ObjectData, ObjectKind, Primitive, ScopeData, Source, SourceObject, SourceObjectId,
 };
 use rustc_hash::FxHashMap;
 
@@ -47,6 +47,18 @@ pub fn walk(mem: &impl MemAccess, reg: &Registration) -> Result<WalkOutput> {
             objects: vec![],
             global_object: None,
             selfhosted: vec![],
+            host: Some(HostAddrs {
+                function_class: reg.layout.get(Field::claspFunction),
+                extended_function_class: reg.layout.get(Field::claspFunctionExtended),
+                plain_class: reg.layout.get(Field::claspPlain),
+                array_class: reg.layout.get(Field::claspArray),
+                nursery_position: reg.layout.get(Field::nurseryPosition),
+                nursery_end: reg.layout.get(Field::nurseryEnd),
+                static_strings: reg.layout.get(Field::staticStrings),
+                interrupt_bits: reg.layout.get(Field::interruptBits),
+                emulates_undefined_fuse: reg.layout.get(Field::emulatesUndefinedFuse),
+                zone: reg.layout.get(Field::zone),
+            }),
             regex_programs: vec![],
         },
         dedup: FxHashMap::default(),

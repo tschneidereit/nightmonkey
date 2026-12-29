@@ -13,11 +13,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::mir::entity::{Block, Inst, Value};
+use crate::mir::entity::{Block, EntityRef, Inst, Value};
 use crate::mir::func::{Edge, EdgeArg, Func, RootKind, ValueDef};
 use crate::mir::module::Module;
 use crate::mir::ops::{effects, signature, ArithOp, Effects, KillSite, Opcode, SuccRole};
-use crate::mir::types::{is_subtype, IRange, KillPattern, Type};
+use crate::mir::types::{is_subtype, IRange, KillPattern, LayoutState, Type};
 
 /// A guard's identity: its op (with its static params) and its operand.
 type GuardKey = (Opcode, Value);
@@ -75,70 +75,103 @@ fn check_implies(a: &Opcode, b: &Opcode) -> bool {
 }
 
 /// The operand a guard is keyed by: its operand up to unboxing, or, for
-/// an operand-less check (`check.fuse`), a stand-in.
+/// an operand-less check (`check.fuse`), a stand-in. A layout guard is keyed
+/// by its operand up to boxing and weakening too, which keep the object.
 fn guard_arg(f: &Func, d: &crate::mir::func::InstData) -> Value {
-    match d.args.first() {
-        Some(&a) => canon(f, a),
-        None => Value::from_u32(u32::MAX),
+    let Some(&a) = d.args.first() else { return Value::from_u32(u32::MAX) };
+    if !matches!(d.op, Opcode::GuardLayout { .. }) {
+        return canon(f, a);
     }
+    let mut v = a;
+    while let ValueDef::Result(i, 0) = f.values[v].def {
+        if !matches!(f.insts[i].op, Opcode::Unbox(_) | Opcode::Box | Opcode::Weaken) {
+            break;
+        }
+        v = f.insts[i].args[0];
+    }
+    v
 }
+
+/// The params of `b` whose type claims a layout, as `fold_guards`' facts: a
+/// layout guard of the same object folds into the param while no fence has
+/// killed the claim. The facts are keyed by an op that isn't a guard, so that
+/// a guard of the object doesn't replace them.
+fn proven_params(f: &Func, b: Block) -> impl Iterator<Item = (GuardKey, Value)> + '_ {
+    f.blocks[b].params.iter().filter_map(|&p| {
+        let Type::Obj(info) = f.values[p].ty else { return None };
+        info.layout.filter(|c| c.state == LayoutState::Published)?;
+        Some(((PROVEN, p), p))
+    })
+}
+
+const PROVEN: Opcode = Opcode::Weaken;
 
 /// Predecessors, reverse postorder from the roots, and immediate
 /// dominators (over a virtual root above every root).
 pub(crate) struct Cfg {
     pub(crate) rpo: Vec<Block>,
-    /// Pre/post numbers in the dominator tree.
-    dom: BTreeMap<Block, (u32, u32)>,
+    /// Pre/post numbers in the dominator tree, by block index; `None` for
+    /// an unreachable block.
+    dom: Vec<Option<(u32, u32)>>,
 }
 
 impl Cfg {
     pub(crate) fn new(f: &Func) -> Cfg {
-        let mut preds: BTreeMap<Block, Vec<Block>> = BTreeMap::new();
+        let n = f.blocks.len();
+        let succs: Vec<Vec<Block>> = {
+            let mut v = vec![vec![]; n];
+            for &b in &f.layout {
+                v[b.index()] = f.succs(b);
+            }
+            v
+        };
+        let mut preds: Vec<Vec<Block>> = vec![vec![]; n];
         for &b in &f.layout {
-            preds.entry(b).or_default();
-            for s in f.succs(b) {
-                preds.entry(s).or_default().push(b);
+            for &s in &succs[b.index()] {
+                preds[s.index()].push(b);
             }
         }
-        let mut seen = BTreeSet::new();
-        let mut post = vec![];
+        let mut seen = vec![false; n];
+        let mut rpo = vec![];
         for r in &f.roots {
-            if !seen.insert(r.block) {
+            if std::mem::replace(&mut seen[r.block.index()], true) {
                 continue;
             }
-            let mut stack = vec![(r.block, f.succs(r.block), 0usize)];
-            while let Some((b, succs, i)) = stack.last_mut() {
-                if *i < succs.len() {
-                    let s = succs[*i];
+            let mut stack = vec![(r.block, 0usize)];
+            while let Some((b, i)) = stack.last_mut() {
+                if let Some(&s) = succs[b.index()].get(*i) {
                     *i += 1;
-                    if seen.insert(s) {
-                        let ss = f.succs(s);
-                        stack.push((s, ss, 0));
+                    if !std::mem::replace(&mut seen[s.index()], true) {
+                        stack.push((s, 0));
                     }
                 } else {
-                    post.push(*b);
+                    rpo.push(*b);
                     stack.pop();
                 }
             }
         }
-        post.reverse();
-        let rpo = post;
-        let index: BTreeMap<Block, usize> = rpo.iter().enumerate().map(|(i, &b)| (b, i)).collect();
-        let roots: BTreeSet<Block> = f.roots.iter().map(|r| r.block).collect();
-        // Cooper-Harvey-Kennedy; `None` is the virtual root.
-        let mut idom: BTreeMap<Block, Option<Block>> = BTreeMap::new();
-        for &r in &roots {
-            idom.insert(r, None);
+        rpo.reverse();
+        let mut order = vec![0usize; n];
+        for (i, &b) in rpo.iter().enumerate() {
+            order[b.index()] = i;
         }
-        let intersect = |idom: &BTreeMap<Block, Option<Block>>, a: Block, b: Block| {
+        // Cooper-Harvey-Kennedy. The outer `None` is a block not reached
+        // yet, the inner one the virtual root.
+        let mut idom: Vec<Option<Option<Block>>> = vec![None; n];
+        let mut is_root = vec![false; n];
+        for r in &f.roots {
+            idom[r.block.index()] = Some(None);
+            is_root[r.block.index()] = true;
+        }
+        let intersect = |idom: &[Option<Option<Block>>], a: Block, b: Block| {
             let (mut a, mut b) = (Some(a), Some(b));
             while a != b {
                 match (a, b) {
                     (Some(x), Some(y)) => {
-                        if index[&x] > index[&y] {
-                            a = idom[&x];
+                        if order[x.index()] > order[y.index()] {
+                            a = idom[x.index()].unwrap();
                         } else {
-                            b = idom[&y];
+                            b = idom[y.index()].unwrap();
                         }
                     }
                     _ => return None,
@@ -150,12 +183,12 @@ impl Cfg {
         while changed {
             changed = false;
             for &b in &rpo {
-                if roots.contains(&b) {
+                if is_root[b.index()] {
                     continue;
                 }
                 let mut new: Option<Option<Block>> = None;
-                for &p in &preds[&b] {
-                    if !idom.contains_key(&p) {
+                for &p in &preds[b.index()] {
+                    if idom[p.index()].is_none() {
                         continue;
                     }
                     new = Some(match new {
@@ -164,49 +197,49 @@ impl Cfg {
                         Some(Some(cur)) => intersect(&idom, cur, p),
                     });
                 }
-                if let Some(n) = new {
-                    if idom.get(&b) != Some(&n) {
-                        idom.insert(b, n);
-                        changed = true;
-                    }
+                if new.is_some() && idom[b.index()] != new {
+                    idom[b.index()] = new;
+                    changed = true;
                 }
             }
         }
-        let mut children: BTreeMap<Option<Block>, Vec<Block>> = BTreeMap::new();
-        for (&b, &d) in &idom {
-            children.entry(d).or_default().push(b);
+        // The dominator tree's children, in block order.
+        let mut top = vec![];
+        let mut children: Vec<Vec<Block>> = vec![vec![]; n];
+        let mut by_index = rpo.clone();
+        by_index.sort_unstable();
+        for &b in &by_index {
+            match idom[b.index()].unwrap() {
+                None => top.push(b),
+                Some(d) => children[d.index()].push(b),
+            }
         }
-        let mut dom = BTreeMap::new();
-        let mut n = 0u32;
-        let mut pre = BTreeMap::new();
-        let mut stack: Vec<(Block, bool)> = children
-            .get(&None)
-            .map(|c| c.iter().rev().map(|&b| (b, false)).collect())
-            .unwrap_or_default();
+        let mut dom = vec![None; n];
+        let mut num = 0u32;
+        let mut pre = vec![0u32; n];
+        let mut stack: Vec<(Block, bool)> = top.iter().rev().map(|&b| (b, false)).collect();
         while let Some((b, done)) = stack.pop() {
             if done {
-                dom.insert(b, (pre[&b], n));
-                n += 1;
+                dom[b.index()] = Some((pre[b.index()], num));
+                num += 1;
                 continue;
             }
-            pre.insert(b, n);
-            n += 1;
+            pre[b.index()] = num;
+            num += 1;
             stack.push((b, true));
-            if let Some(c) = children.get(&Some(b)) {
-                stack.extend(c.iter().rev().map(|&c| (c, false)));
-            }
+            stack.extend(children[b.index()].iter().rev().map(|&c| (c, false)));
         }
         Cfg { rpo, dom }
     }
 
     /// Whether `b` is reachable from a root.
     pub(crate) fn reachable(&self, b: Block) -> bool {
-        self.dom.contains_key(&b)
+        self.dom.get(b.index()).is_some_and(Option::is_some)
     }
 
     pub(crate) fn dominates(&self, a: Block, b: Block) -> bool {
-        match (self.dom.get(&a), self.dom.get(&b)) {
-            (Some(&(ap, aq)), Some(&(bp, bq))) => ap <= bp && bq <= aq,
+        match (self.dom.get(a.index()), self.dom.get(b.index())) {
+            (Some(&Some((ap, aq))), Some(&Some((bp, bq)))) => ap <= bp && bq <= aq,
             _ => false,
         }
     }
@@ -823,7 +856,7 @@ pub fn optimize(m: &Module, f: &mut Func) -> usize {
             + if HOIST_GUARDS { hoist_guards(m, f) } else { 0 }
             + if HOIST_READS { hoist_reads(m, f) } else { 0 };
         forward_params(m, f);
-        let threaded = if THREAD_JUMPS { thread_jumps(f) } else { 0 };
+        let threaded = if THREAD_JUMPS { thread_jumps(m, f) } else { 0 };
         total += n;
         if n == 0 && threaded == 0 {
             // Then, once each, partial escape analysis and loop-carried
@@ -845,13 +878,87 @@ pub fn optimize(m: &Module, f: &mut Func) -> usize {
                     continue;
                 }
             }
+            // After them, when the reads that could be shared have been.
+            // Only these passes have something to do after it.
+            if REJOIN_PROOFS {
+                let p = crate::mir::rejoin::reuse_layout_tests(m, f);
+                if p > 0 {
+                    total += p + fold_guards(m, f);
+                    forward_params(m, f);
+                    if THREAD_JUMPS {
+                        total += thread_jumps(m, f);
+                    }
+                }
+            }
             if SINK_TO_EXITS {
                 total += sink_to_exits(f);
             }
+            total += remove_unused(m, f);
             return total;
         }
     }
 }
+
+/// Removes the ops without effects whose results are unused, and then the ones
+/// that only they used. Without this, those that lower to a call would run.
+/// Returns how many were removed.
+pub fn remove_unused(m: &Module, f: &mut Func) -> usize {
+    let mut uses: HashMap<Value, usize> = HashMap::new();
+    let mut unused: Vec<Inst> = vec![];
+    for &b in &f.layout {
+        for &i in &f.blocks[b].insts {
+            let d = &f.insts[i];
+            for &v in d.args.iter().chain(d.succs.iter().flat_map(|e| &e.args).filter_map(|a| match a {
+                EdgeArg::Value(v) => Some(v),
+                EdgeArg::Out(_) => None,
+            })) {
+                *uses.entry(v).or_default() += 1;
+            }
+        }
+    }
+    for &v in f.loops.iter().flat_map(|l| &l.entry).flat_map(|e| &e.state) {
+        *uses.entry(v).or_default() += 1;
+    }
+    let removable = |f: &Func, uses: &HashMap<Value, usize>, i: Inst| {
+        let d = &f.insts[i];
+        let tys: Vec<Type> = d.args.iter().map(|&v| f.values[v].ty).collect();
+        !d.results.is_empty()
+            && d.succs.is_empty()
+            && d.results.iter().all(|r| uses.get(r).is_none_or(|&n| n == 0))
+            && effects(&d.op, &tys, m).is_pure()
+    };
+    for &b in &f.layout {
+        unused.extend(f.blocks[b].insts.iter().copied().filter(|&i| removable(f, &uses, i)));
+    }
+    let mut gone: BTreeSet<Inst> = BTreeSet::new();
+    while let Some(i) = unused.pop() {
+        if !gone.insert(i) {
+            continue;
+        }
+        for &v in &f.insts[i].args {
+            *uses.get_mut(&v).unwrap() -= 1;
+            if let ValueDef::Result(def, _) = f.values[v].def {
+                if removable(f, &uses, def) {
+                    unused.push(def);
+                }
+            }
+        }
+    }
+    for &i in &gone {
+        for r in f.insts[i].results.clone() {
+            f.values[r].def = ValueDef::Unused;
+        }
+    }
+    if !gone.is_empty() {
+        for b in f.layout.clone() {
+            f.blocks[b].insts.retain(|i| !gone.contains(i));
+        }
+    }
+    gone.len()
+}
+
+/// Whether `rejoin::reuse_layout_tests` runs.
+const REJOIN_PROOFS: bool = true;
 
 /// `store_field`s that cannot demote become `store_slot`s.
 const CANON_STORES: bool = true;
@@ -971,7 +1078,7 @@ pub fn fold_unbox(f: &mut Func) -> usize {
                 }
             }
             let ValueDef::Result(j, 0) = f.values[a].def else { continue };
-            if f.insts[j].op != Opcode::Box {
+            if !matches!(f.insts[j].op, Opcode::Box | Opcode::BoxDouble) {
                 continue;
             }
             let x = f.insts[j].args[0];
@@ -1048,6 +1155,14 @@ pub fn fold_ints(m: &Module, f: &mut Func) -> usize {
 /// Whether `thread_jumps` runs.
 const THREAD_JUMPS: bool = true;
 
+/// What edge `k` of terminator `t` kills, if it is a fence.
+pub(crate) fn edge_kill(m: &Module, f: &Func, t: Inst, k: usize) -> Option<KillPattern> {
+    let d = &f.insts[t];
+    let tys: Vec<Type> = d.args.iter().map(|&v| f.values[v].ty).collect();
+    let fx = effects(&d.op, &tys, m);
+    d.op.roles().get(k).map(|&r| d.op.kill_on(&fx, r)).filter(|kill| !kill.is_empty())
+}
+
 /// Jump threading: an edge into a block that computes nothing but
 /// constants and weakenings and ends in a `jump`, or in a `br` whose
 /// condition that edge makes a constant, goes straight to where that
@@ -1056,7 +1171,7 @@ const THREAD_JUMPS: bool = true;
 /// branch where they test instead of materializing a bool for a later
 /// branch. An edge is never threaded into a loop header, a loop's
 /// preheader or a root, so loops keep their shape. Returns how many edges moved.
-pub fn thread_jumps(f: &mut Func) -> usize {
+pub fn thread_jumps(m: &Module, f: &mut Func) -> usize {
     let mut fixed: BTreeSet<Block> = f.roots.iter().map(|r| r.block).collect();
     for l in &f.loops {
         fixed.insert(l.header);
@@ -1169,6 +1284,17 @@ pub fn thread_jumps(f: &mut Func) -> usize {
                     .collect();
                 if outs_in != outs_on {
                     break;
+                }
+                // The edge can't pass a value to a param that claims a fact
+                // killed on the edge.
+                if let Some(kill) = edge_kill(m, f, t, k) {
+                    let claimed = next.args.iter().zip(&f.blocks[next.block].params).any(|(a, &q)| {
+                        let out = matches!(a, EdgeArg::Value(v) if matches!(map.get(v), Some(EdgeArg::Out(_))));
+                        !out && kill.matches(&f.values[q].ty)
+                    });
+                    if claimed {
+                        break;
+                    }
                 }
                 // Copy the block's instructions the new edge needs into
                 // `p`, before its terminator, in order.
@@ -1496,7 +1622,7 @@ pub fn fold_guards(m: &Module, f: &mut Func) -> usize {
     // "not yet computed" (top); roots start empty.
     let mut avail_in: BTreeMap<Block, Option<HashMap<GuardKey, Value>>> = BTreeMap::new();
     for r in &f.roots {
-        avail_in.insert(r.block, Some(HashMap::new()));
+        avail_in.insert(r.block, Some(proven_params(f, r.block).collect()));
     }
     // Drops the facts that `i` ends wherever it goes on, and returns its
     // effects.
@@ -1562,7 +1688,7 @@ pub fn fold_guards(m: &Module, f: &mut Func) -> usize {
                 continue;
             };
             for (s, a) in edge_out(f, b, &inb) {
-                let merged = match avail_in.get(&s).cloned().flatten() {
+                let mut merged = match avail_in.get(&s).cloned().flatten() {
                     None if !f.roots.iter().any(|r| r.block == s) => a,
                     None => HashMap::new(),
                     Some(old) => old
@@ -1570,6 +1696,7 @@ pub fn fold_guards(m: &Module, f: &mut Func) -> usize {
                         .filter(|(k, v)| a.get(k) == Some(v))
                         .collect(),
                 };
+                merged.extend(proven_params(f, s));
                 if avail_in.get(&s).cloned().flatten().as_ref() != Some(&merged) {
                     avail_in.insert(s, Some(merged));
                     changed = true;
@@ -1591,6 +1718,16 @@ pub fn fold_guards(m: &Module, f: &mut Func) -> usize {
             continue;
         };
         let want = f.values[outp].ty;
+        // Never by type: the operand has none of the tags that pass.
+        let fail = d.succs[1].clone();
+        if matches!((d.op, x.map(|x| f.values[x].ty)), (Opcode::GuardTags(t), Some(Type::Val(v))) if v.tags.intersect(t).is_empty())
+            && !fail.args.iter().any(|a| matches!(a, EdgeArg::Out(_)))
+        {
+            f.blocks[b].insts.pop();
+            f.add_inst(b, Opcode::Jump, vec![], &[], vec![fail]);
+            folded += 1;
+            continue;
+        }
         // By type: the operand's own type proves the guard.
         let by_type: Option<(Option<Opcode>, Type)> = match x.map(|x| (x, f.values[x].ty)) {
             None => None,
@@ -1623,6 +1760,9 @@ pub fn fold_guards(m: &Module, f: &mut Func) -> usize {
                     .filter(|((op, y), v1)| {
                         *y == cx
                             && (*op == d.op
+                                || (*op == PROVEN
+                                    && matches!(d.op, Opcode::GuardLayout { .. })
+                                    && is_subtype(&f.values[**v1].ty, &want))
                                 || (std::mem::discriminant(op) == std::mem::discriminant(&d.op)
                                     && is_subtype(&f.values[**v1].ty, &want)
                                     && check_implies(op, &d.op)))

@@ -1612,14 +1612,14 @@ pub fn layout_env(
         .collect();
     // ...and per-site class facts for arbitrary receivers (same exact vs
     // range split; the slot indexes the served table either way).
-    let masked = |key: LayoutKey| masks_of(key).iter().any(|m| !m.is_none());
+    // An object of a layout can carry TYPES if the layout, and each one it
+    // is stamped with on the way there, types a field (`layout_types_bit`).
+    let typed = |key: LayoutKey| facts.classes[&key].fields.iter().any(|f| !f.types.is_none());
     let shallow_possible = |key: LayoutKey| {
-        masked(key)
-            && stamp_in_of_key.get(&key).is_none_or(|si| {
-                si.prefix_keys
-                    .iter()
-                    .all(|&p| masked(layout_ctors[p as usize]))
-            })
+        typed(key)
+            && stamp_in_of_key
+                .get(&key)
+                .is_none_or(|si| si.prefix_keys.iter().all(|&p| typed(layout_ctors[p as usize])))
     };
     let prop_sites_tx: HashMap<Site, translate::PropSiteIn> = facts
         .prop_sites
@@ -2523,6 +2523,81 @@ pub fn translate_all(
         ctor_nslots_base,
         ctor_nslots_size,
     })
+}
+
+/// End `block` with a branch on `cond`. If `cond` combines two comparisons,
+/// each gets a branch, because Cranelift materializes the results of both to
+/// combine them.
+pub(crate) fn branch_on(
+    body: &mut waffle::FunctionBody,
+    block: waffle::Block,
+    cond: waffle::Value,
+    if_true: waffle::BlockTarget,
+    if_false: waffle::BlockTarget,
+) {
+    if let ValueDef::Operator(op, args, _) = body.values[cond] {
+        match (op, &body.arg_pool[args]) {
+            (Operator::I32And | Operator::I32Or, &[a, b]) if is_comparison(body, a) && is_comparison(body, b) => {
+                let next = body.add_block();
+                let to_next = waffle::BlockTarget { block: next, args: vec![] };
+                if op == Operator::I32And {
+                    branch_on(body, block, a, to_next, if_false.clone());
+                } else {
+                    branch_on(body, block, a, if_true.clone(), to_next);
+                }
+                return branch_on(body, next, b, if_true, if_false);
+            }
+            (Operator::I32Eqz, &[a]) if is_comparison(body, a) => {
+                return branch_on(body, block, a, if_false, if_true);
+            }
+            _ => {}
+        }
+    }
+    body.set_terminator(block, waffle::Terminator::CondBr { cond, if_true, if_false });
+}
+
+/// Whether `v` is the result of a comparison or combines such results.
+fn is_comparison(body: &waffle::FunctionBody, v: waffle::Value) -> bool {
+    use Operator as O;
+    let ValueDef::Operator(op, args, _) = body.values[v] else { return false };
+    match op {
+        O::I32And | O::I32Or => body.arg_pool[args].iter().all(|&a| is_comparison(body, a)),
+        O::I32Eqz | O::I32Eq | O::I32Ne | O::I32LtS | O::I32LtU | O::I32GtS | O::I32GtU | O::I32LeS | O::I32LeU
+        | O::I32GeS | O::I32GeU | O::I64Eqz | O::I64Eq | O::I64Ne | O::I64LtS | O::I64LtU | O::I64GtS | O::I64GtU
+        | O::I64LeS | O::I64LeU | O::I64GeS | O::I64GeU | O::F64Eq | O::F64Ne | O::F64Lt | O::F64Gt | O::F64Le
+        | O::F64Ge => true,
+        _ => false,
+    }
+}
+
+/// Remove the pure operations whose results aren't used.
+pub(crate) fn remove_unused(body: &mut waffle::FunctionBody) {
+    use waffle::entity::EntityRef;
+    let mut uses = vec![0u32; body.values.len()];
+    for (_, block) in body.blocks.entries() {
+        for &v in &block.insts {
+            body.values[v].visit_uses(&body.arg_pool, |u| uses[u.index()] += 1);
+        }
+        block.terminator.visit_uses(|u| uses[u.index()] += 1);
+    }
+    let blocks: Vec<waffle::Block> = body.blocks.iter().collect();
+    for b in blocks {
+        let mut insts = std::mem::take(&mut body.blocks[b].insts);
+        // Backwards, because an operation can be the only use of an earlier one.
+        let mut kept = insts.len();
+        for i in (0..insts.len()).rev() {
+            let v = insts[i];
+            let pure = matches!(&body.values[v], ValueDef::Operator(op, ..) if op.is_pure());
+            if pure && uses[v.index()] == 0 {
+                body.values[v].visit_uses(&body.arg_pool, |u| uses[u.index()] -= 1);
+            } else {
+                kept -= 1;
+                insts[kept] = v;
+            }
+        }
+        insts.drain(..kept);
+        body.blocks[b].insts = insts;
+    }
 }
 
 /// Measurement aid (`NIGHT_PAD_SEED=s`): give `body` a never-taken entry

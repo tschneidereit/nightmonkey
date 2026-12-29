@@ -1011,7 +1011,9 @@ pub const NATIVE_ROUTE_SCRIPT_MAX_BYTECODE: usize = 64 * 1024;
 /// @16]`. Array-literal rows reuse: `@12 = elements offset from the object`,
 /// plus `[elemFlags u32 @20][capacity u32 @24][length u32 @28]`. `shape == 0`
 /// means empty (helper not yet run / GC-zeroed); the helper fills the row by
-/// copying words from the first object it allocates at the site.
+/// copying words from the first object it allocates at the site. The row of a
+/// pretenured site has a zero `shape` and `[freeList u32 @32][thingSize u32 @36]
+/// [tenuredShape u32 @40]` instead.
 pub use crate::region_shape::ALLOC_CELL_BYTES;
 
 /// Instanceof cell row size and field offsets (must match NightRuntime.cpp's populate
@@ -2102,20 +2104,8 @@ impl RawEmit {
     }
 
     pub(super) fn condbr(&mut self, cond: Value, if_true: Block, if_false: Block) {
-        self.body.set_terminator(
-            self.cur,
-            Terminator::CondBr {
-                cond,
-                if_true: BlockTarget {
-                    block: if_true,
-                    args: vec![],
-                },
-                if_false: BlockTarget {
-                    block: if_false,
-                    args: vec![],
-                },
-            },
-        );
+        let to = |block| BlockTarget { block, args: vec![] };
+        super::branch_on(&mut self.body, self.cur, cond, to(if_true), to(if_false));
     }
 
     pub(super) fn ret(&mut self, values: Vec<Value>) {
@@ -4084,6 +4074,7 @@ mod tests {
             objects: vec![],
             global_object: None,
             selfhosted: Vec::new(),
+            host: None,
             regex_programs: Vec::new(),
         };
         let mut atoms = AtomTable::new(Names::default());
@@ -4132,6 +4123,7 @@ mod tests {
             objects: vec![],
             global_object: None,
             selfhosted: Vec::new(),
+            host: None,
             regex_programs: Vec::new(),
         };
         let mut atoms = AtomTable::new(Names::default());
@@ -4183,6 +4175,7 @@ mod tests {
             objects: vec![],
             global_object: None,
             selfhosted: Vec::new(),
+            host: None,
             regex_programs: Vec::new(),
         };
         let mut atoms = AtomTable::new(Names::default());
@@ -4210,7 +4203,7 @@ mod tests {
     }
 
     fn source_of(objects: Vec<SourceObject>) -> Source {
-        Source { objects, global_object: None, selfhosted: vec![], regex_programs: vec![] }
+        Source { objects, global_object: None, selfhosted: vec![], host: None, regex_programs: vec![] }
     }
 
     /// `DynamicImport` compiles to a `night_runtime_dynamic_import` call whose
@@ -4254,6 +4247,7 @@ mod tests {
             objects: vec![],
             global_object: None,
             selfhosted: Vec::new(),
+            host: None,
             regex_programs: Vec::new(),
         };
         let mut atoms = AtomTable::new(Names::default());
@@ -4339,6 +4333,7 @@ mod tests {
             objects: vec![],
             global_object: None,
             selfhosted: Vec::new(),
+            host: None,
             regex_programs: Vec::new(),
         };
         let mut atoms = AtomTable::new(Names::default());
@@ -4643,6 +4638,7 @@ mod tests {
             objects: vec![],
             global_object: None,
             selfhosted: Vec::new(),
+            host: None,
             regex_programs: Vec::new(),
         };
         let mut atoms = AtomTable::new(Names::default());
@@ -4708,6 +4704,7 @@ mod tests {
             objects: vec![SourceObject::String(JsString::from("f"))],
             global_object: None,
             selfhosted: Vec::new(),
+            host: None,
             regex_programs: Vec::new(),
         };
         let code = vec![
@@ -4877,6 +4874,7 @@ mod tests {
             objects: vec![],
             global_object: None,
             selfhosted: Vec::new(),
+            host: None,
             regex_programs: Vec::new(),
         };
         let scope_id = source.push(SourceObject::Scope(ScopeData {

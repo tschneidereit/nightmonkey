@@ -30,7 +30,7 @@ namespace night {
 
 // Bump on any change to the registration block, the layout descriptor, or
 // the NIGHT_ENV_REGIONS wire.
-static constexpr uint32_t NightAotAbiVersion = 13;
+static constexpr uint32_t NightAotAbiVersion = 14;
 
 // Every field-offset / size / flag-bit constant the external reader
 // dereferences. Order is the wire order of `NightLayoutDescriptor::fields`;
@@ -137,7 +137,19 @@ static constexpr uint32_t NightAotAbiVersion = 13;
   _(scopeKindGlobal, uint32_t(js::ScopeKind::Global))                          \
   _(scopeKindNonSyntactic, uint32_t(js::ScopeKind::NonSyntactic))              \
   _(scopeKindNamedLambda, uint32_t(js::ScopeKind::NamedLambda))                \
-  _(scopeKindStrictNamedLambda, uint32_t(js::ScopeKind::StrictNamedLambda))
+  _(scopeKindStrictNamedLambda, uint32_t(js::ScopeKind::StrictNamedLambda))    \
+  /* Addresses in the runtime of `cx`, which never move. The words of a     */ \
+  /* disabled nursery are 0.                                                */ \
+  _(nurseryPosition, NurseryWord(cx, false))                                   \
+  _(nurseryEnd, NurseryWord(cx, true))                                         \
+  _(staticStrings, uint32_t(reinterpret_cast<uintptr_t>(                       \
+                       cx->staticStrings().unitStaticTableBase())))            \
+  _(interruptBits,                                                             \
+    uint32_t(reinterpret_cast<uintptr_t>(cx->addressOfInterruptBits())))       \
+  _(emulatesUndefinedFuse, uint32_t(reinterpret_cast<uintptr_t>(               \
+                               NightEmulatesUndefinedFuseWord(cx))))           \
+  /* The zone of all compiled scripts.                                      */ \
+  _(zone, uint32_t(reinterpret_cast<uintptr_t>(cx->zone())))
 
 enum class NightLayoutField : uint32_t {
 #define NIGHT_LAYOUT_ENUM(name, expr) name,
@@ -206,7 +218,11 @@ extern NightRegistration gNightRegistration;
 // runtime tables; AOT dispatch stays disabled before that.
 extern bool gNightActivated;
 
-void NightBuildLayoutDescriptor();
+void NightBuildLayoutDescriptor(JSContext* cx);
+
+// Crash if compiled code could have been given another address than `addr` for
+// `field`.
+void NightCheckHostAddress(NightLayoutField field, const void* addr);
 
 // Delazify `script`'s function tree and add it to the registration digest
 // without recording a new root (extra compilation roots beyond the user
