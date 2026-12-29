@@ -98,6 +98,9 @@
 #include "vm/JSFunction.h"  // JSFunction, js::SetFunctionName, CloneFunctionReuseScript
 #include "vm/JSScript.h"          // JSScript, BaseScript::gcthings
 #include "gc/GC.h"                // js::gc::AutoSuppressGC
+#ifdef NIGHT_CHECK_TYPES
+#  include "gc/GC-inl.h"  // cellIterUnsafe
+#endif
 #include "vm/ObjectFuse.h"        // js::ObjectFuse (predicted-method cells)
 #include "vm/ObjectOperations.h"  // js::DefineAccessorProperty
 #include "vm/RegExpObject.h"      // js::CloneRegExpObject
@@ -4599,6 +4602,79 @@ extern "C++" void js::night::NightClearCaches(JSContext* cx) {
 // else does, since compiled adds replace a shape without a pre-barrier, and the
 // cell can be reused before the cycle ends. The shell installs its own slice
 // callback, which this one calls.
+#ifdef NIGHT_CHECK_TYPES
+[[noreturn]] static void WrongClassWord(uint32_t word, JS::PropertyKey id,
+                                        uint32_t claim, const char* what) {
+  fprintf(stderr, "NIGHT_CHECK_TYPES: class word %#x, claim %#x: ", word, claim);
+  if (id.isAtom() || (id.isSymbol() && id.toSymbol()->description())) {
+    JSAtom* name = id.isAtom() ? id.toAtom() : id.toSymbol()->description();
+    for (size_t i = 0; i < name->length(); i++) {
+      char16_t c = name->latin1OrTwoByteChar(i);
+      fputc(c < 0x7F ? char(c) : '?', stderr);
+    }
+  }
+  fprintf(stderr, " %s\n", what);
+  abort();
+}
+
+// Aborts if `obj` has TYPES, but a field isn't of the type that its class
+// predicts. A published object can lack a field only without SLOTS.
+static void CheckTypes(JSContext* cx, JSObject* obj) {
+  uint32_t w = obj->externalWord();
+  if (!(w & js::night::kWordTypes) || !obj->is<js::NativeObject>()) {
+    return;
+  }
+  bool constructing = w & js::night::kWordConstructing;
+  uint32_t key = constructing ? (w >> 18) & 0x0FFF : w & 0xFFFF;
+  const auto& layouts = RtLayouts(cx);
+  if (key == 0 || key > layouts.rows.size() || key > layouts.claims.size()) {
+    return;
+  }
+  const std::vector<uint32_t>& row = layouts.rows[key - 1];
+  const std::vector<uint32_t>& claims = layouts.claims[key - 1];
+  js::NativeObject* nobj = &obj->as<js::NativeObject>();
+  bool slots = !constructing && (w & js::night::kWordSlots);
+  for (size_t i = 0; i < row.size() && i < claims.size(); i++) {
+    if (claims[i] == 0) {
+      continue;
+    }
+    JS::PropertyKey id = (*RtNames(cx).ids)[row[i]].get();
+    mozilla::Maybe<js::PropertyInfo> prop = nobj->lookupPure(id);
+    if (prop.isNothing()) {
+      if (slots) {
+        WrongClassWord(w, id, claims[i], "is missing");
+      }
+      continue;
+    }
+    if (!prop->isDataProperty()) {
+      WrongClassWord(w, id, claims[i], "is an accessor");
+    }
+    if (slots && prop->slot() != i) {
+      WrongClassWord(w, id, claims[i], "is in another slot");
+    }
+    if (!NightValueConforms(claims[i], nobj->getSlot(prop->slot()))) {
+      WrongClassWord(w, id, claims[i], "has a value of another type");
+    }
+  }
+}
+
+void night_runtime_check_types(uint32_t obj) {
+  CheckTypes(CurrentNightContext(), LinMem<JSObject>(obj));
+}
+
+static void CheckTypesOfHeap(JSContext* cx) {
+  if (!cx->zone() || !RtNames(cx).ids) {
+    return;
+  }
+  for (auto kind : js::gc::ObjectAllocKinds()) {
+    for (auto obj = cx->zone()->cellIterUnsafe<JSObject>(kind); !obj.done();
+         obj.next()) {
+      CheckTypes(cx, obj);
+    }
+  }
+}
+#endif  // NIGHT_CHECK_TYPES
+
 static void NightGcSliceCallback(JSContext* cx, JS::GCProgress progress,
                                  const JS::GCDescription& desc) {
   JS::Zone* zone = js::night::NightData(cx).zone();
@@ -4609,6 +4685,9 @@ static void NightGcSliceCallback(JSContext* cx, JS::GCProgress progress,
     NightPurgeMovableCaches();
   }
   if (progress == JS::GC_CYCLE_END) {
+#ifdef NIGHT_CHECK_TYPES
+    CheckTypesOfHeap(cx);
+#endif
     RefreshStringAlloc(cx);
     js::night::NightMaybeStopPretenuring(cx);
   }

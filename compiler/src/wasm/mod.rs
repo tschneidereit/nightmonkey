@@ -1116,6 +1116,8 @@ pub fn resolve_helpers(
         gen_next_finish: resolve(m, "night_runtime_gen_next_finish")?,
         gen_is_closing: resolve(m, "night_runtime_gen_is_closing")?,
         mir_stress: resolve(m, "night_runtime_mir_stress")?,
+        #[cfg(feature = "check-types")]
+        check_types: resolve(m, "night_runtime_check_types")?,
         slots_covered: resolve(m, "night_runtime_slots_covered")?,
         ctor_stamp: resolve(m, "night_runtime_ctor_stamp")?,
         ctor_restamp: resolve(m, "night_runtime_ctor_restamp")?,

@@ -701,6 +701,10 @@ pub struct Helpers {
     /// `night_runtime_mir_stress(period i32) -> i32` (leaf): 1 on every
     /// `period`-th call, the MIR guard-failure stress mode's trigger.
     pub mir_stress: Func,
+    /// `night_runtime_check_types(obj i32)` (leaf): aborts if a field of `obj` isn't of
+    /// the type that its class word claims.
+    #[cfg(feature = "check-types")]
+    pub check_types: Func,
     /// `night_runtime_ctor_stamp(this i64, layout i32, nfields i32, keep i32)`
     /// (leaf): the baseline and MIR tiers' ctor-exit stamp.
     /// `night_runtime_slots_covered(obj, n) -> i32`: every slot below `n`
@@ -3844,6 +3848,11 @@ mod tests {
         });
         let gen_is_closing = stub(&mut m, nei_sig, true, "night_runtime_gen_is_closing");
         let mir_stress = stub(&mut m, nei_sig, true, "night_runtime_mir_stress");
+        #[cfg(feature = "check-types")]
+        let check_types = {
+            let sig = m.signatures.push(SignatureData { params: vec![Type::I32], returns: vec![] });
+            stub(&mut m, sig, true, "night_runtime_check_types")
+        };
         // slots_covered: (obj i32, n i32) -> i32 (leaf).
         let sc_sig = m.signatures.push(SignatureData {
             params: vec![Type::I32, Type::I32],
@@ -4275,6 +4284,8 @@ mod tests {
                 gen_next_finish,
                 gen_is_closing,
                 mir_stress,
+                #[cfg(feature = "check-types")]
+                check_types,
                 slots_covered,
                 ctor_stamp,
                 ctor_restamp,

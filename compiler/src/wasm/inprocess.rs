@@ -754,6 +754,8 @@ mod tests {
         "night_runtime_set_fun_name",
         "night_runtime_gen_is_closing",
         "night_runtime_mir_stress",
+        #[cfg(feature = "check-types")]
+        "night_runtime_check_types",
         "night_runtime_slots_covered",
         "night_runtime_ctor_stamp",
         "night_runtime_ctor_restamp",

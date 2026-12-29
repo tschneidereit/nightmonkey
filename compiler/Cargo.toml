@@ -12,6 +12,8 @@ license.workspace = true
 default = ["ff147"]
 ff147 = []
 ff153 = []
+# Calls the runtime's check of TYPES at layout guards (`NIGHT_CHECK_TYPES`).
+check-types = []
 
 [dependencies]
 # AOT Wasm emitter: builds the codegen core module and merges it into

@@ -604,6 +604,13 @@ from a guard or from `method.load`.
   MIR and baseline tiers, so an object built in either carries the same
   bit). A snapshot object is stamped with a row of its constructor that
   it matches exactly, with TYPES iff every field conforms.
+- **Missing fields.** An object can have TYPES although it lacks a field of its
+  layout: a constructor can return early after an unpredicted property took the
+  field's slot. The stamp only counts the slots. Such an object doesn't have
+  SLOTS, so a guard for TYPES must also ask for SLOTS.
+
+A build with `-DNIGHT_CHECK_TYPES=ON` checks these rules at run time (see
+"Checking field types" in `README.md`).
 
 A demotion is permanent until a restamp, so an object written once by a
 nonconforming path fails its `types` guards from then on.

@@ -84,7 +84,7 @@ and baseline re-enters MIR at loop headers.
 | `wasm-jit-runner/` | Wasmtime-based runner for the in-process flow: the `night_compile` hostcall runs the compiler over the shell's live heap and injects the bodies. |
 | `configs/` | Benchmark-lane mozconfigs for the SpiderMonkey tree (`mozconfig-native`/`-ion`/`-wasm`/`-weval`); the NightMonkey build itself uses `spidermonkey/mozconfig`. |
 | `docs/` | `DESIGN.md`, `MIR.md` and `MIR-MEMORY.md` (the optimizing tier), `BASELINE.md` (the baseline tier), `PROFILE.md` (compiling with a profile), `INTEGRATION.md` (the SpiderMonkey hook surface), `TODO`. |
-| `tools/` | Profiling and benchmarking helpers (`opprof.py`, `hotloop.py`, `pairab.sh`, ...). |
+| `tools/` | Profiling and benchmarking helpers (`opprof.py`, `hotloop.py`, `pairab.sh`, ...), and `corpus/`, which runs SpiderMonkey's tests in the snapshot flow. |
 
 ## Building
 
@@ -126,7 +126,8 @@ headers), and drives Cargo for the host tools. Options:
 runner); `-DNIGHT_DEBUG=ON` turns on the runtime diagnostics and
 the crash-on-failure of the in-process lane; `-DNIGHT_DEBUG_ENV=ON` makes
 activation read `NIGHT_GC_STATS` and `NIGHT_CENSUS_TRACE` from the
-environment; `-DNIGHT_ENGINE_VERSION=ff147`
+environment; `-DNIGHT_CHECK_TYPES=ON` checks field types at run time
+(see "Checking field types" below); `-DNIGHT_ENGINE_VERSION=ff147`
 selects the engine version (below).
 
 Plain `cargo build` works for the Rust crates.
@@ -286,6 +287,78 @@ no test annotations for NightMonkey. NightMonkey's own regression tests
 (`tests/jit-test/`) run in the compiled and interp lanes with
 `scripts/run-night-tests.sh`. The tests for the snapshot flow
 (`tests/snapshot/`) run with `scripts/run-snapshot-tests.sh`.
+
+## Checking field types
+
+Compiled code reads the fields of an object without a check if the object's
+class word claims their types (`docs/MIR.md` §4.6). In a build with
+`-DNIGHT_CHECK_TYPES=ON`, each guard of a class word compares the object's
+fields with the claims, and each major garbage collection does so for all
+objects. A wrong field aborts the program with a line that starts with
+`NIGHT_CHECK_TYPES:`, also if no compiled code would have read it. The checked
+code is slower, but its results are the same.
+
+Use such a build like any other, with `scripts/run-snapshot-tests.sh <build>`,
+`scripts/run-night-tests.sh <build>` or `--build <build>` of
+`tools/corpus/corpus.py` (below). A random program should call `gc()` at its
+end, so that objects that it changed but didn't read again are checked too.
+
+## Running SpiderMonkey's tests in the snapshot flow
+
+The harness scripts above run each test in the in-process flow, where a
+test's top level is only compiled by the baseline tier. `tools/corpus/corpus.py`
+runs jit-tests and jstests (test262 and non262) in the snapshot flow instead.
+It moves the code of each test into functions that the MIR tier compiles,
+runs a part of it before the snapshot and the rest after it, and compares
+everything the test computes or checks with a native SpiderMonkey shell. That
+shell must have the same engine version. `wasmtime` must be in the `PATH`.
+
+```
+T=/path/to/firefox/js/src
+tools/corpus/corpus.py prepare /tmp/t262 --native /path/to/js --sample 2000 $T/tests/test262
+tools/corpus/corpus.py run /tmp/t262 --native /path/to/js --build build mir base s3
+tools/corpus/corpus.py one /tmp/t262 --native /path/to/js --build build mir 629
+```
+
+`prepare` takes files and directories. It converts the tests, which are then
+called units, and leaves out those that can't be converted, that fail in the
+native shell or that are in the exclusion lists. `run` compiles up to 20 units
+as one program in the lanes `mir`, `base` (baseline tier) and `s<n>`
+(`--mir-stress <n>`). An interrupted run continues where it stopped. `one` runs
+a single unit and keeps the program, the compiler's log and all outputs.
+
+With `-j 4` on a busy 32-core machine, one lane took 15 minutes for all
+jit-tests (4,100 units), 3 minutes for non262 (1,200 units) and 18 minutes for
+the `language/expressions` and `language/statements` folders of test262 (15,600
+units). `prepare` takes one to three minutes per suite. On Linux, each program
+may use 8 GB of memory.
+
+`run` exits with 1 if a unit has a kind other than `interpreter` or `native`.
+Each line of `<workdir>/result.<lane>` is a unit with a difference: its kind,
+number and test, and the first difference (native <> compiled).
+
+| Kind | Meaning |
+|---|---|
+| `wrong`, `trap`, `timeout` | The unit differs from the native shell and from the interpreter, also when it is run alone. |
+| `compile` | `nightmonkey --strict-coverage` failed. |
+| `batch-only` | The unit only differs together with others. The line lists the batch, whose units can be passed to `one`. |
+| `interpreter` | The interpreter gives the same result as the compiled code, so the compiler isn't the cause. |
+| `native` | The native shell fails if the unit is run alone. |
+
+Known false alarms:
+
+- A test that recurses until the stack is full reaches a different depth in
+  every lane, and is reported as `wrong` or `trap`. Some test262 tests of
+  `Promise.race` and similar functions do this once they are repeated.
+- The Wasm shell has no ICU. Tests with Unicode property escapes or `Intl` are
+  left out, but others can still depend on Unicode tables.
+- Tests that count garbage collections or print how much memory was freed are
+  reported as `wrong`.
+- A few jit-tests are over the compiler's size limits or the memory limit and
+  are reported as `compile`.
+
+What the shell prints at build time, such as an uncaught error, isn't compared.
+It is in the compiler's log.
 
 ## Build-system notes
 

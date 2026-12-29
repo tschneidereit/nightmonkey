@@ -5690,6 +5690,13 @@ impl<'a> Lower<'a> {
                 self.clean_or_dirty(inst, ok_p, same, &[res_p])?;
             }
             Opcode::GuardLayout { keys, types, slots, closed } => {
+                // An object can have TYPES without all predicted fields, but not
+                // with SLOTS too (MIR.md §4.6).
+                #[cfg(feature = "check-types")]
+                {
+                    assert!(slots || !types, "BUG: a guard for TYPES without SLOTS");
+                    self.call(self.h.check_types, &[a[0]], &[]);
+                }
                 // The stamp word (`JSObject*+4`): identity is layout key + 1
                 // in the low 16 bits; TYPES is the SHALLOW bit (§4.3). The
                 // SLOTS bit too: a claim then holds
@@ -5725,6 +5732,8 @@ impl<'a> Lower<'a> {
                 self.guard_obj = None;
             }
             Opcode::GuardCtor { key, n, types } => {
+                #[cfg(feature = "check-types")]
+                self.call(self.h.check_types, &[a[0]], &[]);
                 // Under construction for `key` (§2.3): the sentinel with
                 // its early key, SLOTS (and TYPES), the word's field set
                 // `n`, and the span of `n` (every field is at its row's

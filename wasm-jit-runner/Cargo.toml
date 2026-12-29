@@ -10,6 +10,7 @@ license.workspace = true
 default = ["ff147"]
 ff147 = ["night-compiler/ff147", "night-snapshot/ff147"]
 ff153 = ["night-compiler/ff153", "night-snapshot/ff153"]
+check-types = ["night-compiler/check-types"]
 
 [dependencies]
 # The in-process lane's compiler (the `night_compile` hostcall).

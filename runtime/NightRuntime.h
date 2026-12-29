@@ -376,6 +376,12 @@ NIGHT_RUNTIME_EXPORT(night_runtime_gen_is_closing)
 int32_t night_runtime_gen_is_closing(JSContext* cx);
 NIGHT_RUNTIME_EXPORT(night_runtime_mir_stress)
 int32_t night_runtime_mir_stress(uint32_t period);
+#ifdef NIGHT_CHECK_TYPES
+// Aborts if a field of the object at address `obj` isn't of the type that its
+// class word claims. Leaf.
+NIGHT_RUNTIME_EXPORT(night_runtime_check_types)
+void night_runtime_check_types(uint32_t obj);
+#endif
 // The ctor-exit stamp for the baseline and MIR tiers: stamp a completed
 // constructor `this` (boxed) with layout `layoutId` when its word still
 // carries the CONSTRUCTING sentinel with our early key (or none) and its

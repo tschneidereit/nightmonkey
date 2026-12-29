@@ -18,6 +18,13 @@
 
 #include "runtime/NightRuntime.h"
 
+#ifdef NIGHT_CHECK_TYPES
+#  define NIGHT_CHECK_HELPERS(NIGHT_RUNTIME_HELPER) \
+    NIGHT_RUNTIME_HELPER(night_runtime_check_types)
+#else
+#  define NIGHT_CHECK_HELPERS(NIGHT_RUNTIME_HELPER)
+#endif
+
 #define FOR_EACH_NIGHT_RUNTIME_HELPER(NIGHT_RUNTIME_HELPER)       \
   NIGHT_RUNTIME_HELPER(night_runtime_add)                         \
   NIGHT_RUNTIME_HELPER(night_runtime_concat)                      \
@@ -173,6 +180,7 @@
   NIGHT_RUNTIME_HELPER(night_runtime_set_fun_name)                \
   NIGHT_RUNTIME_HELPER(night_runtime_gen_is_closing)              \
   NIGHT_RUNTIME_HELPER(night_runtime_mir_stress)                  \
+  NIGHT_CHECK_HELPERS(NIGHT_RUNTIME_HELPER)                       \
   NIGHT_RUNTIME_HELPER(night_runtime_slots_covered)               \
   NIGHT_RUNTIME_HELPER(night_runtime_ctor_stamp)                  \
   NIGHT_RUNTIME_HELPER(night_runtime_ctor_restamp)                \
