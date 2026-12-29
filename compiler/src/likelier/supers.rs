@@ -128,6 +128,7 @@ mod tests {
                 non_native: false,
                 kind: ObjectKind::Function,
                 slots_exact: false,
+                exact_prefix: 0,
                 script: script.map(SourceObjectId::new),
                 name: None,
                 proto: proto.map(SourceObjectId::new),

@@ -95,11 +95,13 @@ struct LayoutRow {
     names: Vec<NameId>,
     /// Names refused because the row was already full.
     dropped: u64,
+    /// Whether the slots of further names aren't known.
+    ended: bool,
 }
 
 impl LayoutRow {
     fn push(&mut self, name: NameId) {
-        if self.names.contains(&name) {
+        if self.ended || self.names.contains(&name) {
             return;
         }
         if self.names.len() >= LAY_CAP {
@@ -229,8 +231,9 @@ struct CtorRowExpander<'a> {
     /// gets stamped at constructor exit does not, since those calls have
     /// not happened yet.
     follow_this_method_delegates: bool,
-    /// Rows already computed, one per script.
-    memo: HashMap<ScriptId, Vec<NameId>>,
+    /// Rows already computed, one per script and value of
+    /// `follow_this_method_delegates`.
+    memo: HashMap<(ScriptId, bool), Vec<NameId>>,
     /// Delegation target -> the top-level constructor that splices it,
     /// while exactly one does. A target spliced by one constructor can be
     /// attributed to that constructor's layout; one spliced by two cannot.
@@ -238,6 +241,8 @@ struct CtorRowExpander<'a> {
     /// The scripts that add a property whose name isn't known, or call one
     /// that does. They have no row: it would misplace the other fields.
     opaque: HashSet<ScriptId>,
+    /// The scripts whose row ended early (`TEvent::End`).
+    ended: HashSet<ScriptId>,
     /// What the row and depth caps refused while expanding (see
     /// [`stats::CapDrops`]).
     caps: CapDrops,
@@ -258,6 +263,7 @@ impl<'a> CtorRowExpander<'a> {
             memo: HashMap::default(),
             participants: HashMap::default(),
             opaque: HashSet::default(),
+            ended: HashSet::default(),
             caps: CapDrops::default(),
         }
     }
@@ -272,19 +278,20 @@ impl<'a> CtorRowExpander<'a> {
     /// pre-insert of an empty row is also the cycle guard -- a delegation
     /// cycle sees the empty row rather than recursing forever.
     fn expand_under(&mut self, f: ScriptId, top: ScriptId, depth: u32) -> Vec<NameId> {
-        if let Some(v) = self.memo.get(&f) {
+        let key = (f, self.follow_this_method_delegates);
+        if let Some(v) = self.memo.get(&key) {
             return v.clone();
         }
         if depth > MAX_DELEG_DEPTH {
             self.caps.deleg_depth += 1;
             return Vec::new();
         }
-        self.memo.insert(f, Vec::new());
+        self.memo.insert(key, Vec::new());
         let mut row = self.collect(f, top, depth);
         if self.opaque.contains(&f) {
             row.clear();
         }
-        self.memo.insert(f, row.clone());
+        self.memo.insert(key, row.clone());
         row
     }
 
@@ -299,7 +306,7 @@ impl<'a> CtorRowExpander<'a> {
         };
         if SUPER_FIRST {
             for (i, ev) in events.iter().enumerate() {
-                let (TEvent::Deleg(pc) | TEvent::Init(pc)) = ev else { continue };
+                let (TEvent::Deleg(pc) | TEvent::Super(pc) | TEvent::Init(pc)) = ev else { continue };
                 if matches!(ev, TEvent::Init(_)) {
                     // The brand of a class with private methods is added first.
                     for before in &events[..i] {
@@ -309,15 +316,25 @@ impl<'a> CtorRowExpander<'a> {
                     }
                 }
                 let Some(t) = self.apply_targets.get(&Site::new(f, *pc)).copied() else {
+                    // The slots depend on the unknown parent's fields.
+                    if matches!(ev, TEvent::Super(_)) {
+                        self.opaque.insert(f);
+                    }
                     continue;
                 };
                 if t == f {
                     continue;
                 }
                 self.note_participant(t, top);
+                // The methods that the parent's constructor calls on `this` add
+                // their fields before this one's.
+                let follow = self.follow_this_method_delegates;
+                self.follow_this_method_delegates |= matches!(ev, TEvent::Super(_));
                 for n in &self.expand_under(t, top, depth + 1) {
                     out.push(*n);
                 }
+                self.follow_this_method_delegates = follow;
+                out.ended |= self.ended.contains(&t);
                 if self.opaque.contains(&t) {
                     self.opaque.insert(f);
                 }
@@ -333,8 +350,12 @@ impl<'a> CtorRowExpander<'a> {
                     self.opaque.insert(f);
                     None
                 }
-                TEvent::Deleg(_) | TEvent::Init(_) if SUPER_FIRST => None,
-                TEvent::Deleg(pc) | TEvent::Init(pc) => self.apply_targets.get(&Site::new(f, *pc)).copied(),
+                TEvent::End => {
+                    out.ended = true;
+                    None
+                }
+                TEvent::Deleg(_) | TEvent::Super(_) | TEvent::Init(_) if SUPER_FIRST => None,
+                TEvent::Deleg(pc) | TEvent::Super(pc) | TEvent::Init(pc) => self.apply_targets.get(&Site::new(f, *pc)).copied(),
                 TEvent::DelegM(pc) => self
                     .follow_this_method_delegates
                     .then(|| self.single_call_target.get(&Site::new(f, *pc)).copied())
@@ -348,6 +369,10 @@ impl<'a> CtorRowExpander<'a> {
             for n in &self.expand_under(t, top, depth + 1) {
                 out.push(*n);
             }
+            out.ended |= self.ended.contains(&t);
+        }
+        if out.ended {
+            self.ended.insert(f);
         }
         self.caps.layout_fields += out.dropped;
         out.into_names()
@@ -434,6 +459,65 @@ fn sole_participants(m: &HashMap<ScriptId, Agreed<ScriptId>>) -> Vec<(ScriptId, 
     v
 }
 
+/// The constructors of classes by inheritance.
+#[derive(Default)]
+struct Families {
+    parent: HashMap<ScriptId, ScriptId>,
+    children: HashMap<ScriptId, Vec<ScriptId>>,
+}
+
+impl Families {
+    /// The families of the classes that `ctors` construct.
+    fn new(sv: &Solver<'_>, ctors: impl IntoIterator<Item = ScriptId>, parents: &HashMap<ScriptId, ScriptId>) -> Families {
+        let mut out = Families::default();
+        for f in ctors {
+            let mut at = f;
+            for _ in 0..CHAIN_DEPTH {
+                let up = sv.class_lookup_fn(at).and_then(|c| sv.heap.parent_ctor(c));
+                let Some(up) = up.or_else(|| parents.get(&at).copied()) else { break };
+                // A script can be its own ancestor: a mixin's class.
+                if out.parent.contains_key(&at) || out.path(up).contains(&at) {
+                    break;
+                }
+                out.parent.insert(at, up);
+                at = up;
+            }
+        }
+        for (&f, &p) in &out.parent {
+            out.children.entry(p).or_default().push(f);
+        }
+        for c in out.children.values_mut() {
+            c.sort_unstable();
+        }
+        out
+    }
+
+    /// `f`'s ancestors and `f`, from the root on.
+    fn path(&self, f: ScriptId) -> Vec<ScriptId> {
+        let mut path = vec![f];
+        while let Some(&p) = self.parent.get(path.last().unwrap()) {
+            path.push(p);
+        }
+        path.reverse();
+        path
+    }
+
+    fn root(&self, f: ScriptId) -> ScriptId {
+        self.path(f)[0]
+    }
+
+    /// `f` and all classes below it.
+    fn members(&self, f: ScriptId) -> Vec<ScriptId> {
+        let mut out = vec![f];
+        let mut i = 0;
+        while i < out.len() {
+            out.extend(self.children.get(&out[i]).into_iter().flatten());
+            i += 1;
+        }
+        out
+    }
+}
+
 /// The predictor groups in key-assignment order.
 ///
 /// Region-contiguous: groups whose classes share a region (the class
@@ -441,39 +525,69 @@ fn sole_participants(m: &HashMap<ScriptId, Agreed<ScriptId>>) -> Vec<(ScriptId, 
 /// range test over the same stamped key space. The sort key is (earliest
 /// group of the region, group id), so singleton regions keep the plain
 /// group-id order.
-fn ordered_groups(sv: &Solver<'_>, rows: &RowSet) -> Vec<GroupId> {
+///
+/// A class comes right before its subclasses, so that they have a range too. All
+/// regions of a family's classes count as one.
+fn ordered_groups(sv: &Solver<'_>, rows: &RowSet, families: &Families) -> Vec<GroupId> {
     let mut groups: Vec<GroupId> = super::sorted_keys(&rows.folds);
+    let family = |g: GroupId| g.ctor().map(|f| families.root(f));
+    // Both a region and a family connect groups.
+    let mut parts: HashMap<GroupId, GroupId> = groups.iter().map(|&g| (g, g)).collect();
+    fn find(parts: &HashMap<GroupId, GroupId>, mut g: GroupId) -> GroupId {
+        while parts[&g] != g {
+            g = parts[&g];
+        }
+        g
+    }
     let mut region_rep: HashMap<ClassId, GroupId> = HashMap::default();
+    let mut family_rep: HashMap<ScriptId, GroupId> = HashMap::default();
     for &g in &groups {
-        if let Some(c) = sv.class_of_group(g) {
-            region_rep.entry(sv.engine.region_root(c)).or_insert(g);
+        let region = sv.class_of_group(g).map(|c| *region_rep.entry(sv.engine.region_root(c)).or_insert(g));
+        let family = family(g).map(|f| *family_rep.entry(f).or_insert(g));
+        for other in [region, family].into_iter().flatten() {
+            let (a, b) = (find(&parts, g), find(&parts, other));
+            parts.insert(a.max(b), a.min(b));
         }
     }
-    // Regions with constructor rows key first: the construct-time early
+    // Parts with constructor rows key first: the construct-time early
     // key is a 12-bit field (EARLY_KEY_MAX), and a program with enough
     // object-literal classes can push every ctor key past it, leaving
     // every construct site to seed a keyless word that no add can be
     // checked against and no class can earn SLOTS through. Literal-only
     // regions take the high keys; a literal's key is never seeded as an
     // early key.
-    let has_ctor: HashMap<ClassId, bool> = groups
+    let has_ctor: HashSet<GroupId> = groups
         .iter()
-        .filter_map(|&g| sv.class_of_group(g).map(|c| (sv.engine.region_root(c), g)))
-        .fold(HashMap::default(), |mut m, (r, g)| {
-            let e = m.entry(r).or_insert(false);
-            *e |= rows.ctor_rows.get(&g).is_some_and(|v| !v.is_empty());
-            m
-        });
-    groups.sort_by_key(|&g| match sv.class_of_group(g) {
-        Some(c) => {
-            let r = sv.engine.region_root(c);
-            (
-                !has_ctor.get(&r).copied().unwrap_or(false),
-                region_rep[&r],
-                g,
-            )
+        .filter(|g| rows.ctor_rows.get(g).is_some_and(|v| !v.is_empty()))
+        .map(|&g| find(&parts, g))
+        .collect();
+    // Literals with the same fields share a key. This puts the other groups of their
+    // regions next to it, so that a region keeps a small range.
+    let mut row_rep: HashMap<&[NameId], GroupId> = HashMap::default();
+    for &g in &groups {
+        for (_, row) in rows.lit_rows.get(&g).into_iter().flatten() {
+            let a = find(&parts, g);
+            if has_ctor.contains(&a) {
+                continue;
+            }
+            let b = find(&parts, *row_rep.entry(row).or_insert(g));
+            parts.insert(a.max(b), a.min(b));
         }
-        None => (rows.ctor_rows.get(&g).is_none_or(|v| v.is_empty()), g, g),
+    }
+    // Within a part, the regions of its families' roots stay together.
+    groups.sort_by_cached_key(|&g| {
+        let part = find(&parts, g);
+        if !has_ctor.contains(&part) {
+            let row = rows.lit_rows.get(&g).and_then(|v| v.iter().map(|(_, r)| r.clone()).min());
+            return (true, part, part, part, row.unwrap_or_default(), vec![], g);
+        }
+        let path = g.ctor().map_or_else(Vec::new, |f| families.path(f));
+        let root = path.first().map_or(g, |&f| GroupId::of_ctor(f));
+        let region = sv
+            .class_of_group(root)
+            .and_then(|c| region_rep.get(&sv.engine.region_root(c)).copied())
+            .unwrap_or(root);
+        (false, part, region, root, vec![], path, g)
     });
     groups
 }
@@ -540,8 +654,14 @@ pub(super) struct LayoutPlan {
     /// names it adds: they execute on an object still at the prefix key,
     /// so a full-key fact there is a miss on every execution.
     fill_add_sites: HashSet<Site>,
-    /// Group LO key -> the group's universal prefix table and its masks.
-    group_tables: HashMap<u32, (Vec<NameId>, Vec<Prims>)>,
+    /// The key range of a group or of a class and its subclasses -> its universal
+    /// prefix table and the masks of that.
+    group_tables: HashMap<(u32, u32), (Vec<NameId>, Vec<Prims>)>,
+    /// Inherited method -> the key range of the class that defines it and its
+    /// subclasses.
+    family_this: HashMap<ScriptId, (u32, u32)>,
+    /// The names that a subclass defines again, by the methods it inherits.
+    family_overrides: HashSet<(ScriptId, NameId)>,
     /// Class region root -> the contiguous key range spanning its groups.
     region_range: HashMap<ClassId, (u32, u32)>,
     /// Class region root -> the region's universal prefix table and masks.
@@ -555,6 +675,8 @@ pub(super) struct LayoutPlan {
     /// classes are deliberately absent -- an unmapped key makes the range
     /// checks that consult this fail, which is the conservative direction.
     key_class: HashMap<u32, ClassId>,
+    /// The key that all object literals with a row share.
+    lit_keys: HashMap<Vec<NameId>, u32>,
     /// Script -> the constructor whose layout its `this` is attributed to
     /// (the constructor itself, a method homed to it, or a delegate only it
     /// splices).
@@ -691,12 +813,17 @@ impl LayoutPlan {
             }
         }
         let rows = plan.collect_rows(sv, facts, deleg);
-        let groups = ordered_groups(sv, &rows);
+        let parents = sv.super_parents(facts);
+        let mut ctors: Vec<ScriptId> = sv.constructed.iter().copied().collect();
+        ctors.sort_unstable();
+        let families = Families::new(sv, ctors, &parents);
+        let groups = ordered_groups(sv, &rows, &families);
         plan.assign_keys(sv, facts, &rows, &groups);
         plan.add_shared_ctor_classes(sv, facts, deleg);
         plan.add_region_tables(sv);
         plan.add_post_new_rows(sv, facts, deleg);
-        plan.emit_this_layouts(sv, facts, &rows);
+        plan.emit_this_layouts(sv, facts, &rows, &families, &parents);
+        plan.leave_out_unfit_layouts(sv, facts);
         plan.emit_ctor_publish(sv, facts, deleg);
         plan
     }
@@ -721,8 +848,8 @@ impl LayoutPlan {
                 }
                 for ev in sv.tables.this_events.get(&s).into_iter().flatten() {
                     let t = match ev {
-                        TEvent::Write(_) | TEvent::Opaque => None,
-                        TEvent::Deleg(pc) | TEvent::Init(pc) => deleg.apply_targets.get(&Site::new(s, *pc)),
+                        TEvent::Write(_) | TEvent::Opaque | TEvent::End => None,
+                        TEvent::Deleg(pc) | TEvent::Super(pc) | TEvent::Init(pc) => deleg.apply_targets.get(&Site::new(s, *pc)),
                         TEvent::DelegM(pc) => deleg.single_call_target.get(&Site::new(s, *pc)),
                     };
                     if let Some(&t) = t {
@@ -1193,6 +1320,22 @@ impl LayoutPlan {
         rows: &RowSet,
         groups: &[GroupId],
     ) {
+        // The masks that hold for all literals with a row.
+        let mut claims: HashMap<&[NameId], Vec<Prims>> = HashMap::default();
+        for &(site, ref row) in rows.lit_rows.values().flatten() {
+            let masks = row_claims(sv, sv.heap.class_id(ClassKey::Site(site)), row);
+            match claims.entry(row) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(masks);
+                }
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    let m = e.get_mut();
+                    for i in 0..row.len() {
+                        m[i] = if m[i].is_empty() || masks[i].is_empty() { Prims::EMPTY } else { m[i] | masks[i] };
+                    }
+                }
+            }
+        }
         for &root in groups {
             let lo = self.next_key;
             let rows_needed = rows.ctor_rows.get(&root).map_or(0, |r| {
@@ -1211,18 +1354,31 @@ impl LayoutPlan {
             for cr in ctor_rows {
                 self.assign_ctor_key(sv, facts, rows, cr, lo);
             }
+            let mut keys: Vec<u32> = (lo..self.next_key).collect();
             for (site, row) in lit_rows {
-                self.assign_lit_key(sv, facts, *site, row.clone());
+                let key = match self.lit_keys.get(row) {
+                    Some(&key) => key,
+                    None => {
+                        let masks = claims[&row[..]].clone();
+                        let key = self.insert_row(LayoutRowFacts { names: row.clone(), masks });
+                        self.lit_keys.insert(row.clone(), key);
+                        key
+                    }
+                };
+                facts.lit_stamps.insert(*site, LayoutKey::new(key));
+                keys.push(key);
             }
-            let hi = self.next_key.wrapping_sub(1);
-            if self.next_key == lo {
-                continue;
-            }
+            let Some((&lo, &hi)) = keys.iter().min().zip(keys.iter().max()) else { continue };
             self.group_range.insert(root, (lo, hi));
-            let ptable = rows.folds[&root].universal_prefix();
+            // The guard admits every key in the range, also one of another group.
+            let mut fold = SlotFold::default();
+            for k in lo..=hi {
+                fold.add_row(self.names(k));
+            }
+            let ptable = fold.universal_prefix();
             if !ptable.is_empty() && hi > lo {
                 let pmasks = prefix_masks(&self.rows, &ptable, lo, hi);
-                self.group_tables.insert(lo, (ptable, pmasks));
+                self.group_tables.insert((lo, hi), (ptable, pmasks));
             }
         }
         // Layout key -> ClassId, for the two places that need to ask a
@@ -1285,7 +1441,7 @@ impl LayoutPlan {
                 })
                 .collect();
             self.group_tables
-                .insert(key, (self.rows[&key].names.clone(), pmasks));
+                .insert((key, kf), (self.rows[&key].names.clone(), pmasks));
         }
         // Re-stamp tails only on delegates whose own direct writes
         // contribute a suffix name (the row-completing scripts);
@@ -1347,21 +1503,6 @@ impl LayoutPlan {
                 }
             }
         }
-    }
-
-    /// Mint the key of one object-literal site's row. The joined read
-    /// evidence has no per-class cell here, so the masks come from the site
-    /// class's view cell directly.
-    fn assign_lit_key(
-        &mut self,
-        sv: &Solver<'_>,
-        facts: &mut LikelyFacts,
-        site: Site,
-        row: Vec<NameId>,
-    ) {
-        let class = sv.heap.class_id(ClassKey::Site(site));
-        let key = self.add_row(sv, class, row);
-        facts.lit_stamps.insert(site, LayoutKey::new(key));
     }
 
     /// Region ranges and tables (the fenced hierarchy's middle rung): a
@@ -1528,10 +1669,34 @@ impl LayoutPlan {
     /// `this` fold their own guards into that one. Two keys because a two-phase
     /// constructor stamps a prefix key at its own exit and the full key at
     /// its init delegate's, so a method that may see either guards the
-    /// range.
-    fn emit_this_layouts(&self, sv: &Solver<'_>, facts: &mut LikelyFacts, rows: &RowSet) {
+    /// range. A method that the objects of a subclass inherit takes the range
+    /// of the class and its subclasses. If they have no field in common, it has
+    /// none: a guard for the class alone would exit on every call with an
+    /// object of a subclass, whereas the field accesses' own guards fall back to
+    /// their ICs.
+    fn emit_this_layouts(
+        &mut self,
+        sv: &Solver<'_>,
+        facts: &mut LikelyFacts,
+        rows: &RowSet,
+        families: &Families,
+        parents: &HashMap<ScriptId, ScriptId>,
+    ) {
+        let inherited = sv.inherited_methods(&super::sorted_keys(&facts.ctor_stamps), parents);
         for m in super::sorted_keys(&sv.engine.script_cons) {
             if facts.ctor_stamps.contains_key(&m) {
+                continue;
+            }
+            if let Some(home) = inherited.get(&m) {
+                if let Some((lo, hi)) = home.value().and_then(|c| self.family_range(&sv.constructed, families, c)) {
+                    self.family_this.insert(m, (lo, hi));
+                    let subclasses = home.value().map(|c| families.members(c).split_off(1)).unwrap_or_default();
+                    for c in subclasses.into_iter().filter_map(|f| sv.class_lookup_fn(f)) {
+                        let names = sv.heap.class_methods(&sv.engine, c).into_iter().map(|(n, _)| (m, n));
+                        self.family_overrides.extend(names);
+                    }
+                    facts.this_layouts.insert(m, (LayoutKey::new(lo), LayoutKey::new(hi)));
+                }
                 continue;
             }
             if let Some(&c) = self.narrow.get(&m) {
@@ -1552,7 +1717,7 @@ impl LayoutPlan {
                 facts
                     .this_layouts
                     .insert(m, (LayoutKey::new(lo), LayoutKey::new(lo)));
-            } else if self.group_tables.contains_key(&lo) {
+            } else if self.group_tables.contains_key(&(lo, hi)) {
                 facts
                     .this_layouts
                     .insert(m, (LayoutKey::new(lo), LayoutKey::new(hi)));
@@ -1575,6 +1740,69 @@ impl LayoutPlan {
         }
     }
 
+    /// Leaves out the layouts of `this` that most of the snapshot's objects of these
+    /// classes don't have. An object gets no layout if its fields aren't in the slots
+    /// of the layout, or not all in fixed slots.
+    fn leave_out_unfit_layouts(&self, sv: &Solver<'_>, facts: &mut LikelyFacts) {
+        let mut ctors: HashMap<u32, ScriptId> = HashMap::default();
+        let objects = || sv.source.objects.iter().filter_map(|o| match o {
+            crate::source::SourceObject::Object(o) => Some(o),
+            _ => None,
+        });
+        for o in objects() {
+            let Some(f) = o.script.map(|s| ScriptId::new(s.id())).filter(|f| self.ctor_key.contains_key(f)) else {
+                continue;
+            };
+            for &(name, value) in &o.properties {
+                if matches!(sv.source.object(name), crate::source::SourceObject::String(s) if super::builtins::name_eq(s, "prototype")) {
+                    ctors.insert(value.id(), f);
+                }
+            }
+        }
+        // By layout key, the objects with the layout less those without it.
+        let mut fit: HashMap<u32, i64> = HashMap::default();
+        for o in objects().filter(|o| o.kind == crate::source::ObjectKind::Plain) {
+            let Some(f) = o.proto.and_then(|p| ctors.get(&p.id())) else { continue };
+            let key = self.ctor_key[f].0;
+            let fits = o.exact_prefix as usize >= self.names(key).len();
+            *fit.entry(key).or_default() += if fits { 1 } else { -1 };
+        }
+        facts.this_layouts.retain(|_, (lo, hi)| {
+            (lo.get()..=hi.get()).filter_map(|k| fit.get(&k)).sum::<i64>() >= 0
+        });
+    }
+
+    /// The key range of class `c` and its subclasses, if they have a field in
+    /// common at the same slot and all that are `constructed` have a layout. Makes
+    /// the table of the range.
+    fn family_range(
+        &mut self,
+        constructed: &HashSet<ScriptId>,
+        families: &Families,
+        c: ScriptId,
+    ) -> Option<(u32, u32)> {
+        let members = families.members(c);
+        if members.iter().any(|f| constructed.contains(f) && !self.ctor_key.contains_key(f)) {
+            return None;
+        }
+        let keys = members.into_iter().filter_map(|f| self.ctor_key.get(&f).copied());
+        let (lo, hi) = keys.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))?;
+        if lo < hi && !self.group_tables.contains_key(&(lo, hi)) {
+            // The guard admits every key in the range, also one of another class.
+            let mut fold = SlotFold::default();
+            for k in lo..=hi {
+                fold.add_row(self.names(k));
+            }
+            let table = fold.universal_prefix();
+            if table.is_empty() {
+                return None;
+            }
+            let masks = prefix_masks(&self.rows, &table, lo, hi);
+            self.group_tables.insert((lo, hi), (table, masks));
+        }
+        Some((lo, hi))
+    }
+
     pub(super) fn range_of(&self, g: GroupId) -> Option<(u32, u32)> {
         self.group_range.get(&g).copied()
     }
@@ -1591,17 +1819,14 @@ impl LayoutPlan {
     /// Mint a key for `names`, reading each position's claim off
     /// `class`'s view cells. The one place a layout row is created.
     fn add_row(&mut self, sv: &Solver<'_>, class: Option<ClassId>, names: Vec<NameId>) -> u32 {
+        let masks = row_claims(sv, class, &names);
+        self.insert_row(LayoutRowFacts { names, masks })
+    }
+
+    fn insert_row(&mut self, row: LayoutRowFacts) -> u32 {
         let key = self.next_key;
         self.next_key += 1;
-        let masks: Vec<Prims> = names
-            .iter()
-            .map(|n| {
-                class
-                    .and_then(|c| sv.class_view_prims(c, *n))
-                    .unwrap_or(Prims::EMPTY)
-            })
-            .collect();
-        self.rows.insert(key, LayoutRowFacts { names, masks });
+        self.rows.insert(key, row);
         key
     }
 
@@ -1714,6 +1939,11 @@ impl LayoutPlan {
     }
 }
 
+/// The masks of the fields `names` of class `class`.
+fn row_claims(sv: &Solver<'_>, class: Option<ClassId>, names: &[NameId]) -> Vec<Prims> {
+    names.iter().map(|n| class.and_then(|c| sv.class_view_prims(c, *n)).unwrap_or(Prims::EMPTY)).collect()
+}
+
 /// The slot half of a property fact: which keys agree, where the field
 /// sits in them, and what the position claims.
 #[derive(Clone, Copy)]
@@ -1803,31 +2033,60 @@ impl Solver<'_> {
         }
     }
 
-    /// `LikelyFacts::subclass_ctors`.
-    fn subclass_ctors(&self, facts: &LikelyFacts) -> HashMap<ScriptId, Vec<ScriptId>> {
-        let derived = |k: ScriptId| match self.source.objects.get(k.get() as usize) {
+    /// The script of a constructor of a derived class.
+    fn derived_ctor(&self, k: ScriptId) -> Option<&crate::bytecode::Script> {
+        match self.source.objects.get(k.get() as usize) {
             Some(crate::source::SourceObject::Script(s)) if s.is_derived_class_ctor() => Some(s),
             _ => None,
-        };
+        }
+    }
+
+    /// The constructor that the `super` calls of each derived constructor reach, if
+    /// it is the same for all of them.
+    fn super_parents(&self, facts: &LikelyFacts) -> HashMap<ScriptId, ScriptId> {
         let mut parents: HashMap<ScriptId, Agreed<ScriptId>> = HashMap::default();
         for (site, &target) in &facts.apply_targets {
-            let script = derived(site.script);
+            let script = self.derived_ctor(site.script);
             let op = script.and_then(|s| JSOp::from_byte(s.bytecode[site.pc.get() as usize]));
             if matches!(op, Some(JSOp::SuperCall | JSOp::SpreadSuperCall)) {
                 parents.entry(site.script).or_default().observe(target);
             }
         }
-        let mut out: HashMap<ScriptId, Vec<ScriptId>> = HashMap::default();
-        for k in super::sorted_keys(&facts.ctor_stamps) {
-            let mut at = k;
-            // A script can be its own ancestor: a mixin's class.
+        parents.into_iter().filter_map(|(k, p)| Some((k, p.value()?))).collect()
+    }
+
+    /// The methods of a parent class that objects made by one of `ctors` run, and the
+    /// constructor of that class. A method that such an object overrides counts if the
+    /// overriding one uses `super`. `parents` names the parent of a class whose
+    /// prototype has no known one.
+    pub(super) fn inherited_methods(
+        &self,
+        ctors: &[ScriptId],
+        parents: &HashMap<ScriptId, ScriptId>,
+    ) -> HashMap<ScriptId, Agreed<ScriptId>> {
+        let mut out: HashMap<ScriptId, Agreed<ScriptId>> = HashMap::default();
+        for &f in ctors {
+            let mut overridden: HashSet<NameId> = HashSet::default();
+            let mut at = f;
             for _ in 0..CHAIN_DEPTH {
-                let Some(&p) = parents.get(&at).and_then(Agreed::get) else { break };
-                if p == k || derived(p).is_none() {
-                    break;
+                let Some(c) = self.class_lookup_fn(at) else { break };
+                for (name, methods) in self.heap.class_methods(&self.engine, c) {
+                    if overridden.contains(&name) {
+                        continue;
+                    }
+                    if !methods.iter().any(|m| self.tables.supers.bases.contains_key(m)) {
+                        overridden.insert(name);
+                    }
+                    if at != f {
+                        for m in methods {
+                            out.entry(m).or_default().observe(at);
+                        }
+                    }
                 }
-                out.entry(p).or_default().push(k);
-                at = p;
+                match self.heap.parent_ctor(c).or_else(|| parents.get(&at).copied()) {
+                    Some(p) if p != f => at = p,
+                    _ => break,
+                }
             }
         }
         out
@@ -1862,6 +2121,25 @@ impl Solver<'_> {
             }
         }
         self.unresolved_fields = found;
+    }
+
+    /// `LikelyFacts::subclass_ctors`.
+    fn subclass_ctors(&self, facts: &LikelyFacts) -> HashMap<ScriptId, Vec<ScriptId>> {
+        let parents = self.super_parents(facts);
+        let mut out: HashMap<ScriptId, Vec<ScriptId>> = HashMap::default();
+        for k in super::sorted_keys(&facts.ctor_stamps) {
+            let mut at = k;
+            // A script can be its own ancestor: a mixin's class.
+            for _ in 0..CHAIN_DEPTH {
+                let Some(&p) = parents.get(&at) else { break };
+                if p == k || self.derived_ctor(p).is_none() {
+                    break;
+                }
+                out.entry(p).or_default().push(k);
+                at = p;
+            }
+        }
+        out
     }
 
     pub(super) fn emit(&mut self) -> LikelyFacts {
@@ -1921,18 +2199,8 @@ impl Solver<'_> {
                 let Some(Some(vc)) = self.recv_class(j.obj, j.unknown, RegionLabels::Accept) else {
                     continue;
                 };
-                let range = if self.engine.region_root(vc) == vc
-                    && self
-                        .engine
-                        .region_members
-                        .get(&vc)
-                        .is_some_and(|ms| ms.len() > 1)
-                {
-                    plan.region_range.get(&vc).copied()
-                } else {
-                    plan.range_of(self.group_of_class(vc))
-                };
-                if let Some((lo, hi)) = range {
+                let region = matches!(j.obj, super::types::ObjType::AnyOf(_));
+                if let Some((lo, hi)) = self.key_range(plan, vc, region) {
                     facts.arg_cls.insert(
                         (sid, ArgIndex::new(i)),
                         (LayoutKey::new(lo), LayoutKey::new(hi)),
@@ -2410,18 +2678,8 @@ impl Solver<'_> {
                     );
                 }
                 if let Some(&vc) = self.site_value_class.get(&site).and_then(Agreed::get) {
-                    let range = if self.engine.region_root(vc) == vc
-                        && self
-                            .engine
-                            .region_members
-                            .get(&vc)
-                            .is_some_and(|ms| ms.len() > 1)
-                    {
-                        plan.region_range.get(&vc).copied()
-                    } else {
-                        plan.range_of(self.group_of_class(vc))
-                    };
-                    if let Some((lo, hi)) = range {
+                    let region = self.site_value_region.contains(&site);
+                    if let Some((lo, hi)) = self.key_range(plan, vc, region) {
                         facts
                             .field_cls_sites
                             .insert(site, (LayoutKey::new(lo), LayoutKey::new(hi)));
@@ -2466,6 +2724,38 @@ impl Solver<'_> {
                 self.dump_prop_gap(site, name, is_read, "ctor-this", recv);
                 continue;
             }
+            if let Some(&(lo, hi)) = plan.family_this.get(&sid).filter(|_| is_this_recv) {
+                let (table, masks) = match plan.group_tables.get(&(lo, hi)) {
+                    Some((table, masks)) if lo < hi => (&table[..], Some(&masks[..])),
+                    _ => (plan.names(lo), None),
+                };
+                let fact = plan.table_slot_fact(lo, hi, table, masks, name).or_else(|| plan.subrange_in(lo, hi, name));
+                let slot = fact.as_ref().filter(|f| (f.lo, f.hi) == (lo, hi)).map(|f| f.slot);
+                match fact {
+                    Some(f) => insert_prop_site(facts, site, f, is_read),
+                    None if is_read && !plan.family_overrides.contains(&(sid, name)) => {
+                        if let Some(k) = self.method_pred(plan, &facts.closed_layouts, site, name, lo, hi) {
+                            facts.method_sites.insert(site, (LayoutKey::new(lo), LayoutKey::new(hi), name, k));
+                        }
+                    }
+                    None => self.dump_prop_gap(site, name, is_read, "family-no-fact", recv),
+                }
+                let prims = (lo..=hi).try_fold(Prims::EMPTY, |acc, k| {
+                    Some(acc | self.class_view_prims(*plan.key_class.get(&k)?, name)?)
+                });
+                if let Some(p) = prims {
+                    let row = (LayoutKey::new(lo), LayoutKey::new(hi), Claim::of_prims(p));
+                    if is_read {
+                        facts.typed_sites.insert(site, row);
+                        for k in lo..=hi {
+                            totals.typed_read_positions.extend(slot.map(|s| (LayoutKey::new(k), s)));
+                        }
+                    } else {
+                        typed_write_pending.push(PendingTypedWrite { site, row, slot });
+                    }
+                }
+                continue;
+            }
             let Some(&c) = self.site_recv_class.get(&site).and_then(Agreed::get) else {
                 // This-layout precedence: an own-method `this` with a homed
                 // layout resolves against that key range even when the
@@ -2478,7 +2768,7 @@ impl Solver<'_> {
                     if let Some(&(klo, khi)) = facts.this_layouts.get(&sid) {
                         let (lo, hi) = (klo.get(), khi.get());
                         let table: &[NameId] = if lo != hi {
-                            if let Some((pt, _)) = plan.group_tables.get(&lo) {
+                            if let Some((pt, _)) = plan.group_tables.get(&(lo, hi)) {
                                 pt.as_slice()
                             } else {
                                 plan.names(lo)
@@ -2488,7 +2778,7 @@ impl Solver<'_> {
                         };
                         let table_masks = (lo != hi).then(|| {
                             plan.group_tables
-                                .get(&lo)
+                                .get(&(lo, hi))
                                 .map_or(&[][..], |(_, mk)| mk.as_slice())
                         });
                         let found = plan
@@ -2507,32 +2797,6 @@ impl Solver<'_> {
                 }
                 continue;
             };
-            // A receiver whose agreed class is a REGION ROOT stands for the
-            // whole region (an `AnyOf` receiver names its root), and the
-            // region's merged fact is the region table -- the universal
-            // prefix over every member's rows, guarded by the region's
-            // spanning key range. Resolving it against the root's own
-            // group instead guards on a range most members are outside of:
-            // a miss on every execution whose receiver is another member.
-            if self.engine.region_root(c) == c
-                && self
-                    .engine
-                    .region_members
-                    .get(&c)
-                    .is_some_and(|ms| ms.len() > 1)
-            {
-                let found = plan.region_range.get(&c).and_then(|&(rlo, rhi)| {
-                    plan.region_tables
-                        .get(&c)
-                        .and_then(|(pt, pm)| plan.table_slot_fact(rlo, rhi, pt, Some(pm), name))
-                        .or_else(|| plan.subrange_in(rlo, rhi, name))
-                });
-                match found {
-                    Some(f) => insert_prop_site(facts, site, f, is_read),
-                    None => self.dump_prop_gap(site, name, is_read, "region-no-fact", recv),
-                }
-                continue;
-            }
             let group = self.group_of_class(c);
             let this_narrowed = if is_this_recv {
                 plan.narrow
@@ -2555,7 +2819,7 @@ impl Solver<'_> {
                     };
                     if lo == hi {
                         (lo, lo, Some(plan.names(lo)))
-                    } else if let Some((pt, _)) = plan.group_tables.get(&lo) {
+                    } else if let Some((pt, _)) = plan.group_tables.get(&(lo, hi)) {
                         (lo, hi, Some(pt.as_slice()))
                     } else {
                         (lo, hi, None)
@@ -2583,7 +2847,7 @@ impl Solver<'_> {
             // nothing. An exact key answers from its own layout instead.
             let table_masks = (lo != hi).then(|| {
                 plan.group_tables
-                    .get(&lo)
+                    .get(&(lo, hi))
                     .map_or(&[][..], |(_, mk)| mk.as_slice())
             });
             let found = table
@@ -2828,6 +3092,19 @@ impl Solver<'_> {
         );
     }
 
+    /// The layout keys of the objects in a cell whose object part names `c`, or
+    /// the region of `c` if `region` is set. A class that is the root of a
+    /// region still stands for its own objects only: the other classes of the
+    /// region have met it somewhere in the program, but not in this cell.
+    fn key_range(&self, plan: &LayoutPlan, c: ClassId, region: bool) -> Option<(u32, u32)> {
+        let merged = self.engine.region_members.get(&c).is_some_and(|ms| ms.len() > 1);
+        if region && merged && self.engine.region_root(c) == c {
+            plan.region_range.get(&c).copied()
+        } else {
+            plan.range_of(self.group_of_class(c))
+        }
+    }
+
     fn emit_region_prop_site(
         &self,
         facts: &mut LikelyFacts,
@@ -2957,10 +3234,10 @@ impl Solver<'_> {
                 .classes
                 .insert(LayoutKey::new(k), ClassFacts { fields });
         }
-        for (&lo, (pt, pm)) in &plan.group_tables {
+        for (&(lo, hi), (pt, pm)) in &plan.group_tables {
             facts
                 .group_tables
-                .insert(LayoutKey::new(lo), (pt.to_vec(), pm.clone()));
+                .insert((LayoutKey::new(lo), LayoutKey::new(hi)), (pt.to_vec(), pm.clone()));
         }
     }
 
@@ -3087,24 +3364,194 @@ mod tests {
         }
     }
 
+    /// A class and its subclasses get consecutive keys, although other classes are
+    /// between them in script order. The table of their range has the fields of the
+    /// base class. Classes without a common field have no range, and neither do those
+    /// with a subclass that has no layout.
+    #[test]
+    fn families_have_a_key_range() {
+        let (source, gn, opts) = (empty_source(), HashMap::default(), crate::options::Options::default());
+        let mut sv = Solver::new(&source, &gn, &opts, crate::ids::Names::default());
+        let [x, y, z, w] = ["x", "y", "z", "w"].map(|s| sv.names.intern_str(s));
+        let [base, other, sub, last, bare] = [10, 20, 30, 40, 50].map(ScriptId::new);
+        let layouts = [(base, vec![x, y]), (other, vec![w]), (sub, vec![x, y, z]), (last, vec![z])];
+        let mut rows = RowSet::default();
+        for (f, names) in &layouts {
+            rows.folds.entry(GroupId::of_ctor(*f)).or_default().add_row(names);
+        }
+        let parents = HashMap::from_iter([(sub, base), (last, other), (bare, base)]);
+        let families = Families::new(&sv, layouts.iter().map(|l| l.0).chain([bare]), &parents);
+        let groups = ordered_groups(&sv, &rows, &families);
+        assert_eq!(groups, [base, sub, other, last].map(GroupId::of_ctor));
+
+        let mut plan = LayoutPlan::default();
+        for (key, g) in (0u32..).zip(groups) {
+            let f = g.ctor().unwrap();
+            let names = layouts.iter().find(|l| l.0 == f).unwrap().1.clone();
+            let masks = vec![Prims::EMPTY; names.len()];
+            plan.rows.insert(key, LayoutRowFacts { names, masks });
+            plan.ctor_key.insert(f, (key, key));
+        }
+        let mut constructed: HashSet<ScriptId> = [base, sub].into_iter().collect();
+        assert_eq!(plan.family_range(&constructed, &families, base), Some((0, 1)));
+        assert_eq!(plan.group_tables[&(0, 1)].0, [x, y]);
+        assert_eq!(plan.family_range(&constructed, &families, sub), Some((1, 1)));
+        assert_eq!(plan.family_range(&constructed, &families, other), None);
+        constructed.insert(bare);
+        assert_eq!(plan.family_range(&constructed, &families, base), None);
+    }
+
+    /// Object literals with the same fields in the same order get one key. Its row
+    /// claims a type for a field only if all of them do, and then the union.
+    #[test]
+    fn literals_with_equal_fields_share_a_key() {
+        let (source, gn, opts) = (empty_source(), HashMap::default(), crate::options::Options::default());
+        let mut sv = Solver::new(&source, &gn, &opts, crate::ids::Names::default());
+        let [x, y] = ["x", "y"].map(|s| sv.names.intern_str(s));
+        let (int, double) = (PRIM_INT32, PRIM_DOUBLE);
+        let literals = [(vec![x, y], int, int), (vec![y, x], int, int), (vec![x, y], double, crate::opsem::PRIM_STRING), (vec![x], int, int)];
+        let mut rows = RowSet::default();
+        let sites: Vec<Site> = (0..4).map(|i| Site::new(ScriptId::new(i), Pc::new(5))).collect();
+        for (&site, (names, tx, ty)) in sites.iter().zip(&literals) {
+            let class = sv.class_for_key(ClassKey::Site(site), None, site.script);
+            for (name, prims) in [(x, *tx), (y, *ty)] {
+                let cell = sv.engine.cell(CellKey::ClassView { class, name });
+                sv.engine.raise(cell, &TypeSet::prim(prims), (ConId(0), CTX0));
+            }
+            let g = sv.group_of_class(class);
+            rows.folds.entry(g).or_default().add_row(names);
+            rows.lit_rows.entry(g).or_default().push((site, names.clone()));
+        }
+        let groups = ordered_groups(&sv, &rows, &Families::default());
+        let (mut plan, mut facts) = (LayoutPlan::default(), LikelyFacts::default());
+        plan.assign_keys(&sv, &mut facts, &rows, &groups);
+        let keys: Vec<u32> = sites.iter().map(|s| facts.lit_stamps[s].get()).collect();
+        assert_eq!(keys[0], keys[2]);
+        assert_eq!(plan.rows.len(), 3);
+        assert_eq!(plan.rows[&keys[0]].names, [x, y]);
+        assert_eq!(plan.rows[&keys[0]].masks, [int | double, Prims::EMPTY]);
+        for (site, key) in sites.iter().zip(keys) {
+            let class = sv.heap.class_id(ClassKey::Site(*site)).unwrap();
+            assert_eq!(plan.range_of(sv.group_of_class(class)), Some((key, key)));
+        }
+    }
+
     /// The brand of a class with private methods comes before the fields of its
-    /// initializers, and the fields of a parent class come before both.
+    /// initializers, and the fields of a parent class come before both. These include
+    /// the ones that a method called by the parent's constructor adds. A method that the
+    /// constructor itself calls adds its fields after them.
     #[test]
     fn brands_come_before_initializers() {
         let mut names = crate::ids::Names::default();
-        let [brand, field, own, up] = ["brand", "field", "own", "up"].map(|s| names.intern_str(s));
-        let [ctor, init, parent] = [1, 2, 3].map(ScriptId::new);
-        let [super_pc, init_pc] = [5, 10].map(Pc::new);
-        let ctor_events = vec![TEvent::Deleg(super_pc), TEvent::Write(brand), TEvent::Init(init_pc), TEvent::Write(own)];
+        let [brand, field, own, up, reset, late] =
+            ["brand", "field", "own", "up", "reset", "late"].map(|s| names.intern_str(s));
+        let [ctor, init, parent, clear, finish] = [1, 2, 3, 4, 5].map(ScriptId::new);
+        let [super_pc, init_pc, call_pc] = [5, 10, 15].map(Pc::new);
+        let ctor_events = vec![
+            TEvent::Super(super_pc),
+            TEvent::Write(brand),
+            TEvent::Init(init_pc),
+            TEvent::Write(own),
+            TEvent::DelegM(call_pc),
+        ];
         let events = HashMap::from_iter([
             (ctor, ctor_events),
             (init, vec![TEvent::Write(field)]),
-            (parent, vec![TEvent::Write(up)]),
+            (parent, vec![TEvent::DelegM(call_pc), TEvent::Write(up)]),
+            (clear, vec![TEvent::Write(reset)]),
+            (finish, vec![TEvent::Write(late)]),
         ]);
         let targets = HashMap::from_iter([(Site::new(ctor, super_pc), parent), (Site::new(ctor, init_pc), init)]);
+        let calls = HashMap::from_iter([(Site::new(parent, call_pc), clear), (Site::new(ctor, call_pc), finish)]);
+        let mut rows = CtorRowExpander::new(&events, &targets, &calls, false);
+        assert_eq!(rows.expand(parent), [up]);
+        assert_eq!(rows.expand(ctor), [reset, up, brand, field, own]);
+    }
+
+    /// The layout of a constructor ends where it calls `Object.defineProperty` on `this`.
+    /// One whose parent isn't known has no layout, since the parent's fields come first.
+    /// Both hold for a subclass too.
+    #[test]
+    fn layouts_end_at_unknown_fields() {
+        let mut names = crate::ids::Names::default();
+        let [first, own] = ["first", "own"].map(|s| names.intern_str(s));
+        let [ctor, below] = [1, 2].map(ScriptId::new);
+        let pc = Pc::new(5);
+        let targets = HashMap::from_iter([(Site::new(below, pc), ctor)]);
         let calls = HashMap::default();
-        let row = CtorRowExpander::new(&events, &targets, &calls, false).expand(ctor);
-        assert_eq!(row, [up, brand, field, own]);
+        let defines = vec![TEvent::Write(first), TEvent::End, TEvent::Write(own)];
+        let extends = || vec![TEvent::Super(pc), TEvent::Write(own)];
+        for (of_ctor, layout) in [(defines, vec![first]), (extends(), vec![])] {
+            let events = HashMap::from_iter([(ctor, of_ctor), (below, extends())]);
+            let mut rows = CtorRowExpander::new(&events, &targets, &calls, false);
+            assert_eq!(rows.expand(ctor), layout);
+            assert_eq!(rows.expand(below), layout);
+        }
+    }
+
+    /// Methods don't expect a layout that most of the snapshot's objects of the class
+    /// can't have.
+    #[test]
+    fn unfit_snapshot_objects_leave_no_this_layout() {
+        use crate::source::{ObjectData, ObjectKind, SourceObject, SourceObjectId};
+        let object = |kind, script, proto, properties, exact_prefix| {
+            SourceObject::Object(ObjectData {
+                non_native: false,
+                kind,
+                slots_exact: false,
+                exact_prefix,
+                script,
+                name: None,
+                proto,
+                builtin_id: None,
+                properties,
+                elements: Vec::new(),
+            })
+        };
+        let id = SourceObjectId::new;
+        let instance = |fits: bool| object(ObjectKind::Plain, None, Some(id(1)), Vec::new(), if fits { 2 } else { 1 });
+        let kept = |fits: &[bool]| {
+            let mut source = empty_source();
+            source.objects = vec![
+                SourceObject::String("prototype".into()),
+                object(ObjectKind::Plain, None, None, Vec::new(), 0),
+                object(ObjectKind::Function, Some(id(9)), None, vec![(id(0), id(1))], 0),
+            ];
+            source.objects.extend(fits.iter().map(|&f| instance(f)));
+            let (gn, opts) = (HashMap::default(), crate::options::Options::default());
+            let mut sv = Solver::new(&source, &gn, &opts, crate::ids::Names::default());
+            let names = ["x", "y"].map(|s| sv.names.intern_str(s)).to_vec();
+            let masks = vec![Prims::EMPTY; 2];
+            let mut plan = LayoutPlan::default();
+            plan.rows.insert(3, LayoutRowFacts { names, masks });
+            plan.ctor_key.insert(ScriptId::new(9), (3, 3));
+            let mut facts = LikelyFacts::default();
+            facts.this_layouts.insert(ScriptId::new(20), (LayoutKey::new(3), LayoutKey::new(3)));
+            plan.leave_out_unfit_layouts(&sv, &mut facts);
+            !facts.this_layouts.is_empty()
+        };
+        assert!(kept(&[]));
+        assert!(kept(&[true, false]));
+        assert!(!kept(&[true, false, false]));
+    }
+
+    /// A class whose parent isn't known has no layout, since the parent's fields come
+    /// first.
+    #[test]
+    fn unknown_parents_leave_no_layout() {
+        let mut names = crate::ids::Names::default();
+        let own = names.intern_str("own");
+        let [ctor, below] = [1, 2].map(ScriptId::new);
+        let pc = Pc::new(5);
+        let events = HashMap::from_iter([
+            (ctor, vec![TEvent::Super(pc), TEvent::Write(own)]),
+            (below, vec![TEvent::Super(pc), TEvent::Write(own)]),
+        ]);
+        let targets = HashMap::from_iter([(Site::new(below, pc), ctor)]);
+        let calls = HashMap::default();
+        let mut rows = CtorRowExpander::new(&events, &targets, &calls, false);
+        assert_eq!(rows.expand(ctor), []);
+        assert_eq!(rows.expand(below), []);
     }
 
     /// A field that gets an object and, in a script that is called, a value without

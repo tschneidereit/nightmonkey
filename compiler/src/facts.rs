@@ -450,10 +450,11 @@ pub struct LikelyFacts {
     /// field lands in a fixed slot regardless of the engine's ctor-body
     /// property-count estimate.
     pub ctor_nslots: HashMap<ScriptId, u32>,
-    /// Predictor-group tables, keyed by the group's LO key: (universal
-    /// prefix field names, per-slot masks claimed by every member).
+    /// The tables of key ranges (a predictor group, or a class and its
+    /// subclasses): (universal prefix field names, per-slot masks claimed by
+    /// every member).
     /// Consumed by range facts (lo < hi).
-    pub group_tables: HashMap<LayoutKey, (Vec<NameId>, Vec<Prims>)>,
+    pub group_tables: HashMap<(LayoutKey, LayoutKey), (Vec<NameId>, Vec<Prims>)>,
     /// Shared-generated-ctor construct sites (the prototype.js
     /// `Class.create()` idiom: many classes, one ctor script, so
     /// script-keyed stamps cannot key them): the layout

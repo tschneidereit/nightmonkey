@@ -951,7 +951,32 @@ bool js::NightSnapshotCaptureHeap(JSContext* cx) {
       }
     }
 
-    while (!worklist.empty()) {
+    // Instances of the classes found so far that only other kinds of objects
+    // refer to, such as the elements of a `Map`.
+    auto enqueueInstances = [&] {
+      constexpr size_t kMaxEntries = 1 << 16;
+      for (auto kind : js::gc::ObjectAllocKinds()) {
+        for (auto obj = cx->zone()->cellIterUnsafe<JSObject>(kind); !obj.done();
+             obj.next()) {
+          if (entries.size() + worklist.size() >= kMaxEntries) {
+            return;
+          }
+          if (obj->is<PlainObject>() && obj->hasStaticPrototype() &&
+              obj->staticPrototype() != protoObject &&
+              seen.count(obj->staticPrototype())) {
+            enqueue(obj);
+          }
+        }
+      }
+    };
+
+    for (;;) {
+      if (worklist.empty()) {
+        enqueueInstances();
+        if (worklist.empty()) {
+          break;
+        }
+      }
       JSObject* obj = worklist.back();
       worklist.pop_back();
 
@@ -982,9 +1007,11 @@ bool js::NightSnapshotCaptureHeap(JSContext* cx) {
       // all fixed, non-dictionary -- the precondition for the compiler to stamp this
       // image object with a SLOTS-carrying layout word (a skipped accessor or
       // other key shifts positions, so a props-list match alone is not
-      // enough, and compiled code writes the slots).
+      // enough, and compiled code writes the slots). Bits 16 and up are the
+      // number of properties for which that is true if later ones are ignored.
       bool slotsExact = !nobj->inDictionaryMode();
       js::Vector<uint32_t, 8, SystemAllocPolicy> propSlots;
+      constexpr uint32_t kOtherSlot = UINT32_MAX;
       for (ShapePropertyIter<NoGC> iter(nobj->shape()); !iter.done(); iter++) {
         if (!iter->isDataProperty()) {
           slotsExact = false;
@@ -995,11 +1022,10 @@ bool js::NightSnapshotCaptureHeap(JSContext* cx) {
           slotsExact = false;
           continue;
         }
-        if (iter->slot() >= nobj->numFixedSlots() || !iter->writable()) {
-          slotsExact = false;
-        }
-        if (!propSlots.append(iter->slot())) {
-          slotsExact = false;
+        bool plain = iter->slot() < nobj->numFixedSlots() && iter->writable();
+        slotsExact &= plain;
+        if (!propSlots.append(plain ? iter->slot() : kOtherSlot)) {
+          return false;
         }
         entry.props.emplace_back(key, nobj->getSlot(iter->slot()));
       }
@@ -1010,14 +1036,14 @@ bool js::NightSnapshotCaptureHeap(JSContext* cx) {
         slotsExact = false;
         AddGlobalLexicalBindings(global, &entry.props);
       }
-      if (slotsExact) {
+      if (obj != global && !nobj->inDictionaryMode()) {
         std::reverse(propSlots.begin(), propSlots.end());
-        for (size_t i = 0; i < propSlots.length(); i++) {
-          if (propSlots[i] != i) {
-            slotsExact = false;
-            break;
-          }
+        uint32_t exact = 0;
+        while (exact < propSlots.length() && propSlots[exact] == exact) {
+          exact++;
         }
+        entry.kind |= std::min(exact, 0xffffu) << 16;
+        slotsExact &= exact == propSlots.length();
       }
       if (slotsExact) {
         entry.kind |= 0x100;

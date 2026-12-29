@@ -404,7 +404,8 @@ fn main() -> Result<()> {
 
     // Snapshot-object stamping candidates: an image object whose
     // oracle-certified slot-exact property list matches a layout row
-    // EXACTLY gets the SLOTS-carrying word patched into the image below.
+    // EXACTLY gets the SLOTS-carrying word patched into the image below, and
+    // so does one that starts with the row of its constructor.
     // This is the population born at wizer init (statics, module-setup
     // singletons), where no compiled ctor ever runs -- without the patch
     // it stays "receiver never stamped" for the whole run.
@@ -480,17 +481,16 @@ fn main() -> Result<()> {
             };
             if od.non_native
                 || od.kind != ObjectKind::Plain
-                || !od.slots_exact
+                || od.exact_prefix == 0
                 || Some(i as u32) == global
             {
                 continue;
             }
-            if od.properties.is_empty() || od.properties.len() > 16 {
-                continue;
-            }
-            let mut chars = Vec::with_capacity(od.properties.len());
+            let prefix = od.exact_prefix.min(16) as usize;
+            let exact = od.slots_exact && od.properties.len() == prefix;
+            let mut chars = Vec::with_capacity(prefix);
             let mut ok = true;
-            for &(nid, _) in &od.properties {
+            for &(nid, _) in &od.properties[..prefix] {
                 let private = match source.object(nid) {
                     SourceObject::String(s) => {
                         chars.push(s.chars().to_vec());
@@ -517,24 +517,25 @@ fn main() -> Result<()> {
             };
             let lid = match by_proto {
                 Some(lid) => {
-                    // The constructor's row, if the object has exactly it;
-                    // else the one row of its clump (a row extending the
-                    // constructor's: a two-phase or filled object) it has.
-                    if row_chars(lid) != chars {
-                        let base = row_chars(lid);
-                        match row_of.get(&chars) {
-                            Some(&ext) if ext != u32::MAX && chars.starts_with(&base) => ext,
-                            _ => continue,
-                        }
-                    } else {
-                        lid
+                    // The longest row of the constructor's clump (a row
+                    // extending the constructor's: a two-phase or filled
+                    // object) that the object starts with.
+                    let base = row_chars(lid);
+                    if base.is_empty() || !chars.starts_with(&base) {
+                        continue;
                     }
+                    let longer = (base.len() + 1..=chars.len()).rev();
+                    longer
+                        .filter_map(|n| row_of.get(&chars[..n]).copied())
+                        .find(|&ext| ext != u32::MAX)
+                        .unwrap_or(lid)
                 }
                 None => match row_of.get(&chars) {
-                    Some(&lid) if lid != u32::MAX => lid,
+                    Some(&lid) if lid != u32::MAX && exact => lid,
                     _ => continue,
                 },
             };
+            let more = !exact || row_chars(lid).len() < chars.len();
             let Some(&addr) = walk_out.object_addr.get(&(i as u32)) else {
                 continue;
             };
@@ -571,7 +572,9 @@ fn main() -> Result<()> {
             let types = if types { night_compiler::wasm::stamp::TYPES } else { 0 };
             // CLOSED: its properties are exactly the row's, of a layout that
             // may be.
-            let closed = if env.closed_layouts_tx.contains(&lid) {
+            let closed = if more {
+                night_compiler::wasm::stamp::ADV_INELIGIBLE
+            } else if env.closed_layouts_tx.contains(&lid) {
                 night_compiler::wasm::stamp::CLOSED
             } else {
                 0
@@ -620,6 +623,7 @@ fn main() -> Result<()> {
         intrinsic_cells_size,
         ctor_nslots_base,
         ctor_nslots_size,
+        ctor_allocs,
         ..
     } = out;
 
@@ -672,29 +676,10 @@ fn main() -> Result<()> {
     patch_const(&mut encoded, strlit_patches, strlit_addr, 1);
     encoded.finish(&mut m);
 
-    // Fill the ctor-nslots region: per compiled ctor (keyed by its
-    // funcref-table index) the likelier's full-layout slot count in the
-    // low half and the ctor's stamp key + 1 in the high half, so a
-    // dynamically-classified construct site can both size `this` and seed
-    // the keyed alloc word (SLOTS-checkable adds on the generic path).
+    // Fill the region of what generic constructs allocate.
     let mut n_sized = 0usize;
     for (sid, &idx) in &sid_to_index {
-        let script = night_compiler::ids::ScriptId::new(*sid);
-        if let Some(&n) = env.ctor_nslots_tx.get(&script) {
-            let key = env
-                .stamp_ctors_tx
-                .get(&script)
-                .map_or(0, |si| si.layout_id + 1);
-            // An id past the early-key field degrades to keyless (sized
-            // but SLOTS-unseeded). The ceiling MUST be the emitter's:
-            // this half is shifted straight into the early-key region,
-            // where a spilling key would set the RANGES bit.
-            let key = if key <= night_compiler::wasm::EARLY_KEY_MAX {
-                key
-            } else {
-                0
-            };
-            let entry = (n & 0xFFFF) | (key << 16);
+        if let Some(entry) = ctor_allocs.get(&night_compiler::ids::ScriptId::new(*sid)) {
             img.write_bytes(
                 u32::try_from(ctor_nslots_base).context("nslots base")? + 4 * idx,
                 &entry.to_le_bytes(),
@@ -766,6 +751,8 @@ fn main() -> Result<()> {
         accessorCachePtr: env.accessor_cache_base,
         methodCellsPtr: env.method_cells_base,
         methodCellsLen: env.method_cells_len,
+        ctorAllocsPtr: u32::try_from(ctor_nslots_base)?,
+        ctorAllocsLen: u32::try_from(ctor_nslots_size)?,
     }
     .to_words();
     for (i, w) in region_table.iter().enumerate() {

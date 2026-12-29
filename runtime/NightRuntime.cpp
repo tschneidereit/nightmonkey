@@ -7006,6 +7006,24 @@ bool night_runtime_to_async_iter(JSContext* cx, uint32_t top, uint64_t iter,
   return true;
 }
 
+// The entry of `ctorAllocsPtr` for objects of the class that `newTarget`
+// constructs: their first class word, with the number of fixed slots in the
+// low 16 bits. 0 if it isn't a compiled constructor with a layout.
+static uint32_t CtorAlloc(JSContext* cx, const JS::Value& newTarget) {
+  if (!newTarget.isObject() || !newTarget.toObject().is<JSFunction>()) {
+    return 0;
+  }
+  JSFunction* fun = &newTarget.toObject().as<JSFunction>();
+  if (!fun->hasBytecode() || fun->realm() != cx->realm()) {
+    return 0;
+  }
+  uint32_t index = fun->nonLazyScript()->externalTierWord();
+  const js::night::NightEnvDesc& env = RtEnv(cx);
+  return index < env.ctorAllocsLen / 4
+             ? LinMem<uint32_t>(env.ctorAllocsPtr)[index]
+             : 0;
+}
+
 // `SpreadCall`/`SpreadNew`: call/construct `callee` with the elements of the
 // packed array `arr` spread as actual arguments. `constructing` selects between
 // the two forms (and picks `newTarget` for the construct case). Wraps the
@@ -7021,6 +7039,28 @@ bool night_runtime_spread_call(JSContext* cx, uint32_t top, uint64_t calleeBits,
   JS::RootedValue thisv(cx, JS::Value::fromRawBits(thisvBits));
   JS::RootedValue arr(cx, JS::Value::fromRawBits(arrBits));
   JS::RootedValue newTarget(cx, JS::Value::fromRawBits(newTargetBits));
+#ifdef ENABLE_JS_NIGHTMONKEY
+  // An object with a layout, as in night_runtime_construct.
+  uint32_t alloc = constructing ? CtorAlloc(cx, newTarget) : 0;
+  if (alloc && js::IsConstructor(callee)) {
+    js::ArrayObject& args = arr.toObject().as<js::ArrayObject>();
+    uint32_t argc = args.length();
+    JS::RootedValueVector frame(cx);
+    if (argc <= js::ARGS_LENGTH_MAX && frame.reserve(argc + 3)) {
+      frame.infallibleAppend(callee);
+      frame.infallibleAppend(thisv);
+      for (uint32_t i = 0; i < argc; i++) {
+        frame.infallibleAppend(args.getDenseElement(i));
+      }
+      frame.infallibleAppend(newTarget);
+      return js::night::NightConstruct(cx, frame.begin(), argc, alloc & 0xffff,
+                                       alloc & ~0xffffu, LinMem<uint64_t>(top));
+    }
+    if (cx->isExceptionPending()) {
+      return false;
+    }
+  }
+#endif
   JS::RootedValue res(cx);
   JS::RootedScript script(cx, nullptr);
   jsbytecode op = jsbytecode(constructing ? JSOp::SpreadNew : JSOp::SpreadCall);
@@ -8633,14 +8673,20 @@ bool night_runtime_apply_fwd(JSContext* cx, uint32_t top, uint64_t applyFnBits,
 // Generic `new`. The frame at `sp` is `[callee, this_placeholder,
 // arg0.., newTarget]`. For a sized site (`nSlots` is the predicted fixed-slot
 // count) the engine half creates an empty `this` with enough fixed slots and
-// constructs on it directly (no CreateThis hook, no global state -- `N` flows
-// straight in); otherwise it is an ordinary construct. The result is written
-// to the out-slot at `top`.
+// constructs on it directly, without a CreateThis hook. Another site uses the
+// layout of newTarget's class. If that has none, it is an ordinary construct. The
+// result is written to the out-slot at `top`.
 bool night_runtime_construct(JSContext* cx, uint32_t top, uint32_t sp,
                              uint32_t argc, uint32_t nSlots,
                              uint32_t stampWord) {
   SetNightTop(cx, top);
 #ifdef ENABLE_JS_NIGHTMONKEY
+  if (nSlots == UINT32_MAX) {
+    if (uint32_t alloc = CtorAlloc(cx, LinMem<JS::Value>(sp)[2 + argc])) {
+      nSlots = alloc & 0xffff;
+      stampWord = alloc & ~0xffffu;
+    }
+  }
   return js::night::NightConstruct(cx, LinMem<void>(sp), argc, nSlots,
                                    stampWord, LinMem<uint64_t>(top));
 #else

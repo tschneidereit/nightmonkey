@@ -188,6 +188,9 @@ pub struct Solver<'a> {
     /// `field_cls_sites`, the advisory likely-class the loaded value
     /// carries until a use guards it.
     pub site_value_class: HashMap<Site, types::Agreed<types::ClassId>>,
+    /// The read sites whose value was a region in some evaluation, so that
+    /// `site_value_class` names the region.
+    pub site_value_region: rustc_hash::FxHashSet<Site>,
     /// Per-property-site raw receiver class labels (One classes, ClassAny,
     /// AnyOf region labels), find-at-emission so later unions never poison
     /// early evidence. Conflict once an AnyObject receiver shows up or the
@@ -373,6 +376,7 @@ impl<'a> Solver<'a> {
             site_recv_class: HashMap::default(),
             site_recv_unresolved: rustc_hash::FxHashSet::default(),
             site_value_class: HashMap::default(),
+            site_value_region: Default::default(),
             site_recv_labels: HashMap::default(),
             site_recv_ta: HashMap::default(),
             coll_callback_sites: HashMap::default(),

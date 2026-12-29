@@ -157,6 +157,8 @@ pub struct ObjectData {
     /// all fixed, non-dictionary -- the precondition for stamping the
     /// image object with a SLOTS-carrying layout word.
     pub slots_exact: bool,
+    /// The number of leading `properties` that this is true for.
+    pub exact_prefix: u32,
     pub script: Option<SourceObjectId>,
     /// For functions: the function's explicit name, used by declaration
     /// instantiation.

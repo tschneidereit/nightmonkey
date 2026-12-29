@@ -39,7 +39,8 @@ pub struct HeapObject {
     /// The object's JSClass address, re-checked against the live cell before
     /// the entry is trusted (a freed-and-reused address reads as opaque).
     pub clasp: u32,
-    /// 1 = Plain, 2 = Array, 3 = interpreted Function.
+    /// 1 = Plain, 2 = Array, 3 = interpreted Function. For bit 8 and the bits from
+    /// 16 on see `ObjectData::slots_exact` and `exact_prefix`.
     pub kind: u32,
     /// [[Prototype]], 0 for null or a primordial (which the reader models
     /// from `kind` instead).

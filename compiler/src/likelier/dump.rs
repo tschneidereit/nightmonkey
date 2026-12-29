@@ -185,10 +185,10 @@ pub fn dump_facts(facts: &LikelyFacts, path: &str) {
     for (&s, &n) in &facts.ctor_nslots {
         lines.push(format!("ctor_nslots {s} = {n}"));
     }
-    for (&lo, (fields, masks)) in &facts.group_tables {
+    for (&(lo, hi), (fields, masks)) in &facts.group_tables {
         let m: Vec<String> = masks.iter().map(|x| format!("{:#x}", x.bits())).collect();
         lines.push(format!(
-            "group_tables {lo} = {} / {}",
+            "group_tables {lo} {hi} = {} / {}",
             names(&facts.names, fields),
             m.join(",")
         ));
@@ -214,7 +214,7 @@ pub fn dump_facts(facts: &LikelyFacts, path: &str) {
                 .get(&lo)
                 .map(|c| c.fields.iter().map(|f| f.name).collect())
         } else {
-            facts.group_tables.get(&lo).map(|(t, _)| t.clone())
+            facts.group_tables.get(&(lo, hi)).map(|(t, _)| t.clone())
         };
         if let Some(row) = row {
             let kind = if lo == hi { "exact" } else { "range" };

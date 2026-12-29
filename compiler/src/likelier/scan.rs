@@ -79,6 +79,8 @@ pub(super) fn primary_events(ev: &[TEvent]) -> usize {
 pub enum TEvent {
     Write(NameId),
     Deleg(Pc),
+    /// A `super(...)` call.
+    Super(Pc),
     /// The call of a field initializer.
     Init(Pc),
     /// `this.m(...)` delegation (the two-phase construction channel);
@@ -90,6 +92,9 @@ pub enum TEvent {
     /// accessor.
     /// The slots of the properties after it aren't either.
     Opaque,
+    /// `Object.defineProperty(this, ...)`, `defineProperties` or `assign`. The
+    /// layout ends here, since it can't describe what they add.
+    End,
 }
 
 /// One `GetAliasedVar` site whose defining scope the scanner resolved
@@ -1030,6 +1035,14 @@ impl<'a, 'b> Scan<'a, 'b> {
         });
     }
 
+    /// Whether the function that constraint `con` reads adds properties to its first
+    /// argument, by its name.
+    fn adds_properties(&self, con: super::engine::ConId) -> bool {
+        let Constraint::Read { name, .. } = self.engine.cons[con.0 as usize] else { return false };
+        let name = self.names.get(name);
+        ["defineProperty", "defineProperties", "assign"].iter().any(|s| s.encode_utf16().eq(name.iter().copied()))
+    }
+
     fn call_op(&mut self, argc: u16, construct: bool) {
         // Call: [callee, this, args]; New: [callee, isCtor, args, newTarget].
         if construct {
@@ -1052,6 +1065,10 @@ impl<'a, 'b> Scan<'a, 'b> {
             if *name == self.names.intern_str("%CopyDataPropertiesUnfiltered") {
                 self.tables.spread_literals.insert(site);
             }
+        }
+        let on_this = arg_entries.first().is_some_and(|e| e.val == Val::Key(CKey::This));
+        if on_this && !construct && callee.read_con.is_some_and(|c| self.adds_properties(c)) {
+            self.record_this_event(TEvent::End);
         }
         if argc == 3 && !construct {
             if let Some(n) = arg_entries[1].str_const {
@@ -1313,7 +1330,7 @@ impl<'a, 'b> Scan<'a, 'b> {
         let target = self.key_of(&callee);
         let args: std::rc::Rc<[CKey]> = args.iter().map(|e| self.key_of(e)).collect();
         let pc = self.cur_pc;
-        self.record_this_event(TEvent::Deleg(pc));
+        self.record_this_event(TEvent::Super(pc));
         let ret = CKey::Var(self.fresh_var());
         self.con(Constraint::Apply {
             target,

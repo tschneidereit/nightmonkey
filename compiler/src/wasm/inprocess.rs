@@ -492,6 +492,7 @@ pub fn build_inprocess_batch(
         intrinsic_cells_size,
         ctor_nslots_base: _,
         ctor_nslots_size: _,
+        ctor_allocs: _,
     } = out;
 
     let strlit_blob = atoms.strlit_blob().to_vec();
@@ -556,6 +557,8 @@ pub fn build_inprocess_batch(
         accessorCachePtr: env.accessor_cache_base,
         methodCellsPtr: env.method_cells_base,
         methodCellsLen: env.method_cells_len,
+        ctorAllocsPtr: 0,
+        ctorAllocsLen: 0,
     };
 
     let mut header = [0u32; ENV_DESC_WORDS];

@@ -204,6 +204,32 @@ impl Heap {
     pub fn abs_class(&self, a: AbsId) -> Option<ClassId> {
         self[a].class
     }
+
+    /// The names that class `c` itself defines, with the scripted functions of each.
+    pub(super) fn class_methods(
+        &self,
+        engine: &super::engine::Engine,
+        c: ClassId,
+    ) -> Vec<(NameId, Vec<ScriptId>)> {
+        let abs = self[c].proto_abs;
+        let names = self.fields_of.get(&abs).into_iter().flatten();
+        names
+            .filter_map(|&name| {
+                // A read of an inherited name makes an empty cell.
+                let v = engine.ts(engine.lookup(CellKey::Field { abs, name })?);
+                (!v.is_empty()).then(|| (name, v.fns.scripted()))
+            })
+            .collect()
+    }
+
+    /// The constructor of the class whose prototype the prototype of `c` inherits
+    /// from.
+    pub(super) fn parent_ctor(&self, c: ClassId) -> Option<ScriptId> {
+        let ProtoLink::Abs(up) = self[self[c].proto_abs].proto else {
+            return None;
+        };
+        self[self[up].owner_class.or(self[up].proto_of)?].ctor
+    }
 }
 
 /// Abstractions and classes are stored in dense vectors keyed by their own
@@ -770,7 +796,7 @@ impl Solver<'_> {
     /// Get-or-mint the class named by `key`, homing `f`'s `this` to it and
     /// registering the concrete prototype object as a method-table source
     /// when the key names one.
-    fn class_for_key(&mut self, key: ClassKey, ctor: Option<ScriptId>, f: ScriptId) -> ClassId {
+    pub(super) fn class_for_key(&mut self, key: ClassKey, ctor: Option<ScriptId>, f: ScriptId) -> ClassId {
         if let Some(&c) = self.heap.class_ids.get(&key) {
             return c;
         }
@@ -819,7 +845,7 @@ impl Solver<'_> {
             let pcs: Vec<Pc> = evs
                 .iter()
                 .filter_map(|e| match e {
-                    TEvent::Deleg(pc) | TEvent::Init(pc) => Some(*pc),
+                    TEvent::Deleg(pc) | TEvent::Super(pc) | TEvent::Init(pc) => Some(*pc),
                     _ => None,
                 })
                 .collect();
@@ -2501,6 +2527,9 @@ impl Solver<'_> {
                 let _ = self.engine.join_ts(&mut t, out);
                 self.site_read_ts.insert(site, t);
             }
+            if matches!(out.obj, ObjType::AnyOf(_)) {
+                self.site_value_region.insert(site);
+            }
             // Value-class agreement: what CLASS of object this read
             // yields, when every evaluation agrees (AnyObject or a
             // class-less abstraction poisons, exactly as the receiver
@@ -3030,6 +3059,40 @@ mod tests {
                 FnId::script(ScriptId::new(801))
             ]
         );
+    }
+
+    /// A subclass's objects inherit the methods of the parent class that the
+    /// subclass doesn't override, and run an overridden one if the overriding one
+    /// uses `super`. The methods of a class without subclasses, and those of the
+    /// subclass, aren't inherited. A read of a name doesn't make a class define it.
+    #[test]
+    fn inherited_methods_leave_out_overridden_ones() {
+        let source = empty_source();
+        let gn = HashMap::default();
+        let opts = crate::options::Options::default();
+        let mut sv = Solver::new(&source, &gn, &opts, crate::ids::Names::default());
+        let [parent, child, other] = [600, 700, 800].map(ScriptId::new);
+        let [m, n, s] = ["m", "n", "s"].map(|s| sv.names.intern_str(s));
+        let methods = [(parent, m, 601), (parent, n, 602), (child, n, 702), (other, m, 801), (parent, s, 603), (child, s, 703)];
+        sv.tables.supers.bases.insert(ScriptId::new(703), SourceObjectId::new(1));
+        for (ctor, name, method) in methods {
+            let c = sv.class_for_fn(ctor);
+            let proto = sv.heap[c].proto_abs;
+            let cell = sv.field_cell(proto, name);
+            let ts = TypeSet::fn_one(FnId::script(ScriptId::new(method)));
+            sv.engine.raise(cell, &ts, (SEED, CTX0));
+        }
+        let c = sv.class_for_fn(child);
+        let proto = sv.heap[c].proto_abs;
+        sv.field_cell(proto, m);
+        let parents = HashMap::from_iter([(child, parent)]);
+        let inherited = |ctors: &[ScriptId]| {
+            let mut v: Vec<_> = sv.inherited_methods(ctors, &parents).iter().map(|(m, c)| (m.get(), c.value())).collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(inherited(&[parent, child, other]), [(601, Some(parent)), (603, Some(parent))]);
+        assert_eq!(inherited(&[parent, other]), []);
     }
 
     /// A method read that dead-ends before the prototype is installed

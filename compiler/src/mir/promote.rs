@@ -292,8 +292,10 @@ fn promote_one(
     let ty = match loc.kind {
         Kind::Env(_) => Type::VAL_TOP,
         Kind::Field(_) => match signature(&loc.load(), &[f.values[acc].ty], m) {
-            Ok(sig) => sig.results[0],
-            Err(_) => return false,
+            // The carried value is written back too. Layouts that predict different
+            // types for the field don't take each other's values.
+            Ok(sig) if signature(&loc.store(), &[f.values[acc].ty, sig.results[0]], m).is_ok() => sig.results[0],
+            _ => return false,
         },
     };
     // Ours: an access through the base whose types agree with the carried

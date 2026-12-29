@@ -34,6 +34,8 @@ pub mod stamp {
     pub const TYPES: u32 = super::mir::abi::CLASS_WORD_SHALLOW;
     /// The CLOSED bit (no own property outside the row).
     pub const CLOSED: u32 = super::mir::abi::CLASS_WORD_CLOSED;
+    /// The bit of an object with a property outside its row.
+    pub const ADV_INELIGIBLE: u32 = super::mir::abi::CLASS_WORD_ADV_INELIGIBLE;
     pub const SHAPE_OFFSET: u32 = super::mir::abi::SHAPE_OFFSET;
     pub const SHAPE_IMMUTABLE_FLAGS_OFFSET: u32 = super::mir::abi::SHAPE_IMMUTABLE_FLAGS_OFFSET;
     pub const SHAPE_FIXED_SLOTS_SHIFT: u32 = super::mir::abi::SHAPE_FIXED_SLOTS_SHIFT;
@@ -1641,7 +1643,7 @@ pub fn layout_env(
                     masks_of(LayoutKey::new(lo.get())),
                 )
             } else {
-                let (f, mk) = facts.group_tables.get(&lo)?;
+                let (f, mk) = facts.group_tables.get(&(lo, hi))?;
                 (f.clone(), mk.iter().copied().map(Claim::of_prims).collect())
             };
             Some((
@@ -1889,12 +1891,14 @@ pub struct TranslateOut {
     pub alloc_cells_size: usize,
     pub intrinsic_cells_base: usize,
     pub intrinsic_cells_size: usize,
-    /// Per-funcidx ctor full-layout slot counts (u32 each, 0 = unknown).
-    /// The production caller fills the content from the likelier's
-    /// `ctor_nslots` map via `sid_to_index`; in-process batches leave it
-    /// zero (sizing off, codegen identical).
+    /// What a generic construct allocates for each constructor, by its
+    /// funcref-table index (u32 each, 0 = unknown). The production caller fills
+    /// in `ctor_allocs`. In-process batches leave it zero.
     pub ctor_nslots_base: usize,
     pub ctor_nslots_size: usize,
+    /// Constructor with a layout -> the class word of a new object, with the
+    /// number of fixed slots in its low 16 bits.
+    pub ctor_allocs: HashMap<ScriptId, u32>,
 }
 
 /// Translate one script with the tiers `opts.pipeline` allows, in order,
@@ -2035,6 +2039,7 @@ pub fn translate_all(
         layout_field_types_in: &env.layout_field_types_tx,
         fused_gnames: &env.fused_gnames_tx,
     };
+    let ctor_allocs = mir::stamp::ctor_allocs(&tx_ctx);
     let mut tier_census = tier::TierCensus::default();
     // `--dump-tiers`: each script's function name, for reading censuses.
     let fn_names: HashMap<u32, String> = if opts.diagnostics.tiers || opts.diagnostics.viz.is_some() {
@@ -2572,6 +2577,7 @@ pub fn translate_all(
         intrinsic_cells_size,
         ctor_nslots_base,
         ctor_nslots_size,
+        ctor_allocs,
     })
 }
 

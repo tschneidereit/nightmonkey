@@ -454,7 +454,8 @@ impl Ctx<'_, '_> {
                 .collect();
             m.insert(k.get(), format!("{{{}}}", fields.join(", ")));
         }
-        for (&lo, (names, _)) in &self.facts.group_tables {
+        for range in super::sorted_keys(&self.facts.group_tables) {
+            let (lo, names) = (range.0, &self.facts.group_tables[&range].0);
             m.entry(lo.get()).or_insert_with(|| {
                 format!("group {{{}}}", names.iter().map(|&n| self.name(n)).collect::<Vec<_>>().join(", "))
             });

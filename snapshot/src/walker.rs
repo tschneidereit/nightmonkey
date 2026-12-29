@@ -83,6 +83,14 @@ pub fn walk(mem: &impl MemAccess, reg: &Registration) -> Result<WalkOutput> {
             w.source.global_object = Some(SourceObjectId::new(id));
         }
     }
+    // Objects that only opaque objects refer to.
+    let mut heap: Vec<u32> = reg.heap.keys().copied().collect();
+    heap.sort_unstable();
+    for obj in heap {
+        let kind_object = w.lay.get(Field::traceKindObject) as u8;
+        w.add(obj, kind_object)?;
+        w.drain()?;
+    }
     Ok(WalkOutput {
         source: w.source,
         root_ids,
@@ -142,6 +150,7 @@ impl<'a, M: MemAccess> Walker<'a, M> {
                 non_native: false,
                 kind: ObjectKind::Other,
                 slots_exact: false,
+                exact_prefix: 0,
                 script: None,
                 name: None,
                 proto: None,
@@ -261,10 +270,9 @@ impl<'a, M: MemAccess> Walker<'a, M> {
         let Some(entry) = self.heap_entry(addr, clasp) else {
             return Ok(false);
         };
-        self.source
-            .object_mut(SourceObjectId::new(id))
-            .as_object_mut()
-            .slots_exact = entry.kind & 0x100 != 0;
+        let data = self.source.object_mut(SourceObjectId::new(id)).as_object_mut();
+        data.slots_exact = entry.kind & 0x100 != 0;
+        data.exact_prefix = entry.kind >> 16;
         self.object_addr.insert(id, addr);
         let proto = entry.proto;
         let props: Vec<(u32, u64)> = entry.props.clone();

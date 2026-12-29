@@ -115,6 +115,18 @@ pub(crate) fn typed_alloc_word(ctx: &TranslateCtx<'_>, mono: Option<ScriptId>, s
     }
 }
 
+/// `TranslateOut::ctor_allocs`.
+pub(crate) fn ctor_allocs(ctx: &TranslateCtx<'_>) -> rustc_hash::FxHashMap<ScriptId, u32> {
+    let keyed = ctx.stamp_ctors_in.iter().filter(|(_, si)| si.layout_id < EARLY_KEY_MAX);
+    keyed
+        .map(|(&f, _)| {
+            let site = Site::new(f, crate::ids::Pc::new(0));
+            let nslots = construct_nslots(ctx, Some(f), site).min(16);
+            (f, typed_alloc_word(ctx, Some(f), site) | nslots)
+        })
+        .collect()
+}
+
 /// `ctor_stamp_keep_bits` for the MIR and baseline tiers (TYPES kept by
 /// `layout_types_bit`).
 pub(crate) fn typed_keep_bits(ctx: &TranslateCtx<'_>, si: &StampCtorIn) -> u32 {

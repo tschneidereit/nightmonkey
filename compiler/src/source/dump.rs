@@ -46,6 +46,7 @@ pub fn dump(source: &Source, root: SourceObjectId) -> String {
                 non_native,
                 kind,
                 slots_exact: _,
+                exact_prefix: _,
                 script,
                 name,
                 proto,

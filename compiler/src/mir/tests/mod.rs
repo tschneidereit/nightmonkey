@@ -872,6 +872,35 @@ b14(v37: i32):\n  v38 = box v37\n  return v38\n",
     assert_eq!(text.matches("load_slot").count(), 2, "{text}");
 }
 
+/// A loop that reads and writes field `x` of an object with one of two layouts, whose
+/// types for `x` are `a` and `b`, after optimizing.
+fn field_loop(a: &str, b: &str) -> String {
+    optimized(&format!(
+        "module {{\n  layout L3 = {{ x: val{{{a}}} }}\n  layout L4 = {{ x: val{{{b}}} }}\n}}\n\
+func @s1 (formals=1, locals=0, depths={{0:0}}) {{\n  root entry b0\n  loop b3 preheader=b2\n\
+b0(v0: obj{{Function(s1)}}, v1: val, v2: val):\n  guard.unbox.obj v2 -> ok b5(v20: obj), fail b9\n\
+b5(v20: obj):\n  guard.layout v20 L3..L4 types slots -> ok b2(v4: obj{{L3..L4 types slots}}), fail b9\n\
+b2(v4: obj{{L3..L4 types slots}}):\n  v30 = const.i32 0\n  v31 = const.i32 9\n  v32 = box v31\n  v33: val{{int32}} = weaken v32\n  jump b3(v30)\n\
+b3(v5: i32):\n  load_field v4 x -> ok_clean b4(v34: val{{int32,double}}), ok_dirty b9, err b10\n\
+b4(v34: val{{int32,double}}):\n  guard.unbox.i32 v34 -> ok b6(v35: i32), fail b9\n\
+b6(v35: i32):\n  store_field v4, v33 x -> ok_clean b7, ok_dirty b9, err b10\n\
+b7:\n  i32.add.ovf v5, v35 -> ok b8(v36: i32), fail b9\n\
+b8(v36: i32):\n  v37 = i32.cmp.lt v36, v31\n  br v37 -> then b3(v36), else b11\n\
+b11:\n  return v2\n\
+b9:\n  exit pc=0 this=v1 args=[v2] locals=[] rval=v1 stack=[]\n\
+b10:\n  exit.throw pc=0 this=v1 args=[v2] locals=[] rval=v1 stack=[]\n}}\n"
+    ))
+}
+
+#[test]
+fn loops_carry_fields_of_one_type() {
+    // One load before the loop, if the layouts agree on the field's type. A value of
+    // the one's type can't be written back to the other otherwise.
+    let loads_before_loop = |text: &str| text.find("load_slot").unwrap() < text.find("b3(").unwrap();
+    assert!(loads_before_loop(&field_loop("int32,double", "int32,double")));
+    assert!(!loads_before_loop(&field_loop("int32", "int32,double")));
+}
+
 #[test]
 fn length_of_a_field_hoists() {
     // `for (i = 0; i < this.arr.length; i++)`, with `this` proven before
