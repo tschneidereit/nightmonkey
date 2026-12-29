@@ -1507,14 +1507,15 @@ fn loop_scan(script: &Script) -> LoopScan {
         .0
 }
 
-/// Whether the script uses any closure op (`Lambda`/`GetAliasedVar`/
-/// `SetAliasedVar`), so it needs an environment head in the prologue.
+/// Whether the script has an op that makes a closure or uses its environment, so
+/// it needs an environment head in the prologue.
 pub(crate) fn uses_env_ops(script: &Script) -> bool {
     use JSOp::*;
     script.parser().opcodes().any(|op| {
         matches!(
             op,
             Lambda
+                | FunWithProto
                 | GetAliasedVar
                 | SetAliasedVar
                 | GetAliasedDebugVar

@@ -200,6 +200,8 @@ bool js::CompileInProcess(JSContext* cx, JS::Handle<JSScript*> script) {
     return true;
   }
 
+  // Compiled code has the addresses of scripts in it.
+  JS_SetGCParameter(cx, JSGC_COMPACTING_ENABLED, 0);
   if (!JS::NightRegisterRoot(cx, script, /* executedAtInit = */ false)) {
     return false;
   }

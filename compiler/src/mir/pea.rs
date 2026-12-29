@@ -635,7 +635,7 @@ fn pea_one(m: &Module, f: &mut Func, cfg: &Cfg, t: Inst, tried: &mut BTreeSet<In
     for (b, i, fv) in &mats_at {
         let pos = f.blocks[*b].insts.iter().position(|x| x == i).unwrap();
         let tail: Vec<Inst> = f.blocks[*b].insts.split_off(pos);
-        let frame = f.inst_frame[*i];
+        let frame = f.frame_before(*i);
         let (tb, mv, mt) = materialize(f, *b, fv, frame, true);
         // The rest of the block continues after the materialization.
         f.blocks[tb].insts.extend(tail.iter().copied());

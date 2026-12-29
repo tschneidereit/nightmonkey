@@ -443,7 +443,7 @@ fn promote_one(
             }
             let reads = may_read(f, i);
             if reads && d {
-                let frame = f.inst_frame[i];
+                let frame = f.frame_before(i);
                 let (wb, _) = f.add_inst(b, loc.store(), vec![base, cur], &[], vec![]);
                 f.blocks[b].insts.pop();
                 f.inst_frame[wb] = frame;

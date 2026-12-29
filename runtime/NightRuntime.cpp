@@ -785,7 +785,7 @@ static bool IsActiveGlobal(JSObject* obj) {
   if (!RtState(cx).cx) {
     return false;
   }
-  JSObject* global = JS::CurrentGlobalOrNull(RtState(cx).cx);
+  JSObject* global = js::night::NightData(cx).global;
   return global && js::ToWindowIfWindowProxy(obj) == global;
 }
 
@@ -1635,6 +1635,11 @@ bool night_runtime_install_env(JSContext* cx,
     fputs("night_runtime_install_env: no current global\n", stderr);
     return false;
   }
+  if (!js::night::NightData(cx).global.initialized()) {
+    js::night::NightData(cx).global.init(cx, global);
+  } else {
+    js::night::NightData(cx).global = global;
+  }
   // Pre-intern property keys now that we are in a realm.
   if (!BuildAtomIds(cx)) {
     ReportPending(cx);
@@ -2107,8 +2112,7 @@ bool night_runtime_install_env(JSContext* cx,
 
 // Resolve `recv` to the object whose property is accessed (boxing primitives;
 // null/undefined throws a TypeError, matching JS semantics).
-static JSObject* ReceiverObject(JSContext* cx, uint64_t recv) {
-  JS::RootedValue recvVal(cx, JS::Value::fromRawBits(recv));
+static JSObject* ReceiverObject(JSContext* cx, JS::HandleValue recvVal) {
   JS::RootedObject obj(cx);
   if (!JS_ValueToObject(cx, recvVal, &obj)) {
     return nullptr;
@@ -2122,9 +2126,8 @@ static JSObject* ReceiverObject(JSContext* cx, uint64_t recv) {
 }
 
 // Hot-path variant: builds the atom-name error string only on failure.
-static JSObject* ReceiverObjectAtom(JSContext* cx, uint64_t recv,
-                                    const char* prefix, uint32_t atomId) {
-  JS::RootedValue recvVal(cx, JS::Value::fromRawBits(recv));
+static JSObject* ReceiverObjectAtom(JSContext* cx, JS::HandleValue recvVal,
+                                    uint32_t atomId) {
   JS::RootedObject obj(cx);
   if (!JS_ValueToObject(cx, recvVal, &obj)) {
     return nullptr;
@@ -2156,10 +2159,8 @@ static inline void WriteNightOut(uint32_t top, uint64_t bits) {
 // semantics: the original (possibly primitive) receiver flows through, and a
 // refused write throws in strict mode / is silently ignored otherwise.
 static bool GenericSetWithStrict(JSContext* cx, JS::HandleObject obj,
-                                 JS::HandleId id, uint64_t val, uint64_t recv,
-                                 uint32_t strict) {
-  JS::RootedValue v(cx, JS::Value::fromRawBits(val));
-  JS::RootedValue receiver(cx, JS::Value::fromRawBits(recv));
+                                 JS::HandleId id, JS::HandleValue v,
+                                 JS::HandleValue receiver, uint32_t strict) {
   JS::ObjectOpResult result;
   if (!js::SetProperty(cx, obj, id, v, receiver, result)) {
     return false;
@@ -2355,7 +2356,9 @@ bool night_runtime_set_property(JSContext* cx, uint32_t top, uint64_t recv,
                         flags | 4);
   }
   JS::HandleId id = AtomIdChecked(cx, atomId);
-  JS::RootedObject obj(cx, ReceiverObject(cx, recv));
+  JS::RootedValue recvv(cx, JS::Value::fromRawBits(recv));
+  JS::RootedValue v(cx, JS::Value::fromRawBits(val));
+  JS::RootedObject obj(cx, ReceiverObject(cx, recvv));
   if (!obj) {
     return false;
   }
@@ -2368,8 +2371,8 @@ bool night_runtime_set_property(JSContext* cx, uint32_t top, uint64_t recv,
   {
     bool vouched = (flags & 2) ||
                    NightStoreConforms(cx, obj, atomId, JS::Value::fromRawBits(val));
-    AutoVouchedStore v(vouched && !activeGlobal && PlainStore(obj, id));
-    if (!GenericSetWithStrict(cx, obj, id, val, recv, strict)) {
+    AutoVouchedStore vouch(vouched && !activeGlobal && PlainStore(obj, id));
+    if (!GenericSetWithStrict(cx, obj, id, v, recvv, strict)) {
       return false;
     }
   }
@@ -2810,7 +2813,8 @@ uint32_t night_runtime_get_prop_ic_miss(JSContext* cx, uint32_t top,
   // string receiver, would send the caller down its dirty edge, killing the
   // facts it holds.
   const MissQuiet quiet(cx);
-  JS::RootedObject obj(cx, ReceiverObjectAtom(cx, recv, "ic-get ", atomId));
+  JS::RootedValue recvv(cx, JS::Value::fromRawBits(recv));
+  JS::RootedObject obj(cx, ReceiverObjectAtom(cx, recvv, atomId));
   if (!obj) {
     return kMissErr;
   }
@@ -2819,7 +2823,6 @@ uint32_t night_runtime_get_prop_ic_miss(JSContext* cx, uint32_t top,
 
   // Forward the ORIGINAL (possibly primitive) receiver: a scripted getter's
   // `this` must be the primitive, not its wrapper.
-  JS::RootedValue recvv(cx, JS::Value::fromRawBits(recv));
   JS::RootedValue res(cx);
   if (!JS_ForwardGetPropertyTo(cx, obj, id, recvv, &res)) {
     return kMissErr;
@@ -3279,8 +3282,10 @@ static uint32_t SetPropIcMiss(JSContext* cx, uint32_t top, uint64_t recv,
     MaybeBlowBindingFuseAtom(atomId, val);
     if (FindGnameFuse(cx, atomId)) {
       MaybeGnameFuseBlow(atomId, val);
-      JS::RootedObject gobj(cx, &JS::Value::fromRawBits(recv).toObject());
-      if (!GenericSetWithStrict(cx, gobj, id, val, recv, strict)) {
+      JS::RootedValue gobjv(cx, JS::Value::fromRawBits(recv));
+      JS::RootedValue v(cx, JS::Value::fromRawBits(val));
+      JS::RootedObject gobj(cx, &gobjv.toObject());
+      if (!GenericSetWithStrict(cx, gobj, id, v, gobjv, strict)) {
         return kMissErr;
       }
       MaybeGnameFuseArmAfterStore(cx, atomId, val);
@@ -3293,7 +3298,9 @@ static uint32_t SetPropIcMiss(JSContext* cx, uint32_t top, uint64_t recv,
   }
   const MissQuiet quiet(cx);
   bool populated = false;
-  JS::RootedObject obj(cx, ReceiverObjectAtom(cx, recv, "ic-set ", atomId));
+  JS::RootedValue recvv(cx, JS::Value::fromRawBits(recv));
+  JS::RootedValue v(cx, JS::Value::fromRawBits(val));
+  JS::RootedObject obj(cx, ReceiverObjectAtom(cx, recvv, atomId));
   if (!obj) {
     return kMissErr;
   }
@@ -3302,7 +3309,7 @@ static uint32_t SetPropIcMiss(JSContext* cx, uint32_t top, uint64_t recv,
   // constant-gname ObjectFuse arm depends on. Global-receiver sets stay on
   // the generic path (engine setters run the Watchtower hooks).
   if (IsActiveGlobal(obj)) {
-    return GenericSetWithStrict(cx, obj, id, val, recv, strict);
+    return GenericSetWithStrict(cx, obj, id, v, recvv, strict);
   }
   uint32_t shapeBefore = js::night::NightObjectShape(obj);
   uint32_t spanBefore = js::night::NightObjectSlotSpanIfShared(obj);
@@ -3310,8 +3317,8 @@ static uint32_t SetPropIcMiss(JSContext* cx, uint32_t top, uint64_t recv,
   // this one store, so it keeps TYPES too (`PlainStore`).
   bool plainWrite = vouched && PlainStore(obj, id);
   {
-    AutoVouchedStore v(plainWrite);
-    if (!GenericSetWithStrict(cx, obj, id, val, recv, strict)) {
+    AutoVouchedStore vouch(plainWrite);
+    if (!GenericSetWithStrict(cx, obj, id, v, recvv, strict)) {
       return kMissErr;
     }
   }
@@ -3383,7 +3390,7 @@ static uint32_t SetPropIcMiss(JSContext* cx, uint32_t top, uint64_t recv,
   // A store the engine served as a plain slot write or a cached add
   // transition (populate succeeded), with no GC and no stamp moved: the
   // caller's facts hold.
-  return populated && JS::Value::fromRawBits(recv).isObject() && quiet.still(cx)
+  return populated && recvv.isObject() && quiet.still(cx)
              ? kMissClean
              : kMissOk;
 }
@@ -3510,10 +3517,6 @@ static void RefreshBindingCells() {
     return;
   }
   size_t n = RtNames(cx).bindingKeys->size();
-  if (!cx || !JS::CurrentGlobalOrNull(cx)) {
-    ZeroRegion(RtState(cx).globalValsBase, n * 16);
-    return;
-  }
   for (size_t i = 0; i < n; i++) {
     uint32_t* cell = BindingFuseCell(cx, uint32_t(i));
     if (!(cell[2] & 1)) {
@@ -3797,14 +3800,18 @@ extern "C++" void js::night::NightClearCaches(JSContext* cx) {
 // An incremental collection runs JS between its slices -- so a row cached in
 // one slice, whose target a LATER slice relocates, would be read stale before
 // the cycle ends. Only a SHRINKING GC compacts (`GCRuntime::shouldCompact`),
-// so purging at the end of each of its slices closes that window exactly, and
-// every other GC keeps the cheaper begin/end pair. The shell installs a slice
-// callback of its own; chain it.
+// so its rows are purged at the end of each of its slices. So are any GC's once
+// marking has ended: a row filled while marking may name a shape that nothing
+// else does, since compiled adds replace a shape without a pre-barrier, and the
+// cell can be reused before the cycle ends. The shell installs its own slice
+// callback, which this one calls.
 static void NightGcSliceCallback(JSContext* cx, JS::GCProgress progress,
                                  const JS::GCDescription& desc) {
+  JS::Zone* zone = js::night::NightData(cx).zone();
   if (progress == JS::GC_CYCLE_BEGIN || progress == JS::GC_CYCLE_END ||
       (progress == JS::GC_SLICE_END &&
-       desc.options_ == JS::GCOptions::Shrink)) {
+       (desc.options_ == JS::GCOptions::Shrink || !zone ||
+        !zone->needsMarkingBarrier()))) {
     NightPurgeMovableCaches();
   }
   if (progress == JS::GC_CYCLE_END) {
@@ -3828,6 +3835,13 @@ static void NightNurseryEndCallback(JSContext* cx,
   if (progress != JS::GCNurseryProgress::GC_NURSERY_COLLECTION_END) {
     return;
   }
+#ifdef JS_GC_ZEAL
+  // A pre-barrier verification starts with this collection. Like a major GC, it
+  // needs rows whose shapes were marked since then.
+  if (reason == JS::GCReason::DISABLE_GENERATIONAL_GC) {
+    NightPurgeMovableCaches();
+  }
+#endif
   // Method/builtin cells arm at startup, when a lazily-materialized builtin
   // can still be nursery-born; the first minor GC moves it and would leave
   // the cell stale (sound but permanently missing). Re-write from the
@@ -3860,6 +3874,8 @@ static void NightNurseryEndCallback(JSContext* cx,
       }
     }
     memset(RtSetAdd(cx), 0, sizeof(SetAddRow) * kSetAddSize);
+    memset(js::night::NightData(cx).elemAdd, 0,
+           sizeof(js::night::NightData(cx).elemAdd));
     RtState(cx).transRowsHoldNursery = false;
   }
   if (!RtEnv(cx).gslotsPtr || !RtState(cx).globalValsBase || !RtNames(cx).bindingKeys) {
@@ -4178,17 +4194,17 @@ bool night_runtime_get_element(JSContext* cx, uint32_t top, uint64_t recv,
       }
     }
   }
-  JS::RootedObject obj(cx, ReceiverObject(cx, recv));
+  JS::RootedValue recvv(cx, JS::Value::fromRawBits(recv));
+  JS::RootedValue keyv(cx, JS::Value::fromRawBits(key));
+  JS::RootedObject obj(cx, ReceiverObject(cx, recvv));
   if (!obj) {
     return false;
   }
-  JS::RootedValue keyv(cx, JS::Value::fromRawBits(key));
   JS::RootedId id(cx);
   if (!JS_ValueToId(cx, keyv, &id)) {
     return false;
   }
   // Forward the ORIGINAL (possibly primitive) receiver (getter `this`).
-  JS::RootedValue recvv(cx, JS::Value::fromRawBits(recv));
   JS::RootedValue res(cx);
   if (!JS_ForwardGetPropertyTo(cx, obj, id, recvv, &res)) {
     return false;
@@ -4325,11 +4341,13 @@ bool night_runtime_set_element(JSContext* cx, uint32_t top, uint64_t recv,
       return true;
     }
   }
-  JS::RootedObject obj(cx, ReceiverObject(cx, recv));
+  JS::RootedValue recvv(cx, JS::Value::fromRawBits(recv));
+  JS::RootedValue keyv(cx, JS::Value::fromRawBits(key));
+  JS::RootedValue v(cx, JS::Value::fromRawBits(val));
+  JS::RootedObject obj(cx, ReceiverObject(cx, recvv));
   if (!obj) {
     return false;
   }
-  JS::RootedValue keyv(cx, JS::Value::fromRawBits(key));
   JS::RootedId id(cx);
   if (!JS_ValueToId(cx, keyv, &id)) {
     return false;
@@ -4342,7 +4360,7 @@ bool night_runtime_set_element(JSContext* cx, uint32_t top, uint64_t recv,
   }
   uint32_t shapeBefore = js::night::NightObjectShape(obj);
   uint32_t spanBefore = js::night::NightObjectSlotSpanIfShared(obj);
-  if (!GenericSetWithStrict(cx, obj, id, val, recv, strict)) {
+  if (!GenericSetWithStrict(cx, obj, id, v, recvv, strict)) {
     return false;
   }
   if (addKey && js::night::NightObjectShape(obj) != shapeBefore) {
@@ -5893,6 +5911,7 @@ bool night_runtime_enter_with(JSContext* cx, uint32_t top, uint64_t env,
   JS::Rooted<js::WithScope*> scope(
       cx, &s->getScope(s->code() + pcOffset)->as<js::WithScope>());
   JS::RootedValue v(cx, JS::Value::fromRawBits(val));
+  JS::RootedObject enclosing(cx, &JS::Value::fromRawBits(env).toObject());
   JS::RootedObject obj(cx);
   if (v.isObject()) {
     obj = &v.toObject();
@@ -5902,7 +5921,6 @@ bool night_runtime_enter_with(JSContext* cx, uint32_t top, uint64_t env,
       return false;
     }
   }
-  JS::RootedObject enclosing(cx, &JS::Value::fromRawBits(env).toObject());
   js::WithEnvironmentObject* withobj = js::WithEnvironmentObject::create(
       cx, obj, enclosing, scope, JS::SupportUnscopables::Yes);
   if (!withobj) {

@@ -75,6 +75,15 @@ impl Func {
             i => &self.inline_frames[i as usize - 1].shape,
         }
     }
+
+    /// The frame that is current before `i`. An `inline.enter` belongs to the
+    /// frame that it enters.
+    pub fn frame_before(&self, i: Inst) -> u32 {
+        match (self.insts[i].op.clone(), self.inst_frame[i]) {
+            (Opcode::InlineEnter, fr) => self.inline_frames[fr as usize - 1].parent,
+            (_, fr) => fr,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]

@@ -437,7 +437,9 @@ whose value is exactly one scripted function.
   MIR matches this with *retaining stores*: the builder puts
   `frame.store`s of the managed locals before each may-GC op
   (`retain_locals`), and the lowering emits one only where the op can GC
-  and the frame does not hold the value already.
+  and the frame does not hold the value already. Stores that weren't
+  emitted before their inline frame was left are dropped, since another
+  frame can be in its place.
 - **Limitation.** Retention is not exact across an exit at a pc where
   the local is dead: the exit leaves the frame slot as the last
   retaining store left it. Exact retention would need dead home slots
@@ -691,7 +693,9 @@ policy bounds the cost.
   (`InlineFrame::argc`).
 - **Stack layout.** Caller frame, rooting area, inline frames, then real
   calls' frames. An inline frame overlays the rooting slots that no
-  value live in its region has.
+  value live in its region has. Inline frames that aren't active at the
+  same time overlay each other. `check_frames` declines a function if an
+  instruction could overwrite a frame that is used later.
 - **What `inline.enter` writes** (`Fixed`). The GC scans the frame up to
   its top, below the fixed slots `K` never reads while MIR runs. A
   construct, or a callee reading its arguments object or new.target,
@@ -878,7 +882,9 @@ the helper. Those whose correctness rests on an invariant:
   Named adds use the site's row; `obj[atom] = v` uses a global table
   keyed by shape and atom (`elem_add_arm`).
 - *Stores* run the incremental pre-barrier and generational
-  post-barrier inline and call the runtime only when they fire.
+  post-barrier inline and call the runtime only when they fire. The
+  pre-barrier depends on the value replaced. It is left out only for a new slot
+  or if the field's claim admits no GC thing.
 - *Closure variables* (`env_slot`): an environment is non-extensible and
   made with as many fixed slots as fit, so a slot is fixed below
   `MAX_FIXED_SLOTS` and dynamic above.

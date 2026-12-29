@@ -22,6 +22,7 @@
 #include "gc/StoreBuffer-inl.h"  // js::gc::StoreBuffer::putWholeCell
 #include "js/Realm.h"        // JS::Realm::offsetOfActiveGlobal
 #include "runtime/NightRegionShape.h"  // Night_allocCellBytes, Night_constructCellBytes
+#include "runtime/NightRuntimeData.h"
 #include "vm/ArrayObject.h"
 #include "vm/EnvironmentObject.h"  // CallObject (the environment rows)
 #include "vm/JSContext.h"
@@ -331,6 +332,17 @@ static_assert(offsetof(NightConstructCell, proto2Shape) == 48,
 // Inline nursery allocation
 // ==========================================================================
 
+// Whether compiled code may allocate. As in the JIT, not while a GC zeal mode is
+// on, because the engine's allocator counts allocations to decide when to
+// collect.
+static bool CanAllocateInline() {
+#ifdef JS_GC_ZEAL
+  return *TlsContext.get()->runtime()->gc.addressOfZealModeBits() == 0;
+#else
+  return true;
+#endif
+}
+
 bool NightNurseryAddresses(JSContext* cx, uint32_t* posAddr,
                            uint32_t* endAddr) {
   Nursery& nursery = cx->nursery();
@@ -358,8 +370,9 @@ bool NightCheckRopeLayout(JSContext* cx) {
 
 bool NightNurseryStringAlloc(JSContext* cx, uint32_t* header,
                              uint32_t* countAddr) {
-  Zone* zone = cx->zone();
-  if (!cx->nursery().isEnabled() || !zone->allocNurseryStrings()) {
+  Zone* zone = NightData(cx).zone();
+  if (!zone || !CanAllocateInline() || !cx->nursery().isEnabled() ||
+      !zone->allocNurseryStrings()) {
     return false;
   }
   gc::AllocSite* site = zone->unknownAllocSite(JS::TraceKind::String);
@@ -394,7 +407,8 @@ struct RawObjectWords {
 // dynamic slots/elements qualifies: the inline path does no slot init and no
 // malloc, so anything else it could not reproduce.
 bool NightFillAllocCellObject(NightAllocCell* cell, JSObject* obj) {
-  if (!cell || !gc::IsInsideNursery(obj) || !obj->is<PlainObject>()) {
+  if (!cell || !CanAllocateInline() || !gc::IsInsideNursery(obj) ||
+      !obj->is<PlainObject>()) {
     return false;
   }
   NativeObject* nobj = &obj->as<NativeObject>();
@@ -418,7 +432,8 @@ bool NightFillAllocCellObject(NightAllocCell* cell, JSObject* obj) {
 // Only a nursery clone of a tenured canonical function with only fixed slots
 // qualifies: the inline path copies the canonical function's words.
 bool NightFillLambdaCell(NightLambdaCell* cell, JSObject* clone) {
-  if (!cell || !gc::IsInsideNursery(clone) || !clone->is<JSFunction>()) {
+  if (!cell || !CanAllocateInline() || !gc::IsInsideNursery(clone) ||
+      !clone->is<JSFunction>()) {
     return false;
   }
   NativeObject* nobj = &clone->as<NativeObject>();
@@ -438,7 +453,8 @@ bool NightFillLambdaCell(NightLambdaCell* cell, JSObject* clone) {
 
 // Only a nursery CallObject with only fixed slots qualifies.
 bool NightFillEnvCell(NightEnvCell* cell, JSObject* callobj) {
-  if (!cell || !gc::IsInsideNursery(callobj) || !callobj->is<CallObject>()) {
+  if (!cell || !CanAllocateInline() || !gc::IsInsideNursery(callobj) ||
+      !callobj->is<CallObject>()) {
     return false;
   }
   // The replay writes the enclosing environment to fixed slot 0 and the

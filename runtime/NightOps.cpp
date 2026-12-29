@@ -28,6 +28,7 @@
 #include "js/friend/ErrorMessages.h"  // js::GetErrorMessage, JSMSG_*
 #include "js/Id.h"                    // jsid / JS::PropertyKey
 #include "runtime/NightRegistration.h"
+#include "runtime/NightRuntimeData.h"
 #include "vm/ArgumentsObject.h"
 #include "vm/BigIntType.h"
 #include "vm/BytecodeUtil.h"  // JSDVG_SEARCH_STACK, JSDVG_IGNORE_STACK
@@ -221,7 +222,11 @@ size_t* NightEmulatesUndefinedFuseWord(JSContext* cx) {
 // values only move under a compacting major GC, which zeroes the cache region).
 bool NightTryBindingValue(JSContext* cx, JS::PropertyKey id, uint64_t* valOut,
                           bool* nurseryOut) {
-  GlobalObject* global = cx->global();
+  JSObject* compiled = NightData(cx).global;
+  if (!compiled) {
+    return false;
+  }
+  GlobalObject* global = &compiled->as<GlobalObject>();
   mozilla::Maybe<PropertyInfo> prop = global->lookupPure(id);
   if (prop.isNothing() || !prop->isDataProperty() || !prop->hasSlot()) {
     return false;
@@ -268,6 +273,13 @@ bool NightArgumentsEnv(JSContext* cx, uint64_t calleeBits,
   RootedFunction callee(
       cx, &JS::Value::fromRawBits(calleeBits).toObject().as<JSFunction>());
   RootedObject scopeChain(cx, &JS::Value::fromRawBits(envBits).toObject());
+  // The environment may be that of an inner scope. The object refers to the
+  // function's own call object, if it has one.
+  if (callee->needsCallObject()) {
+    while (!scopeChain->is<CallObject>()) {
+      scopeChain = &scopeChain->as<EnvironmentObject>().enclosingEnvironment();
+    }
+  }
   ArgumentsObject* obj = ArgumentsObject::createFromValueArray(
       cx, HandleValueArray::fromMarkedLocation(argc, args), callee, scopeChain,
       argc);

@@ -425,6 +425,8 @@ JS_PUBLIC_API bool JS::NightActivate(JSContext* cx) {
   if (gNightRegistration.flags & NightFlagToplevelExecutedAtInit) {
     night_runtime_arm_gname_fuses_from_live(cx);
   }
+  // Compiled code has the addresses of scripts in it.
+  JS_SetGCParameter(cx, JSGC_COMPACTING_ENABLED, 0);
   gNightActivated = true;
   return true;
 }

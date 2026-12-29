@@ -494,7 +494,7 @@ pub(crate) fn splice(
             args: operands[..2 + nformals].iter().map(|&v| EdgeArg::Value(v)).collect(),
         }],
     );
-    f.inst_frame[jump] = parent;
+    f.inst_frame[jump] = base;
     Ok(())
 }
 

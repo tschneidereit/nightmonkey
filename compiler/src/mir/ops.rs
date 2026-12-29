@@ -1329,6 +1329,15 @@ pub fn slot_of(o: &ObjInfo, name: AtomId, m: &Module) -> Option<u32> {
     slot.map(|s| u32::try_from(s).unwrap())
 }
 
+/// Whether the claims of a receiver of type `o` prove that field `name` holds
+/// no value outside `free`, the tags of values that are not GC things.
+pub fn field_is_gc_free(o: &ObjInfo, name: AtomId, m: &Module, free: TagSet) -> bool {
+    o.layout.is_some_and(|c| c.types)
+        && field_claims(o, name, m, "field").is_ok_and(|(_, claims)| {
+            claims.iter().all(|t| matches!(t, Type::Val(s) if s.tags.subset_of(free)))
+        })
+}
+
 fn math_result(_f: MathFn) -> Type {
     Type::F64_TOP
 }

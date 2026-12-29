@@ -571,6 +571,9 @@ struct Lower<'a> {
     /// The inline frame the current block's `inline.enter` entered, if any:
     /// the retaining stores pending at its terminator are for that callee.
     block_enters: Option<u32>,
+    /// Per block, the frames that it or a later block uses before entering them
+    /// (`check_frames`).
+    used_frames: BTreeMap<mir::Block, BTreeSet<u32>>,
     /// Retaining stores handed to a block's sole predecessor's successor:
     /// still pending on entry, written at its first GC point (`root`).
     carried_retain: BTreeMap<mir::Block, Vec<((u32, u32), mir::Value)>>,
@@ -803,6 +806,7 @@ pub fn lower<'a>(
         cur_inst: None,
         frame_gc: None,
         block_enters: None,
+        used_frames: BTreeMap::new(),
         carried_retain: BTreeMap::new(),
         exit_hubs: BTreeMap::new(),
         inline_hubs: BTreeMap::new(),
@@ -1433,6 +1437,7 @@ impl<'a> Lower<'a> {
                 self.preds.entry(s).or_default().push(b);
             }
         }
+        self.check_frames(&order)?;
         self.homes(&reach, &order);
         self.frame_end[0] = self.root_base + 8 * self.nslots;
         self.frame_top[0] = self.frame_end[0];
@@ -1492,6 +1497,12 @@ impl<'a> Lower<'a> {
                 self.cur_inst = Some(inst);
                 if matches!(f.insts[inst].op, Opcode::InlineEnter) {
                     self.block_enters = Some(f.inst_frame[inst]);
+                }
+                self.cur_frame = f.inst_frame[inst];
+                if !self.pending_retain.is_empty() {
+                    // Another frame can be in the place of one that was left.
+                    let active = self.frame_chain(self.cur_frame);
+                    self.pending_retain.retain(|((fid, _), _)| active.contains(fid));
                 }
                 // Retaining stores still pending at a terminator that
                 // cannot GC (an inlined call's entry): the GC points are
@@ -2638,9 +2649,12 @@ impl<'a> Lower<'a> {
     /// inline frame's region, those below the frame (`inline_k`), which
     /// overlays the rest; elsewhere all of them.
     fn block_slots(&self, b: mir::Block) -> u32 {
-        match self.f.blocks[b].insts.first().map(|&i| self.f.inst_frame[i]) {
-            Some(fr) if fr != 0 => self.inline_k[self.outer_frame(fr) as usize],
-            _ => self.nslots,
+        // An instruction that a pass put first can belong to an outer frame.
+        let used = self.used_frames.get(&b).into_iter().flatten().copied();
+        let first = self.f.blocks[b].insts.first().map(|&i| self.f.inst_frame[i]);
+        match used.chain(first).find(|&fr| fr != 0) {
+            Some(fr) => self.inline_k[self.outer_frame(fr) as usize],
+            None => self.nslots,
         }
     }
 
@@ -2835,14 +2849,77 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// The frames active at an instruction of frame `fid`: itself and those it is
+    /// inlined into.
+    fn frame_chain(&self, mut fid: u32) -> Vec<u32> {
+        let mut chain = vec![fid];
+        while fid != 0 {
+            fid = self.f.inline_frames[fid as usize - 1].parent;
+            chain.push(fid);
+        }
+        chain
+    }
+
+    /// Check that no instruction can overwrite an inline frame that is still used.
+    /// Frames that aren't active at the same time share their place, and a call from
+    /// a frame overwrites what is above it. So all frames used after an instruction
+    /// before they are entered again must be active in it.
+    fn check_frames(&mut self, order: &[mir::Block]) -> R<()> {
+        let f = self.f;
+        if f.inline_frames.is_empty() {
+            return Ok(());
+        }
+        let uses = |i: mir::Inst| {
+            use Opcode::*;
+            self.may_gc(i)
+                || matches!(
+                    f.insts[i].op,
+                    InlineEnter | FrameStore(_) | EnvCurrent | EnvSet | EnvPop | ActualArg | ActualArgOr(_) | FrameCallee | FrameNewTarget
+                )
+        };
+        let mut used: BTreeMap<mir::Block, BTreeSet<u32>> = BTreeMap::new();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in order.iter().rev() {
+                let mut live: BTreeSet<u32> = f.succs(b).iter().filter_map(|s| used.get(s)).flatten().copied().collect();
+                let insts = &f.blocks[b].insts;
+                for &i in insts.iter().rev().filter(|&&i| uses(i)) {
+                    let chain = self.frame_chain(f.inst_frame[i]);
+                    if let Some(fr) = live.iter().find(|fr| !chain.contains(fr)) {
+                        return Err(format!("lowering: {i} in frame {} while frame {fr} is used", f.inst_frame[i]));
+                    }
+                    let enters = f.insts[i].op == Opcode::InlineEnter;
+                    live = chain.into_iter().skip(usize::from(enters)).collect();
+                }
+                if used.get(&b) != Some(&live) {
+                    used.insert(b, live);
+                    changed = true;
+                }
+            }
+        }
+        if let Some(r) = f.roots.iter().find(|r| used.get(&r.block).is_some_and(|u| u.iter().any(|&fr| fr != 0))) {
+            return Err(format!("lowering: {} uses an inline frame that wasn't entered", r.block));
+        }
+        self.used_frames = used;
+        Ok(())
+    }
+
     /// Write the pending retaining stores (the locals' values, into the
     /// frame the GC sees: a value stays alive while its local holds it, as
     /// in baseline), but not where both it and what the frame slot holds
     /// are rooted anyway, in `live` (so in their home slots). Returns the
     /// stores made.
     fn flush_retain(&mut self, live: Option<&[mir::Value]>) -> R<u32> {
+        if self.pending_retain.is_empty() {
+            return Ok(0);
+        }
         let mut stores = 0;
+        let active = self.frame_chain(self.cur_frame);
         for (key, v) in self.pending_retain.clone() {
+            if !active.contains(&key.0) {
+                return Err(format!("lowering: a store into frame {}, which was left", key.0));
+            }
             if self.framed.get(&key) == Some(&v) {
                 continue;
             }
@@ -3807,7 +3884,7 @@ impl<'a> Lower<'a> {
                 // (no MIR fact rests on it; the epoch bump tells callers').
                 let num = matches!(self.ty(d.args[2]), MType::Val(s) if s.tags.subset_of(TagSet::NUMBER));
                 let slow = self.body.add_block();
-                let (obj, elements, idx, addr, _) = self.dense_slot(a[0], a[1], slow);
+                let (obj, elements, idx, addr, old) = self.dense_slot(a[0], a[1], slow);
                 let back = self.i32c(ELEMENTS_FLAGS_BACK);
                 let header = self.bin(Operator::I32Sub, elements, back, Type::I32);
                 let flags = self.load_i32(header, 0);
@@ -3815,9 +3892,7 @@ impl<'a> Lower<'a> {
                 let frozen = self.bin(Operator::I32And, flags, fz, Type::I32);
                 let good = self.un(Operator::I32Eqz, frozen, Type::I32);
                 self.check(good, slow);
-                if !num {
-                    self.pre_barrier(addr, 0);
-                }
+                self.pre_barrier_of(old, num);
                 self.store_i64(addr, 0, a[2]);
                 if !num {
                     let f = self.h.post_write_barrier_elem;
@@ -4042,7 +4117,7 @@ impl<'a> Lower<'a> {
                 // `fail`.
                 let num = matches!(self.ty(d.args[2]), MType::Val(s) if s.tags.subset_of(TagSet::NUMBER));
                 let fail = self.body.add_block();
-                let (addr, _) = self.elem_addr(a[0], a[1], fail, true);
+                let (addr, old) = self.elem_addr(a[0], a[1], fail, true);
                 let elements = self.load_i32(a[0], OBJ_ELEMENTS_OFFSET);
                 let back = self.i32c(ELEMENTS_FLAGS_BACK);
                 let header = self.bin(Operator::I32Sub, elements, back, Type::I32);
@@ -4051,9 +4126,7 @@ impl<'a> Lower<'a> {
                 let frozen = self.bin(Operator::I32And, flags, fz, Type::I32);
                 let thawed = self.un(Operator::I32Eqz, frozen, Type::I32);
                 self.check(thawed, fail);
-                if !num {
-                    self.pre_barrier(addr, 0);
-                }
+                self.pre_barrier_of(old.unwrap(), num);
                 self.store_i64(addr, 0, a[2]);
                 if !num {
                     let f = self.h.post_write_barrier_elem;
@@ -5078,7 +5151,7 @@ impl<'a> Lower<'a> {
                 let o = t.obj_info().ok_or("lowering: store_slot of a non-object")?;
                 let slot = mir::ops::slot_of(o, name, self.mm).ok_or("lowering: store_slot without a proven slot")?;
                 let off = FIXED_SLOTS_BASE + 8 * slot;
-                if !num {
+                if !mir::ops::field_is_gc_free(o, name, self.mm, GC_FREE_TAGS) {
                     self.pre_barrier(a[0], off);
                 }
                 self.store_i64(a[0], off, a[1]);
@@ -6853,8 +6926,8 @@ impl<'a> Lower<'a> {
     /// by name, is still of its claim's type. A store keeps TYPES only with
     /// a value of the field's predicted type (`store_types`); at a known
     /// slot another demotes the word inline (the store choke: the bits
-    /// cleared, the epoch bumped) and takes `ok_dirty`. GC barriers unless
-    /// the value is a number.
+    /// cleared, the epoch bumped) and takes `ok_dirty`. The post-barrier
+    /// depends on the value stored, the pre-barrier on the one it replaces.
     fn field_op(
         &mut self,
         inst: mir::Inst,
@@ -6892,6 +6965,7 @@ impl<'a> Lower<'a> {
             return Ok(());
         };
         let num = matches!(self.ty(self.f.insts[inst].args[1]), MType::Val(s) if s.tags.subset_of(TagSet::NUMBER));
+        let gc_free = recv_ty.obj_info().is_some_and(|o| mir::ops::field_is_gc_free(o, name, self.mm, GC_FREE_TAGS));
         let demote = self.body.add_block();
         self.store_types(inst, obj, None, v, demote);
         for dirty in [false, true] {
@@ -6900,7 +6974,7 @@ impl<'a> Lower<'a> {
                 let w = self.load_i32(obj, OBJ_CLASS_IDX_OFFSET);
                 self.clear_bits(obj, w, CLASS_WORD_SHALLOW);
             }
-            if !num {
+            if !gc_free {
                 self.pre_barrier(obj, off);
             }
             self.store_i64(obj, off, v);
@@ -6918,15 +6992,39 @@ impl<'a> Lower<'a> {
     /// The incremental pre-write barrier on the slot at `obj + off`: while
     /// the zone is marking, mark the value about to be overwritten.
     fn pre_barrier(&mut self, addr: Value, off: u32) {
-        let zone = self.load_i32(self.cx, JSCONTEXT_ZONE_OFFSET);
-        let flag = self.load_i32(zone, ZONE_NEEDS_BARRIER_OFFSET);
         let (marking, cont) = (self.body.add_block(), self.body.add_block());
-        self.cond_br(flag, Self::to(marking), Self::to(cont));
+        self.br_if_marking(marking, cont);
         self.cur = marking;
         let old = self.load_i64(addr, off);
         self.call(self.h.pre_write_barrier, &[old], &[]);
         self.terminate(Terminator::Br { target: Self::to(cont) });
         self.cur = cont;
+    }
+
+    /// `pre_barrier` for a loaded value `old`. If `likely_number`, its tag is
+    /// tested first.
+    fn pre_barrier_of(&mut self, old: Value, likely_number: bool) {
+        let (marking, cont) = (self.body.add_block(), self.body.add_block());
+        if likely_number {
+            let gc_thing = self.body.add_block();
+            let tag = self.tag_of(old);
+            let min = self.i32c(VAL_GCTHING_TAG_MIN);
+            let is_gc = self.bin(Operator::I32GeU, tag, min, Type::I32);
+            self.cond_br(is_gc, Self::to(gc_thing), Self::to(cont));
+            self.cur = gc_thing;
+        }
+        self.br_if_marking(marking, cont);
+        self.cur = marking;
+        self.call(self.h.pre_write_barrier, &[old], &[]);
+        self.terminate(Terminator::Br { target: Self::to(cont) });
+        self.cur = cont;
+    }
+
+    /// Branch to `marking` if the zone needs pre-barriers, else to `other`.
+    fn br_if_marking(&mut self, marking: Block, other: Block) {
+        let zone = self.load_i32(self.cx, JSCONTEXT_ZONE_OFFSET);
+        let flag = self.load_i32(zone, ZONE_NEEDS_BARRIER_OFFSET);
+        self.cond_br(flag, Self::to(marking), Self::to(other));
     }
 
     /// The generational post-write barrier for storing boxed `v` into slot
@@ -7117,9 +7215,7 @@ impl<'a> Lower<'a> {
         let slots = self.load_i32(obj, NATIVE_SLOTS_OFFSET);
         let base = self.op(Operator::Select, &[slots, obj, dynamic], Some(Type::I32));
         let addr = self.bin(Operator::I32Add, base, off, Type::I32);
-        if !num {
-            self.pre_barrier(addr, 0);
-        }
+        self.pre_barrier(addr, 0);
         self.store_i64(addr, 0, val);
         if !num {
             self.post_barrier(self.h.post_write_barrier, obj, abs, val);

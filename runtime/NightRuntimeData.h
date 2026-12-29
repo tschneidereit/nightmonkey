@@ -78,6 +78,14 @@ struct NightRuntimeData {
 
   NightRegexLeafBlock regexLeaf = {};
 
+  // The global that the compiled code runs in. GC callbacks and hooks need it,
+  // since they may run in another realm or in none. Null once the runtime is
+  // being destroyed, like `zone()`.
+  JS::PersistentRooted<JSObject*> global;
+  JS::Zone* zone() const {
+    return global ? JS::GetObjectZone(global) : nullptr;
+  }
+
   // The arrays through which `MapIteratorObject::next` and
   // `SetIteratorObject::next` return an entry, once made.
   JS::PersistentRooted<JSObject*> mapEntry;

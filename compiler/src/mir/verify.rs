@@ -902,6 +902,71 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// A GC scans the current frame and those it is inlined into. So no other
+    /// inline frame may be read by a later op, unless it is entered first.
+    fn inline_frames(&mut self) {
+        let f = self.f;
+        if f.inline_frames.is_empty() {
+            return;
+        }
+        let gcs = |i: Inst| {
+            let op = &f.insts[i].op;
+            matches!(op, Opcode::InitField(_) | Opcode::StoreElem(true))
+                || op.roles().iter().any(|r| matches!(r, SuccRole::Err | SuccRole::OkDirty))
+        };
+        let encloses = |outer: u32, mut fr: u32| {
+            while fr != 0 && fr != outer {
+                fr = f.inline_frames[fr as usize - 1].parent;
+            }
+            fr == outer
+        };
+        let transfer = |b: Block, live_in: &BTreeMap<Block, BTreeSet<u32>>, errors: Option<&mut Vec<VerifyError>>| {
+            let mut live: BTreeSet<u32> = f.succs(b).iter().filter_map(|s| live_in.get(s)).flatten().copied().collect();
+            let mut found = vec![];
+            for &i in f.blocks[b].insts.iter().rev() {
+                let fr = f.inst_frame[i];
+                if f.insts[i].op == Opcode::InlineEnter {
+                    live.remove(&fr);
+                    continue;
+                }
+                if !gcs(i) {
+                    continue;
+                }
+                if let Some(l) = live.iter().find(|&&l| !encloses(l, fr)) {
+                    let msg = format!("{} may GC in frame {fr}, while frame {l} is in use", mnemonic(&f.insts[i].op));
+                    found.push(VerifyError { check: Check::Boundary, block: Some(b), msg });
+                }
+                if fr != 0 {
+                    live.insert(fr);
+                }
+            }
+            if let Some(e) = errors {
+                e.extend(found);
+            }
+            live
+        };
+        let mut live_in: BTreeMap<Block, BTreeSet<u32>> = BTreeMap::new();
+        loop {
+            let mut changed = false;
+            for &b in self.rpo.iter().rev() {
+                let live = transfer(b, &live_in, None);
+                changed |= live_in.insert(b, live.clone()).is_none_or(|old| old != live);
+            }
+            if !changed {
+                break;
+            }
+        }
+        for &b in &self.rpo {
+            transfer(b, &live_in, Some(&mut self.errors));
+        }
+        for r in &f.roots {
+            if let Some(l) = live_in.get(&r.block).and_then(|l| l.first()) {
+                let msg = format!("frame {l} is in use at a root");
+                self.errors.push(VerifyError { check: Check::Boundary, block: Some(r.block), msg });
+            }
+        }
+    }
+
     // --- 8. boundary ------------------------------------------------------------
 
     fn boundary(&mut self) {
@@ -1052,6 +1117,7 @@ pub fn verify(m: &Module, f: &Func) -> Result<(), Vec<VerifyError>> {
         v.types();
         v.liveness();
         v.fences();
+        v.inline_frames();
         v.boundary();
     }
     if v.errors.is_empty() {
