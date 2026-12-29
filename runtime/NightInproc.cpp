@@ -94,16 +94,6 @@ static bool InstallAndArm(JSContext* cx, const uint8_t* desc, uint32_t descLen,
   }
   uint32_t descBase = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(desc));
 
-  // String-literal payload: copy into its reserved region before any
-  // compiled code runs (bodies read literals at absolute addresses).
-  uint32_t strlitOff = word(2);
-  uint32_t strlitLen = word(3);
-  uint32_t strlitAddr = word(4);
-  if (strlitAddr && strlitLen) {
-    memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(strlitAddr)),
-           desc + strlitOff, strlitLen);
-  }
-
   night::NightEnvDesc env;
 #define NIGHT_INPROC_REGION_WORD(name, kind)                                  \
   env.name =                                                                  \

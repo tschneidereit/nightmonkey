@@ -60,6 +60,9 @@ namespace night {
   _(accessorCachePtr, Addr)  \
   _(methodCellsPtr, Addr)    \
   _(methodCellsLen, Len)     \
+  _(profilePtr, Table)       \
+  _(profileLen, Len)         \
+  _(countersPtr, Addr)       \
   _(ctorAllocsPtr, Addr)     \
   _(ctorAllocsLen, Len)
 
@@ -85,13 +88,9 @@ struct NightEnvDesc {
 // `NightEnvDescHeaderWords` little-endian u32 words,
 //   0 abiVersion   -- NightAotAbiVersion
 //   1 regionCount  -- NightEnvRegionCount
-//   2 strlitOff    -- byte offset of the string-literal blob in this buffer
-//   3 strlitLen    -- its length (0 = none)
-//   4 strlitAddr   -- absolute address to copy it to (0 = none)
 // then `regionCount` words in NIGHT_ENV_REGIONS order, then the serialized
-// tables the Table words point into. The strlit words have no NightEnvDesc
-// field: the blob is consumed by the reader itself, not by install_env.
-static constexpr uint32_t NightEnvDescHeaderWords = 5;
+// tables the Table words point into.
+static constexpr uint32_t NightEnvDescHeaderWords = 2;
 
 // Interpret one in-process region word: a Table word is a byte offset into
 // the env_desc buffer at `descBase`, every other kind is already what it

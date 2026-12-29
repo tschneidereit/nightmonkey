@@ -875,12 +875,10 @@ pub struct AtomTable {
     /// helper). Base known post-translation; sites bake placeholder consts
     /// mod.rs patches (`construct_cell_patches`).
     construct_cell_count: DenseCounter,
-    /// Latin1 bytes of the string literals the inline JSOp::String path
-    /// copies from (one padded entry per distinct eligible atom; thin
-    /// entries padded to 8 bytes, fat to 24, so the copy can use whole-word
-    /// loads). Embedded as a data segment; sites bake placeholder consts
-    /// mod.rs patches with the blob base (`strlit_patches`).
-    strlit_blob: Vec<u8>,
+    /// Running count of the profile's block counters (`counter_patches`).
+    counter_count: DenseCounter,
+    /// Which block each counter is for.
+    pub profile: crate::profile::Table,
     /// Per-intrinsic value cells (8-byte rows holding the boxed Value bits;
     /// 0 == unresolved), deduped by atom -- every GetIntrinsic site of the
     /// same name shares one cell. Base known post-translation; sites bake
@@ -910,7 +908,8 @@ impl AtomTable {
             alloc_cell_count: DenseCounter::default(),
             iof_cell_count: DenseCounter::default(),
             construct_cell_count: DenseCounter::default(),
-            strlit_blob: Vec::new(),
+            counter_count: DenseCounter::default(),
+            profile: Default::default(),
             intrinsic_cells: HashMap::default(),
         }
     }
@@ -1025,11 +1024,19 @@ impl AtomTable {
         u32::try_from(self.intrinsic_cells.len()).unwrap()
     }
 
-    /// The accumulated Latin1 literal blob (a data segment in the merge).
-    pub fn strlit_blob(&self) -> &[u8] {
-        &self.strlit_blob
+    /// Claim the next block counter.
+    pub(crate) fn next_counter(&mut self) -> u32 {
+        self.counter_count.next()
+    }
+
+    /// The size of the region of the block counters.
+    pub fn counters_size(&self) -> usize {
+        self.counter_count.count() as usize * COUNTER_BYTES as usize
     }
 }
+
+/// The size of a block counter, an i64.
+pub const COUNTER_BYTES: u32 = 8;
 
 /// Callee value-cell row size and field offsets (must match NightRuntime.cpp's
 /// zeroing region math): `[callee_bits i64 @0][funcidx u32 @8][script u32 @12]`.
@@ -1425,10 +1432,10 @@ pub enum Outcome {
         /// mod.rs patches each const to `construct_cells_base +
         /// CONSTRUCT_CELL_BYTES * row` (row `idx + 1`).
         construct_cell_patches: Vec<(Value, u32)>,
-        /// String-literal blob address placeholders: `(addr I32Const,
-        /// blob offset)`; mod.rs patches each const to `strlit_blob_base +
-        /// offset` once the blob segment is placed.
-        strlit_patches: Vec<(Value, u32)>,
+        /// Block counter address placeholders: `(addr I32Const, index)`. The
+        /// callers of `translate_all` patch each const to the counters' base
+        /// plus `COUNTER_BYTES * index`.
+        counter_patches: Vec<(Value, u32)>,
         /// Intrinsic value-cell address placeholders: `(addr I32Const, row)`;
         /// mod.rs patches each const to `intrinsic_cells_base +
         /// INTRINSIC_CELL_BYTES * row`.
@@ -2050,6 +2057,8 @@ pub struct TranslateCtx<'a> {
     pub layout_field_types_in: &'a HashMap<StampKey, HashMap<NameId, Claim>>,
     /// Global names whose binding is fused to a constant.
     pub fused_gnames: &'a HashMap<NameId, FusedGname>,
+    /// The profile's data about the scripts.
+    pub known: &'a crate::profile::Known,
 }
 
 /// One layout's prediction for a property name: the stamp key a receiver
@@ -2864,6 +2873,7 @@ mod tests {
             closed_layouts_in: empty_closed_layouts(),
             layout_field_types_in: empty_layout_field_types(),
             fused_gnames: empty_fused_gnames(),
+            known: empty_known(),
         }
     }
 
@@ -2896,6 +2906,7 @@ mod tests {
     }
 
     empty_table!(empty_facts, LikelyFacts);
+    empty_table!(empty_known, crate::profile::Known);
 
     empty_table!(empty_construct_sites, HashMap<Site, StampCtorIn>);
     empty_table!(empty_lit_stamps, HashMap<Site, u32>);
@@ -4669,7 +4680,7 @@ mod tests {
         let (_, helpers) = module_with_helpers();
         let opts = Options::default();
         let ctx = TranslateCtx { stamp_ctors_in: &ctors, ..empty_ctx(helpers, &source, &opts) };
-        let (_, f) = crate::wasm::mir::build::build(&ctx, &names, sid, script, false).expect("build");
+        let (_, f) = crate::wasm::mir::build::build(&ctx, &names, sid, script, false, true).expect("build");
         let insts = f.layout.iter().flat_map(|&b| f.blocks[b].insts.iter());
         let states: Vec<FieldSet> = insts
             .filter_map(|&i| match f.insts[i].op {
@@ -4718,7 +4729,7 @@ mod tests {
             ctor_nslots_in: &nslots,
             ..empty_ctx(helpers, &source, &opts)
         };
-        let (_, f) = crate::wasm::mir::build::build(&ctx, &names, parent, script, false).expect("build");
+        let (_, f) = crate::wasm::mir::build::build(&ctx, &names, parent, script, false, true).expect("build");
         let insts = f.layout.iter().flat_map(|&b| f.blocks[b].insts.iter());
         let mut sizes: Vec<(u32, bool)> = insts
             .filter_map(|&i| match f.insts[i].op {

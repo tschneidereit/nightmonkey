@@ -193,6 +193,14 @@ bool night_runtime_get_intrinsic(JSContext* cx, uint32_t top, uint32_t atomId);
 NIGHT_RUNTIME_EXPORT(night_runtime_census)
 int32_t night_runtime_census(uint32_t kind, uint32_t id);
 
+// Appends a profile (docs/PROFILE.md) with the counts since the last call to the
+// file named by the environment variable NIGHT_PROFILE, or writes it to stderr.
+// Returns 0 if the file couldn't be written. Does nothing in a program that wasn't
+// compiled with `--profile-generate`. A program calls it when it exits, and an
+// embedder can call it at any time.
+NIGHT_RUNTIME_EXPORT(night_profile_write)
+int32_t night_profile_write();
+
 // Leaf char-equality of two LINEAR same-length strings (inline compare arm).
 NIGHT_RUNTIME_EXPORT(night_runtime_str_chars_eq)
 int32_t night_runtime_str_chars_eq(uint32_t a, uint32_t b);

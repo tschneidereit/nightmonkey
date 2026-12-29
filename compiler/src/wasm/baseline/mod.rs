@@ -40,7 +40,14 @@ pub fn translate_script(
 ) -> Result<Outcome, String> {
     Ok(
         match build_body(ctx, m, atoms, source_id, script, is_global, resumes, &[])? {
-            Ok(b) => Outcome::Compiled {
+            Ok(b) => {
+                if ctx.opts.profile_generate {
+                    let blocks: Vec<_> = b.counters.iter().map(|&(pc, i, _)| (pc, i)).collect();
+                    let position = script.pos.as_ref().map(|p| (p.line, p.column));
+                    let key = crate::profile::FunctionKey::of(ctx.source, script);
+                    atoms.profile.add(key, ctx.known.name(source_id), position, &blocks);
+                }
+                Outcome::Compiled {
                 sig: b.sig,
                 body: b.body,
                 likely_patches: vec![],
@@ -48,14 +55,15 @@ pub fn translate_script(
                 alloc_cell_patches: vec![],
                 iof_cell_patches: vec![],
                 construct_cell_patches: vec![],
-                strlit_patches: vec![],
+                counter_patches: b.counters.iter().map(|&(_, i, v)| (v, i)).collect(),
                 intrinsic_cell_patches: vec![],
                 prop_ic_patches: b.prop_ic_patches,
                 body_off_patches: b.body_off_patches,
                 ctor_nslots_patches: vec![],
                 extra_bodies: vec![],
                 extra_call_patches: vec![],
-            },
+                }
+            }
             Err(reason) => Outcome::Skipped(reason),
         },
     )
@@ -71,6 +79,9 @@ pub struct Built {
     pub main_calls: Vec<waffle::Value>,
     /// Property-IC way-address placeholders (`Outcome::Compiled::prop_ic_patches`).
     pub prop_ic_patches: Vec<(waffle::Value, u32)>,
+    /// The blocks' counters (`--profile-generate`): the pc, the index and the address
+    /// placeholder of each.
+    pub counters: Vec<(crate::ids::Pc, u32, waffle::Value)>,
 }
 
 /// Build a script's baseline body; `Ok(Err(reason))` is a decline.
@@ -172,6 +183,7 @@ pub fn unreachable_body(ctx: &TranslateCtx, m: &Module) -> Built {
         body_off_patches: vec![],
         main_calls: vec![],
         prop_ic_patches: vec![],
+        counters: vec![],
     }
 }
 
@@ -219,6 +231,7 @@ fn generate(
         body_off_patches: std::mem::take(&mut gen.body_off_patches),
         main_calls: std::mem::take(&mut gen.main_calls),
         prop_ic_patches: std::mem::take(&mut gen.prop_ic_patches),
+        counters: std::mem::take(&mut gen.counters),
         body: gen.body,
     })
 }

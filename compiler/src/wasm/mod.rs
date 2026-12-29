@@ -1908,7 +1908,7 @@ pub struct TranslateOut {
     /// (widened-ABI bodies).
     pub source_id_to_table_func: HashMap<u32, Func>,
     pub sid_to_index: HashMap<u32, u32>,
-    pub strlit_patches: Vec<(Func, waffle::Value, u32)>,
+    pub counter_patches: Vec<(Func, waffle::Value, u32)>,
     /// The scripts' bodies. The caller finishes them after its last patch.
     pub encoded: encode::Encoded,
     pub regex_entries: Vec<(JsString, u32, u32, u32, u32, u32)>,
@@ -1928,6 +1928,30 @@ pub struct TranslateOut {
     /// Constructor with a layout -> the class word of a new object, with the
     /// number of fixed slots in its low 16 bits.
     pub ctor_allocs: HashMap<ScriptId, u32>,
+}
+
+/// The names of the functions that have one, by script.
+pub fn function_names(source: &Source) -> HashMap<u32, String> {
+    let mut names: HashMap<u32, String> = source
+        .objects
+        .iter()
+        .filter_map(|o| match o {
+            SourceObject::Object(od) => {
+                let s = od.script?;
+                match source.object(od.name?) {
+                    SourceObject::String(n) => Some((s.id(), String::from_utf16_lossy(n.chars()))),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect();
+    // Self-hosted scripts have no named function object in the tree;
+    // name them by their global path (marked, to tell them apart).
+    for (id, path) in &source.selfhosted {
+        names.entry(id.id()).or_insert_with(|| format!("[self-hosted] {path}"));
+    }
+    names
 }
 
 /// Translate one script with the tiers `opts.pipeline` allows, in order,
@@ -1990,9 +2014,9 @@ fn translate_for_pipeline(
 /// hooks (debug skip lists, compiled-script bookkeeping; a caller can pass
 /// no-ops). `post_region` supplies the base of the contiguous
 /// post-translation region (prop-IC ways + cell regions), given its total
-/// size and the string-literal blob size (snapshot flow: the fixed
+/// size and that of the profile's counters (snapshot flow: the fixed
 /// `env.prop_ic_base`; in-process: a caller allocation that also reserves the
-/// strlit blob after an 8-aligned pad).
+/// counters after an 8-aligned pad).
 pub fn translate_all(
     m: &mut Module,
     source: &Source,
@@ -2036,7 +2060,7 @@ pub fn translate_all(
     let mut alloc_cell_patches: Vec<(Func, waffle::Value, u32)> = Vec::new();
     let mut iof_cell_patches: Vec<(Func, waffle::Value, u32)> = Vec::new();
     let mut construct_cell_patches: Vec<(Func, waffle::Value, u32)> = Vec::new();
-    let mut strlit_patches: Vec<(Func, waffle::Value, u32)> = Vec::new();
+    let mut counter_patches: Vec<(Func, waffle::Value, u32)> = Vec::new();
     let mut prop_ic_patches: Vec<(Func, waffle::Value, u32)> = Vec::new();
     let mut n_compiled = 0usize;
     let mut n_skipped = 0usize;
@@ -2044,6 +2068,15 @@ pub fn translate_all(
         .objects()
         .filter_map(|(id, obj)| matches!(obj, SourceObject::Script(_)).then_some(id))
         .collect();
+    let script_of = |id: SourceObjectId| match source.object(id) {
+        SourceObject::Script(script) => script,
+        _ => unreachable!(),
+    };
+    let known = crate::profile::Known::new(
+        source,
+        opts,
+        script_ids.iter().map(|&id| (ScriptId::new(id.id()), script_of(id))),
+    )?;
     let tx_ctx = translate::TranslateCtx {
         helpers,
         source,
@@ -2070,41 +2103,16 @@ pub fn translate_all(
         closed_layouts_in: &env.closed_layouts_tx,
         layout_field_types_in: &env.layout_field_types_tx,
         fused_gnames: &env.fused_gnames_tx,
+        known: &known,
     };
     let ctor_allocs = mir::stamp::ctor_allocs(&tx_ctx);
     let mut tier_census = tier::TierCensus::default();
     // `--dump-tiers`: each script's function name, for reading censuses.
-    let fn_names: HashMap<u32, String> = if opts.diagnostics.tiers || opts.diagnostics.viz.is_some() {
-        let mut names: HashMap<u32, String> = source
-            .objects
-            .iter()
-            .filter_map(|o| match o {
-                SourceObject::Object(od) => {
-                    let s = od.script?;
-                    match source.object(od.name?) {
-                        SourceObject::String(n) => Some((s.id(), String::from_utf16_lossy(n.chars()))),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            })
-            .collect();
-        // Self-hosted scripts have no named function object in the tree;
-        // name them by their global path (marked, to tell them apart).
-        for (id, path) in &source.selfhosted {
-            names.entry(id.id()).or_insert_with(|| format!("[self-hosted] {path}"));
-        }
-        names
-    } else {
-        HashMap::default()
-    };
-    let script_of = |id: SourceObjectId| match source.object(id) {
-        SourceObject::Script(script) => script,
-        _ => unreachable!(),
-    };
+    let fn_names: HashMap<u32, String> =
+        if opts.diagnostics.tiers || opts.diagnostics.viz.is_some() { function_names(source) } else { HashMap::default() };
     let mut work = Vec::with_capacity(script_ids.len());
     for id in script_ids {
-        if skip(id) {
+        if skip(id) || (id != root_id && known.interpreted(ScriptId::new(id.id()))) {
             n_skipped += 1;
         } else {
             work.push(id);
@@ -2118,6 +2126,21 @@ pub fn translate_all(
     let mir_names = (opts.pipeline == crate::options::Pipeline::Mir).then(|| atoms.names.clone());
     const MIR_CHUNK: usize = 256;
     let mut viz_records: Vec<String> = vec![];
+    let mut tally = mir::policy::Tally::default();
+    let mut heats = mir::policy::Heats::new(work.iter().map(|&id| (ScriptId::new(id.id()), script_of(id))), tx_ctx.facts);
+    heats.add_often(work.iter().map(|&id| ScriptId::new(id.id())).filter(|&sid| known.ran_often(sid)));
+    let cutoff = match &mir_names {
+        Some(names) => {
+            let scripts: Vec<_> =
+                work.iter()
+                    .filter(|&&id| id != root_id)
+                    .map(|&id| (ScriptId::new(id.id()), script_of(id)))
+                    .filter(|&(sid, _)| !known.never_ran(sid))
+                    .collect();
+            mir::policy::Cutoff::of_program(&tx_ctx, names, opts, &scripts, &heats)
+        }
+        None => mir::policy::Cutoff(0),
+    };
     // The resumes that each script's baseline body gets from its MIR body and
     // from the exits of its inlined copies, in the chunks so far.
     let mut resumes: BTreeMap<ScriptId, ResumeNumbers> = BTreeMap::new();
@@ -2128,7 +2151,7 @@ pub fn translate_all(
                 .par_iter()
                 .map(|&id| {
                     let sid = ScriptId::new(id.id());
-                    Some(mir::prebuild(&tx_ctx, names, sid, script_of(id), id == root_id))
+                    Some(mir::prebuild(&tx_ctx, names, sid, script_of(id), id == root_id, cutoff, heats.get(sid)))
                 })
                 .collect(),
             None => chunk.iter().map(|_| None).collect(),
@@ -2149,6 +2172,9 @@ pub fn translate_all(
         for (&id, pre) in chunk.iter().zip(prebuilt.drain(..)) {
             let script = script_of(id);
             let sid = ScriptId::new(id.id());
+            if let Some(pre) = &pre {
+                tally.add(pre.verdict, pre.saved);
+            }
             let (outcome, status) =
                 translate_for_pipeline(&tx_ctx, m, &mut atoms, sid, script, id == root_id, pre, &resumes)?;
             if let Some(n) = fn_names.get(&id.id()) {
@@ -2177,7 +2203,7 @@ pub fn translate_all(
                     alloc_cell_patches: acp,
                     iof_cell_patches: icp,
                     construct_cell_patches: xcp,
-                    strlit_patches: slp,
+                    counter_patches: ctp,
                     intrinsic_cell_patches: gicp,
                     prop_ic_patches: icp2,
                     body_off_patches: bop,
@@ -2206,7 +2232,7 @@ pub fn translate_all(
                     }
                     let f = m.funcs.push(FuncDecl::Compiled(sig, format!("night_script_{}", id.id()), vec![]));
                     let mut patched: Vec<waffle::Value> = lp.iter().flat_map(|&(e, c, _)| [e, c]).collect();
-                    for patches in [&ccp, &acp, &icp, &xcp, &slp, &gicp, &icp2] {
+                    for patches in [&ccp, &acp, &icp, &xcp, &ctp, &gicp, &icp2] {
                         patched.extend(patches.iter().map(|&(v, _)| v));
                     }
                     patched.extend(bop.iter().chain(&cnp).copied());
@@ -2251,8 +2277,8 @@ pub fn translate_all(
                     for (addr, idx) in xcp {
                         construct_cell_patches.push((f, addr, idx));
                     }
-                    for (addr, off) in slp {
-                        strlit_patches.push((f, addr, off));
+                    for (addr, idx) in ctp {
+                        counter_patches.push((f, addr, idx));
                     }
                     for (addr, row) in gicp {
                         intrinsic_cell_patches.push((f, addr, row));
@@ -2411,6 +2437,12 @@ pub fn translate_all(
     }
     if opts.diagnostics.stats {
         crate::diag_line!("night: {n_compiled} scripts compiled, {n_skipped} skipped");
+        if mir_names.is_some() {
+            crate::diag_line!("{}", tally.summary(cutoff));
+            if let Some(line) = known.summary() {
+                crate::diag_line!("{line}");
+            }
+        }
     }
     if opts.diagnostics.tiers {
         crate::diag_line!("{}", tier_census.summary());
@@ -2560,8 +2592,7 @@ pub fn translate_all(
         + ctor_nslots_size;
     let prop_ic_base = post_region(
         u32::try_from(post_total).map_err(|_| "post-translation region exceeds u32".to_string())?,
-        u32::try_from(atoms.strlit_blob().len())
-            .map_err(|_| "strlit blob exceeds u32".to_string())?,
+        u32::try_from(atoms.counters_size()).map_err(|_| "counters exceed u32".to_string())?,
     )? as usize;
     // Prop-IC way/row consts were emitted with the layout base already baked
     // (a no-op re-patch there); re-anchor them to the served region base.
@@ -2668,7 +2699,7 @@ pub fn translate_all(
         source_id_to_func,
         source_id_to_table_func,
         sid_to_index,
-        strlit_patches,
+        counter_patches,
         encoded,
         regex_entries,
         prop_ic_base,

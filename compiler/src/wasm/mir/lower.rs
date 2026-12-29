@@ -601,6 +601,7 @@ struct Lower<'a> {
     /// The stress mode's period (`Options::mir_stress`); 0 = off.
     host: Option<crate::source::HostAddrs>,
     stress: u32,
+    cold_exits: bool,
     /// While a `guard.layout` is lowered: its word, identity and keys, for
     /// the guard census's miss reason.
     guard_word: Option<(Value, Value, mir::types::KeyRange)>,
@@ -771,6 +772,8 @@ pub struct LowerOpts {
     pub host: Option<crate::source::HostAddrs>,
     /// The stress mode's period (`Options::mir_stress`); 0 = off.
     pub stress: u32,
+    /// Whether cold blocks exit (`ColdBlocks::Exit`).
+    pub cold_exits: bool,
     /// Count every exit (`--mir-exit-census`).
     pub exit_census: bool,
     /// Count every MIR block's executions (`--block-census`).
@@ -967,6 +970,7 @@ pub fn lower<'a>(
         baseline_calls: vec![],
         host: o.host,
         stress: o.stress,
+        cold_exits: o.cold_exits,
         guard_word: None,
         script_memo: BTreeMap::new(),
         makes_args: f.insts.iter().any(|(_, d)| d.op == Opcode::ArgsObject),
@@ -6060,13 +6064,15 @@ impl<'a> Lower<'a> {
     /// A fallible check: `ok` to the `ok` edge with `outs`, else `fail`.
     /// Under the stress mode, a guard whose failure exits also fails
     /// whenever the stress helper says so. (One whose failure merges back,
-    /// a tag test, must keep its meaning.)
+    /// a tag test, must keep its meaning. With `cold_exits`, a tag test can lead
+    /// to the exit of a cold block, which was built for another pc.)
     fn guard(&mut self, inst: mir::Inst, ok: Value, outs: &[Value]) -> R<()> {
         let fail_blk = self.f.insts[inst].succs[1].block;
         let exits = self
             .f
             .terminator(fail_blk)
-            .is_some_and(|t| self.f.insts[t].op.exit_shape().is_some());
+            .filter(|&t| self.f.insts[t].op.exit_shape().is_some())
+            .is_some_and(|t| !self.cold_exits || self.f.inst_pc[t] == self.f.inst_pc[inst]);
         let ok = if self.stress == 0 || !exits {
             ok
         } else {

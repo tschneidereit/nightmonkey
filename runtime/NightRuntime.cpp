@@ -16,6 +16,10 @@
 #include <string>    // std::string, std::u16string
 #include <string.h>  // memcpy
 #include <string_view>
+#ifdef __wasi__
+#  include <wasi/api.h>
+#  include <wasi/libc.h>
+#endif
 #include <unordered_map>  // the add-placement memo
 #include <vector>    // std::vector
 
@@ -1712,6 +1716,36 @@ static JSContext* gNightEnvContext = nullptr;
 
 JSContext* night_runtime_env_context() { return gNightEnvContext; }
 
+#ifdef __wasi__
+void __wasilibc_deinitialize_environ(void);
+void __wasilibc_initialize_environ(void);
+#endif
+// Rereads the environment variables, which wasi-libc read while wizening.
+static void RereadEnvironment() {
+#ifdef __wasi__
+  __wasilibc_deinitialize_environ();
+  __wasilibc_initialize_environ();
+#endif
+}
+
+// Registers the preopened directories. wasi-libc did that while wizening, when
+// there were none.
+static void RegisterDirectories() {
+#ifdef __wasi__
+  __wasi_prestat_t stat;
+  for (int fd = 3; __wasi_fd_prestat_get(fd, &stat) == __WASI_ERRNO_SUCCESS; fd++) {
+    if (stat.tag != __WASI_PREOPENTYPE_DIR) {
+      continue;
+    }
+    std::string name(stat.u.dir.pr_name_len, '\0');
+    if (__wasi_fd_prestat_dir_name(fd, reinterpret_cast<uint8_t*>(name.data()), name.size()) ==
+        __WASI_ERRNO_SUCCESS) {
+      __wasilibc_register_preopened_fd(fd, name.c_str());
+    }
+  }
+#endif
+}
+
 bool night_runtime_install_env(JSContext* cx,
                                const js::night::NightEnvDesc& env) {
   MOZ_RELEASE_ASSERT(!gNightEnvContext,
@@ -1741,6 +1775,11 @@ bool night_runtime_install_env(JSContext* cx,
   MOZ_RELEASE_ASSERT(sizeof(js::NativeObject) == 16 && sizeof(JS::Value) == 8,
                      "NativeObject fixed-slot layout drift (baked offsets)");
 #endif
+  if (env.profileLen) {
+    RereadEnvironment();
+    RegisterDirectories();
+    atexit([] { night_profile_write(); });
+  }
   BuildAtoms(env.atomPtr, env.atomLen);
   // AOT regex matcher table -> runtime nightData().regexTable (see
   // NightRuntime.h for the wire format). Pattern chars point directly into the
@@ -5628,6 +5667,51 @@ int32_t night_runtime_str_chars_eq(uint32_t a, uint32_t b) {
   return js::EqualChars(as, bs) ? 1 : 0;
 }
 
+// Writes a section with what the block counters hold, and clears them. The table
+// (`profile::Table`) has the counters of each function.
+static bool WriteProfile(JSContext* cx, FILE* out) {
+  ByteReader br(RtEnv(cx).profilePtr, RtEnv(cx).profileLen);
+  auto* counters = LinMem<uint64_t>(RtEnv(cx).countersPtr);
+  fputs("night-profile 1\n", out);
+  while (br.remaining()) {
+    uint32_t len = br.u32();
+    fwrite(br.p, 1, len, out);
+    br.p += js::AlignBytes(len, sizeof(uint32_t));
+    fputs("\nblocks", out);
+    for (uint32_t n = br.u32(); n; n--) {
+      uint32_t pc = br.u32();
+      uint64_t& count = counters[br.u32()];
+      if (count) {
+        fprintf(out, " %" PRIu32 ":%" PRIu64, pc, count);
+        count = 0;
+      }
+    }
+    fputc('\n', out);
+  }
+  fputs("end\n", out);
+  return fflush(out) == 0 && !ferror(out);
+}
+
+int32_t night_profile_write() {
+  JSContext* cx = CurrentNightContext();
+  if (!cx || !RtEnv(cx).profileLen) {
+    return 1;
+  }
+  const char* path = getenv("NIGHT_PROFILE");
+  if (!path || !*path) {
+    return WriteProfile(cx, stderr);
+  }
+  FILE* out = fopen(path, "a");
+  bool ok = out && WriteProfile(cx, out);
+  if (out && fclose(out) != 0) {
+    ok = false;
+  }
+  if (!ok) {
+    fprintf(stderr, "night: can't write the profile to %s: %s\n", path, strerror(errno));
+  }
+  return ok;
+}
+
 // --- track census ---------------------------------------------------------
 //
 // Per-site dynamic counters for the Opt-track work: which arm of a fork
@@ -5729,17 +5813,9 @@ js::night::NightRuntimeData& js::night::NightData(JSContext* cx) {
 
 // Re-read after wizer resume (`JS::NightActivate`): the program's top level
 // runs while wizening, so a setting latched then would be the snapshot's.
-#ifdef __wasi__
-void __wasilibc_deinitialize_environ(void);
-void __wasilibc_initialize_environ(void);
-#endif
 void NightCensusTraceRearm() {
   JSContext* cx = CurrentNightContext();
-#ifdef __wasi__
-  // The environment wasi-libc read while wizening is the snapshot's.
-  __wasilibc_deinitialize_environ();
-  __wasilibc_initialize_environ();
-#endif
+  RereadEnvironment();
   const char* e = getenv("NIGHT_CENSUS_TRACE");
   RtCensus(cx).trace = e ? atoll(e) : 0;
 }

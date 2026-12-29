@@ -8,6 +8,7 @@ pub mod build;
 pub mod helpers;
 pub(crate) mod inline;
 pub mod lower;
+pub mod policy;
 pub(crate) mod stamp;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,7 +28,7 @@ pub(crate) const INLINE_MAX_BYTECODE: usize = 500;
 
 /// The most MIR instructions a function may have, inlined callees and
 /// all.
-const MAX_MIR_INSTS: usize = 60_000;
+pub(crate) const MAX_MIR_INSTS: usize = 60_000;
 
 /// Whether `script` may be inlined into a MIR caller (§5.5): small, and
 /// without the constructs an inline frame does not model. A property of
@@ -73,6 +74,9 @@ pub static VIZ_TEXTS: std::sync::Mutex<std::collections::BTreeMap<u32, (String, 
 pub struct Prebuilt {
     built: Result<(crate::mir::Module, crate::mir::Func), String>,
     diag: Vec<String>,
+    /// What the size cutoff did to the script, and about how many bytes that saves.
+    pub verdict: policy::Verdict,
+    pub saved: usize,
     /// The resumes of the script's baseline body that the MIR needs, and
     /// those of inlined callees' baseline bodies.
     pub resumes: BTreeSet<layout::ResumeWord>,
@@ -89,14 +93,42 @@ pub fn prebuild(
     sid: ScriptId,
     script: &Script,
     is_global: bool,
+    cutoff: policy::Cutoff,
+    heat: policy::Heat,
 ) -> Prebuilt {
+    use policy::Verdict;
     let mut diag = vec![];
+    let (mut verdict, mut saved) = (Verdict::Full, 0);
     let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let (mm, mut f) = build::build(ctx, names, sid, script, is_global)?;
+        if ctx.known.never_ran(sid) {
+            return Err(policy::NEVER_RAN.to_string());
+        }
+        let (mut mm, mut f) = build::build(ctx, names, sid, script, is_global, true)?;
         // Past a size, the body (at tens of bytes of wasm per instruction)
         // would approach wasm's function size limit: baseline alone.
         if f.insts.len() > MAX_MIR_INSTS {
             return Err("too large for MIR after inlining".to_string());
+        }
+        let full = policy::estimate(f.insts.len());
+        if !cutoff.allows_inlining(heat, full) {
+            let without = if f.inline_frames.is_empty() {
+                None
+            } else {
+                Some(build::build(ctx, names, sid, script, is_global, false)?)
+            };
+            let plain = without.as_ref().map_or(full, |(_, f)| policy::estimate(f.insts.len()));
+            verdict = cutoff.verdict(&policy::Sizes { heat, full, plain });
+            match verdict {
+                Verdict::Full => {}
+                Verdict::NoInlining => {
+                    saved = full - plain;
+                    (mm, f) = without.unwrap();
+                }
+                Verdict::Baseline => {
+                    saved = full;
+                    return Err(policy::OVER_CUTOFF.to_string());
+                }
+            }
         }
         // Guard folding (§10.1). The builder guards locally at every use;
         // this merges them, and the validator checks the result.
@@ -127,7 +159,7 @@ pub fn prebuild(
         }
         Err(_) => Default::default(),
     };
-    Prebuilt { built, diag, resumes, inline_resumes }
+    Prebuilt { built, diag, verdict, saved, resumes, inline_resumes }
 }
 
 /// Compile `script` as a MIR body plus its baseline body, from its
@@ -222,6 +254,7 @@ pub fn translate_script(
         lower::LowerOpts {
             host: ctx.source.host,
             stress: ctx.opts.mir_stress,
+            cold_exits: ctx.opts.cold_blocks == crate::options::ColdBlocks::Exit,
             exit_census: ctx.opts.instrument.mir_exits,
             block_census: ctx.opts.instrument.blocks,
             root_census: ctx.opts.instrument.roots,
@@ -280,12 +313,13 @@ pub fn translate_script(
         .sum();
     if ctx.opts.diagnostics.stats {
         crate::diag_line!(
-            "night: mir body sid#{sid} blocks {} values {} bytecode {} params {params} edge_args {edge_args} roots {} inlined {}",
+            "night: mir body sid#{sid} blocks {} values {} bytecode {} params {params} edge_args {edge_args} roots {} inlined {} insts {}",
             lowered.body.blocks.len(),
             lowered.body.values.len(),
             script.bytecode.len(),
             f.roots.len(),
-            f.inline_frames.len()
+            f.inline_frames.len(),
+            f.insts.len()
         );
     }
     if ctx.opts.diagnostics.opsize {
@@ -312,7 +346,7 @@ pub fn translate_script(
         alloc_cell_patches: lowered.alloc_cell_patches,
         iof_cell_patches: lowered.iof_cell_patches,
         construct_cell_patches: lowered.construct_cell_patches,
-        strlit_patches: vec![],
+        counter_patches: vec![],
         intrinsic_cell_patches: lowered.intrinsic_cell_patches,
         prop_ic_patches: lowered.prop_ic_patches,
         body_off_patches: lowered.body_off_patches,

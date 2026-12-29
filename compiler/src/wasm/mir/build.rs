@@ -528,8 +528,10 @@ pub fn build<'a>(
     sid: ScriptId,
     script: &'a Script,
     is_global: bool,
+    inlining: bool,
 ) -> Result<(mir::Module, mir::Func), String> {
-    build_at(ctx, names, sid, script, is_global, InlineCtx::ROOT, &[], None, None).map(|(m, f, _, _)| (m, f))
+    let ictx = if inlining { InlineCtx::ROOT } else { InlineCtx { budget: 0, ..InlineCtx::ROOT } };
+    build_at(ctx, names, sid, script, is_global, ictx, &[], None, None).map(|(m, f, _, _)| (m, f))
 }
 
 /// Element accesses the analysis predicts on arrays, with int32 keys, are
@@ -1137,6 +1139,9 @@ struct Run<'s, 'a> {
     /// By the pc of a `GetElem`, the element that `in_elem` or `table_next` read
     /// for it, or a hole.
     in_read: BTreeMap<Pc, mir::Value>,
+    /// The last read of an entry that `table_next` left out of the array. Nothing up
+    /// to there exits, because baseline code would read the array.
+    entry_end: Option<Pc>,
     /// The types flowing into each block this run (joined).
     out: BTreeMap<Pc, Vec<Ty>>,
     f: mir::Func,
@@ -1270,6 +1275,7 @@ impl<'s, 'a> Run<'s, 'a> {
             hoist_req: BTreeMap::new(),
             hoist_miss: BTreeSet::new(),
             in_read: BTreeMap::new(),
+            entry_end: None,
             out: BTreeMap::new(),
             f,
             mm: mir::Module {
@@ -1629,6 +1635,7 @@ impl<'s, 'a> Run<'s, 'a> {
                     // A call of a class constructor throws.
                     && (construct || !ks.is_class_ctor)
                     && crate::wasm::regexp_builtin_kind(s.ctx.source, k).is_none()
+                    && !s.ctx.known.never_ran(k)
                     && (allow_callee_loops || !ks.try_notes.iter().any(|t| t.kind == TryNoteKind::Loop))
             })
             .collect();
@@ -3823,6 +3830,7 @@ impl<'s, 'a> Run<'s, 'a> {
         let hole = self.const_val(ConstVal::Hole);
         self.term(Opcode::Jump, vec![], vec![to_join(r, [hole, hole])]);
         self.at(join);
+        self.entry_end = reads.iter().flatten().max().copied();
         for (pcs, v) in reads.into_iter().zip(known) {
             self.in_read.extend(pcs.into_iter().map(|pc| (pc, v)));
         }
@@ -6321,6 +6329,13 @@ impl<'s, 'a> Run<'s, 'a> {
                 self.renames.clear();
                 self.exit_blk = None;
                 self.throw_blk = None;
+                let entry_read = self.entry_end.is_none_or(|end| pc > end);
+                if entry_read && self.s.leaders.contains(&pc) && self.s.ctx.known.exits(self.s.sid, pc) {
+                    let b = self.exit_block(false);
+                    self.term(Opcode::Jump, vec![], vec![Self::goto(b)]);
+                    i += 1;
+                    continue;
+                }
                 if let Some(&spread) = self.s.spreads.get(&pc) {
                     self.spread(spread);
                 }
@@ -8130,7 +8145,11 @@ impl<'s, 'a> Run<'s, 'a> {
                 };
                 self.ta_poly_site = false;
                 self.push(r, Ty::Val(TagSet::ALL));
-                let claim = self.s.ctx.facts.elem_sites.get(&self.site(pc)).copied().unwrap_or_default();
+                let claim = if self.entry_end.is_some_and(|end| pc <= end) {
+                    crate::facts::Claim::NONE
+                } else {
+                    self.s.ctx.facts.elem_sites.get(&self.site(pc)).copied().unwrap_or_default()
+                };
                 if self.s.tested_elems.contains(&pc) {
                     self.guard_tested(claim, pc + op.len());
                 } else {

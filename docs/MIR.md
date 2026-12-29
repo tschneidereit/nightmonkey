@@ -1283,6 +1283,35 @@ The builder also declines, by name, any op it has no case for, and a few
 operand shapes, such as an `InitElemInc` or `GetActualArg` index that is
 not int32.
 
+**Size.** A MIR body takes 70 to 100 bytes of Wasm per byte of bytecode, about
+three times as much as the baseline body beside it, and a few large scripts
+have a large part of it. Calls inlined into scripts without loops add much
+of the size. `mir::policy` therefore limits the size of a script's MIR body,
+which it estimates from the number of instructions before the body is
+optimized and lowered. The limit depends on what the resolved calls say about
+how often the script runs (`Heat`), relative to the cutoff:
+
+| script | limit |
+|---|---|
+| ran often, by the profile (PROFILE.md §1) | none |
+| has a loop, or is called from one | 8 |
+| reachable from such a call | 2 |
+| no known caller | 1 |
+| has callers, but none reachable from a loop | 1/4 |
+
+A script over 1/16 of its limit is built again without inlining. It keeps its
+inlined calls if they add at most 30% to its size and it is within the limit.
+If it is over the limit even without them, it gets a baseline body only. That
+can make a script that runs often many times slower, since baseline leaves many
+operations to the runtime.
+
+A program whose MIR bodies take at most `--small-mir-bytes` has no cutoff. If its
+bytecode suggests that they may take more, the bodies of all scripts are built
+once to estimate their sizes. The cutoff is then `--mir-cutoff`, or a larger one
+if the bodies still stay within `--small-mir-bytes`. In a program whose bodies
+would take more than `--max-mir-bytes` even so, it is the largest one that stays
+within that. `--stats` prints the cutoff and what it left out.
+
 A script that is not inline-eligible (§5.5) is not declined; it is only
 never spliced.
 

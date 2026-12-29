@@ -171,6 +171,29 @@ impl std::str::FromStr for Pipeline {
     }
 }
 
+/// What becomes of functions that never ran, by the profile.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ColdFunctions {
+    /// They get a baseline body and no MIR body.
+    #[default]
+    Baseline,
+    /// Like `Baseline`, but without inline fast paths. In the baseline bodies of
+    /// other functions, blocks that never ran have none either.
+    Compact,
+    /// They aren't compiled.
+    Interpreted,
+}
+
+/// What becomes of basic blocks that never ran, by the profile, in MIR bodies.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ColdBlocks {
+    /// They are compiled like the others.
+    #[default]
+    Compiled,
+    /// They exit to the baseline body.
+    Exit,
+}
+
 /// Options for a whole compilation.
 #[derive(Clone, Debug, Default)]
 pub struct Options {
@@ -183,6 +206,19 @@ pub struct Options {
     /// limit tests the fallbacks for scripts that are too large. `None` = the
     /// default, [`Options::body_size_limit`].
     pub max_body_bytes: Option<usize>,
+    /// The size up to which a script gets a MIR body in a program that isn't
+    /// small, in bytes (`--mir-cutoff N`, `docs/MIR.md` §11). Depending on its
+    /// callers and loops, a script's limit is a multiple or a part of it. `None` =
+    /// the default, [`Options::mir_cutoff`].
+    pub mir_cutoff: Option<usize>,
+    /// How many bytes the MIR bodies of a small program take at most
+    /// (`--small-mir-bytes N`). All its scripts get one. `None` = the default,
+    /// [`Options::small_mir_bytes`].
+    pub small_mir_bytes: Option<usize>,
+    /// About how many bytes the MIR bodies of any program may take
+    /// (`--max-mir-bytes N`). The cutoff is lower if they would take more. `None` =
+    /// the default, [`Options::max_mir_bytes`].
+    pub max_mir_bytes: Option<usize>,
     /// MIR guard-failure stress mode (`--mir-stress N`): every MIR guard
     /// also fails on every `N`th guard executed, program-wide, to exercise
     /// exits on code that would otherwise stay on the fast path. 0 = off.
@@ -194,6 +230,16 @@ pub struct Options {
     /// a dispatch block. 0 = outermost loops only.
     /// `None` = the default, [`Options::inner_onramp_bytes`].
     pub mir_inner_onramp_bytes: Option<u32>,
+    /// Count how often each basic block runs, for a profile (`--profile-generate`,
+    /// `docs/PROFILE.md`). There are only baseline bodies then.
+    pub profile_generate: bool,
+    /// The files of the profile to use (`--profile-use FILE`, any number of times).
+    pub profile_use: Vec<String>,
+    /// Use a profile made up from this seed (`--profile-random N`), to test that a
+    /// profile doesn't change what the program does.
+    pub profile_random: Option<u32>,
+    pub cold_functions: ColdFunctions,
+    pub cold_blocks: ColdBlocks,
     pub diagnostics: Diagnostics,
     pub instrument: Instrumentation,
 }
@@ -208,6 +254,21 @@ impl Options {
     /// limit that engines implement: they reject a module if one body exceeds it.
     pub fn body_size_limit(&self) -> usize {
         self.max_body_bytes.unwrap_or(7_654_321)
+    }
+
+    /// The size cutoff for MIR bodies in effect (`mir_cutoff`).
+    pub fn mir_cutoff(&self) -> usize {
+        self.mir_cutoff.unwrap_or(200_000)
+    }
+
+    /// The size of a small program's MIR bodies in effect (`small_mir_bytes`).
+    pub fn small_mir_bytes(&self) -> usize {
+        self.small_mir_bytes.unwrap_or(8_000_000)
+    }
+
+    /// The limit for all MIR bodies in effect (`max_mir_bytes`).
+    pub fn max_mir_bytes(&self) -> usize {
+        self.max_mir_bytes.unwrap_or(512_000_000)
     }
 }
 
@@ -239,10 +300,62 @@ impl Options {
                         .map_err(|e| format!("--max-body-bytes: {e}"))?,
                 )
             }
+            "--mir-cutoff" => {
+                self.mir_cutoff = Some(
+                    arg(flag)?
+                        .parse()
+                        .map_err(|e| format!("--mir-cutoff: {e}"))?,
+                )
+            }
+            "--small-mir-bytes" => {
+                self.small_mir_bytes = Some(
+                    arg(flag)?
+                        .parse()
+                        .map_err(|e| format!("--small-mir-bytes: {e}"))?,
+                )
+            }
+            "--max-mir-bytes" => {
+                self.max_mir_bytes = Some(
+                    arg(flag)?
+                        .parse()
+                        .map_err(|e| format!("--max-mir-bytes: {e}"))?,
+                )
+            }
             "--mir-stress" => {
                 self.mir_stress = arg(flag)?
                     .parse()
                     .map_err(|e| format!("--mir-stress: {e}"))?
+            }
+            "--profile-generate" => {
+                self.profile_generate = true;
+                self.pipeline = Pipeline::Baseline;
+            }
+            "--profile-use" => self.profile_use.push(arg(flag)?),
+            "--profile-random" => {
+                self.profile_random = Some(
+                    arg(flag)?
+                        .parse()
+                        .map_err(|e| format!("--profile-random: {e}"))?,
+                )
+            }
+            "--cold-functions" => {
+                self.cold_functions = match arg(flag)?.as_str() {
+                    "baseline" => ColdFunctions::Baseline,
+                    "compact" => ColdFunctions::Compact,
+                    "interpreted" => ColdFunctions::Interpreted,
+                    s => {
+                        return Err(format!(
+                            "--cold-functions: bad value `{s}` (expected baseline, compact or interpreted)"
+                        ))
+                    }
+                }
+            }
+            "--cold-blocks" => {
+                self.cold_blocks = match arg(flag)?.as_str() {
+                    "compiled" => ColdBlocks::Compiled,
+                    "exit" => ColdBlocks::Exit,
+                    s => return Err(format!("--cold-blocks: bad value `{s}` (expected compiled or exit)")),
+                }
             }
             "--stats" => d.stats = true,
             "--dump-opsize" => d.opsize = true,

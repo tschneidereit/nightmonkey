@@ -68,6 +68,7 @@ pub mod mir;
 pub mod opcodes;
 pub mod opsem;
 pub mod options;
+pub mod profile;
 pub mod region_shape;
 pub mod source;
 pub mod wasm;

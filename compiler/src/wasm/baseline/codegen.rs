@@ -185,6 +185,13 @@ pub(super) struct Gen<'a> {
     /// Property-IC way-address placeholders, with their row offsets
     /// (`Outcome::Compiled::prop_ic_patches`).
     pub(super) prop_ic_patches: Vec<(Value, u32)>,
+    /// `Built::counters`, if `profiled`.
+    pub(super) counters: Vec<(Pc, u32, Value)>,
+    profiled: bool,
+    /// The `known` of the context.
+    known: &'a crate::profile::Known,
+    /// Whether the current block gets no inline fast paths (`Known::compact`).
+    compact: bool,
     /// The iterator steps (`layout::iter_steps`).
     iter_steps: BTreeMap<Pc, Pc>,
     /// The iterator starts (`layout::iter_starts`).
@@ -309,6 +316,10 @@ impl<'a> Gen<'a> {
             gen_dispatch_blk: None,
             body_off_patches: vec![],
             prop_ic_patches: vec![],
+            counters: vec![],
+            profiled: ctx.opts.profile_generate,
+            known: ctx.known,
+            compact: false,
             iter_steps: layout::iter_steps(script),
             iter_starts: layout::iter_starts(script),
             fast_paths,
@@ -1201,7 +1212,8 @@ impl<'a> Gen<'a> {
         };
         self.resume_disp = resume_blk;
         self.prologue();
-        let mut leaders = layout::leaders(self.script);
+        let blocks = layout::leaders(self.script);
+        let mut leaders = blocks.clone();
         // A suspend returns, so the code after it is entered only by a
         // resume: each landing starts a block.
         leaders.extend(self.resume_targets.iter().copied());
@@ -1211,6 +1223,9 @@ impl<'a> Gen<'a> {
             let pc = Pc::new(u32::try_from(len - p.remaining()).unwrap());
             let Some(op) = p.next_op() else { break };
             let depth = self.depths.at(pc);
+            if blocks.contains(&pc) {
+                self.compact = self.known.compact(self.sid, pc);
+            }
             if leaders.contains(&pc) && depth.is_some() {
                 let b = self.block(pc);
                 if self.live {
@@ -1224,6 +1239,9 @@ impl<'a> Gen<'a> {
                 if depth.is_some() && self.onramps.contains_key(&pc) {
                     self.onramp(pc);
                 }
+            }
+            if self.profiled && self.live && depth.is_some() && blocks.contains(&pc) {
+                self.count_block(pc);
             }
             let (Some(d), true) = (depth, self.live) else {
                 // Unreachable: skip the op.
@@ -1271,6 +1289,17 @@ impl<'a> Gen<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Counts a run of the block at `pc`, for a profile.
+    fn count_block(&mut self, pc: Pc) {
+        let counter = self.atoms.next_counter();
+        let addr = self.i32c(0);
+        self.counters.push((pc, counter, addr));
+        let n = self.load_i64(addr, 0);
+        let one = self.i64c(1);
+        let n = self.binop(Operator::I64Add, n, one, Type::I64);
+        self.store_i64(addr, 0, n);
     }
 
     /// Find every yield's resume label and landing.
@@ -3127,7 +3156,7 @@ impl<'a> Gen<'a> {
         } else {
             self.fast_paths.outside
         };
-        paths <= limit
+        paths <= if self.compact { FastPaths::Helpers } else { limit }
     }
 
     /// An inline fast path (`docs/BASELINE.md` §3.1): `fast` runs when

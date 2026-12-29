@@ -52,13 +52,11 @@ pub struct InprocOut {
 /// `NIGHT_ENV_REGIONS` in runtime/NightEnv.h): a header of
 /// `ENV_DESC_HEADER_WORDS` little-endian u32 words --
 ///   0 abi_version   1 region_count
-///   2 strlit_off    3 strlit_len    4 strlit_addr (copy dest; 0 = none)
 /// -- then `REGION_COUNT` region words in `RegionWords` order, then the
 /// serialized tables.
 ///
-/// `strlit_off` and every `RegionKind::Table` region word are byte offsets
-/// into the env_desc buffer, which the reader rebases onto the buffer's
-/// address; `Addr` words are absolute linear-memory addresses inside the
+/// Every `RegionKind::Table` region word is a byte offset into the env_desc
+/// buffer, which the reader rebases onto the buffer's address; `Addr` words are absolute linear-memory addresses inside the
 /// caller-allocated regions and `Len` words are byte lengths. (The snapshot
 /// flow's region table has no offsets: there every word is already
 /// absolute.)
@@ -437,7 +435,7 @@ pub fn build_inprocess_batch(
         env.helper_bases(),
     )?;
 
-    let mut strlit_addr: u32 = 0;
+    let mut counters_base: u32 = 0;
     // The string table moves from the analysis output to the translator here.
     let names = std::mem::take(&mut env.facts.names);
     let out = translate_all(
@@ -458,18 +456,18 @@ pub fn build_inprocess_batch(
                 );
             }
         },
-        &mut |cells_total, strlit_len| {
-            let cells_padded = if strlit_len > 0 {
+        &mut |cells_total, counters_size| {
+            let cells_padded = if counters_size > 0 {
                 cells_total.next_multiple_of(8)
             } else {
                 cells_total
             };
-            let base = alloc(cells_padded + strlit_len)?;
+            let base = alloc(cells_padded + counters_size)?;
             if base == 0 || base % 8 != 0 {
                 return Err(format!("bad post-region base {base:#x}"));
             }
-            if strlit_len > 0 {
-                strlit_addr = base + cells_padded;
+            if counters_size > 0 {
+                counters_base = base + cells_padded;
             }
             Ok(base)
         },
@@ -479,7 +477,7 @@ pub fn build_inprocess_batch(
         source_id_to_func: _,
         source_id_to_table_func,
         sid_to_index,
-        strlit_patches,
+        counter_patches,
         mut encoded,
         regex_entries,
         prop_ic_base,
@@ -495,8 +493,7 @@ pub fn build_inprocess_batch(
         ctor_allocs: _,
     } = out;
 
-    let strlit_blob = atoms.strlit_blob().to_vec();
-    patch_const(&mut encoded, strlit_patches, strlit_addr, 1);
+    patch_const(&mut encoded, counter_patches, counters_base, translate::COUNTER_BYTES);
     encoded.finish(&mut m);
 
     // Interned before the atom table serializes (the ids must be in it).
@@ -526,7 +523,7 @@ pub fn build_inprocess_batch(
     let (layout_off, layout_len) = place(&layout_bytes);
     let (fuse_off, fuse_len) = place(&fuse_bytes);
     let (regex_off, regex_len) = place(&regex_bytes);
-    let (strlit_off, strlit_len) = place(&strlit_blob);
+    let (profile_off, profile_len) = place(atoms.profile.bytes());
     let regions = RegionWords {
         atomPtr: atom_off,
         atomLen: atom_len,
@@ -557,6 +554,9 @@ pub fn build_inprocess_batch(
         accessorCachePtr: env.accessor_cache_base,
         methodCellsPtr: env.method_cells_base,
         methodCellsLen: env.method_cells_len,
+        profilePtr: profile_off,
+        profileLen: profile_len,
+        countersPtr: counters_base,
         ctorAllocsPtr: 0,
         ctorAllocsLen: 0,
     };
@@ -564,9 +564,6 @@ pub fn build_inprocess_batch(
     let mut header = [0u32; ENV_DESC_WORDS];
     header[0] = ABI_VERSION;
     header[1] = u32::try_from(REGION_COUNT).unwrap();
-    header[2] = strlit_off;
-    header[3] = strlit_len;
-    header[4] = strlit_addr;
     header[ENV_DESC_HEADER_WORDS..].copy_from_slice(&regions.to_words());
     let mut env_desc = Vec::with_capacity(ENV_DESC_WORDS * 4 + body.len());
     for w in header {
@@ -1016,9 +1013,8 @@ mod tests {
         };
         // gslotsPtr is the fixed-region (first-allocation) base.
         assert_eq!(region("gslotsPtr"), 0x1000_0000);
-        // The strlit blob and every Table word (each followed by its Len)
-        // stay inside the descriptor buffer.
-        assert!((word(2) + word(3)) as usize <= out.env_desc.len());
+        // Every Table word (each followed by its Len) stays inside the
+        // descriptor buffer.
         for (i, kind) in crate::env_regions::REGION_KINDS.iter().enumerate() {
             if *kind != crate::env_regions::RegionKind::Table {
                 continue;

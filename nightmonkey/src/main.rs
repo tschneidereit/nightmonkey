@@ -85,6 +85,31 @@ Compilation
   --max-body-bytes <n>     the largest body to emit (default: the limit that
                            engines implement); scripts over it lose their
                            MIR body, then inline fast paths until they fit
+  --mir-cutoff <n>         the largest MIR body in bytes (default 200000), 8
+                           times as much for scripts with loops and those
+                           called from loops; larger scripts are compiled
+                           without inlining or get a baseline body only
+  --small-mir-bytes <n>    programs whose MIR bodies take at most this many
+                           bytes have no cutoff (default 8000000)
+  --max-mir-bytes <n>      about how many bytes the MIR bodies may take in all
+                           (default 512000000); the cutoff is lower if they
+                           would take more
+
+Profiles (docs/PROFILE.md)
+  --profile-generate       count how often each basic block runs. The program
+                           appends a profile to the file named by the
+                           environment variable NIGHT_PROFILE, or writes it to
+                           stderr. Compiles baseline bodies only
+  --profile-use <file>     compile for the code that ran by this profile;
+                           several profiles add up
+  --cold-functions <c>     functions that never ran by the profile get a
+                           baseline body only (baseline, the default), one
+                           without inline fast paths (compact) or aren't
+                           compiled (interpreted)
+  --cold-blocks <c>        basic blocks that never ran by the profile are
+                           compiled in MIR bodies like others (compiled, the
+                           default) or exit to the baseline body (exit)
+  --profile-random <n>     use a profile made up from seed n (testing)
 
 Diagnostics
   --stats                  report phase timings and counts
@@ -634,7 +659,7 @@ fn main() -> Result<()> {
     let TranslateOut {
         mut atoms,
         sid_to_index,
-        strlit_patches,
+        counter_patches,
         mut encoded,
         regex_entries,
         prop_ic_base,
@@ -672,10 +697,9 @@ fn main() -> Result<()> {
         serialize_global_binding_table(&atoms.names, &env.syn_gname_names, &env.binding_preds);
     let fuse_bytes = serialize_fuse_table(&env, &mut atoms);
     let regex_bytes = serialize_regex_table(&regex_entries);
-    let strlit_bytes = atoms.strlit_blob().to_vec();
 
     // Claim memory after the cell regions for the serialized tables and the
-    // string-literal blob; everything else in the claimed range stays zero
+    // profile's counters. Everything else in the claimed range stays zero
     // (== unarmed cells), so it needs no data segments.
     let mut cursor = u32::try_from(ctor_nslots_base + ctor_nslots_size)
         .context("cell regions exceed 32 bits")?;
@@ -689,15 +713,16 @@ fn main() -> Result<()> {
     let layout_addr = place(layout_bytes.len(), 4, &mut cursor);
     let fuse_addr = place(fuse_bytes.len(), 4, &mut cursor);
     let regex_addr = place(regex_bytes.len(), 4, &mut cursor);
-    let strlit_addr = place(strlit_bytes.len(), 8, &mut cursor);
+    let profile_addr = place(atoms.profile.bytes().len(), 4, &mut cursor);
+    let counters_addr = place(atoms.counters_size(), 8, &mut cursor);
     img.extend_to(cursor as usize);
     img.write_bytes(atom_addr, &atom_bytes)?;
     img.write_bytes(gbind_addr, &gbind_bytes)?;
     img.write_bytes(layout_addr, &layout_bytes)?;
     img.write_bytes(fuse_addr, &fuse_bytes)?;
     img.write_bytes(regex_addr, &regex_bytes)?;
-    img.write_bytes(strlit_addr, &strlit_bytes)?;
-    patch_const(&mut encoded, strlit_patches, strlit_addr, 1);
+    img.write_bytes(profile_addr, atoms.profile.bytes())?;
+    patch_const(&mut encoded, counter_patches, counters_addr, translate::COUNTER_BYTES);
     encoded.finish(&mut m);
 
     // Fill the region of what generic constructs allocate.
@@ -775,6 +800,9 @@ fn main() -> Result<()> {
         accessorCachePtr: env.accessor_cache_base,
         methodCellsPtr: env.method_cells_base,
         methodCellsLen: env.method_cells_len,
+        profilePtr: profile_addr,
+        profileLen: u32::try_from(atoms.profile.bytes().len())?,
+        countersPtr: counters_addr,
         ctorAllocsPtr: u32::try_from(ctor_nslots_base)?,
         ctorAllocsLen: u32::try_from(ctor_nslots_size)?,
     }
