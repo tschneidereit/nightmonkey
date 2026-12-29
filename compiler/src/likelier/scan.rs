@@ -230,6 +230,8 @@ struct Entry {
     private: bool,
     /// The name that stands for it, if it has one.
     private_name: Option<NameId>,
+    /// The script of a function that the script just made.
+    lambda: Option<ScriptId>,
 }
 
 impl Entry {
@@ -251,6 +253,7 @@ impl Entry {
             iterated: None,
             private: false,
             private_name: None,
+            lambda: None,
         }
     }
 
@@ -709,10 +712,16 @@ impl<'a, 'b> Scan<'a, 'b> {
         self.ft_dead = false;
     }
 
-    fn accessor_def(&mut self, name_index: u32) {
+    /// `get name() {…}` or, if `set`, `set name(v) {…}`: [obj, function] -> [obj].
+    fn accessor_def(&mut self, name_index: u32, set: bool) {
+        let f = self.pop_e().lambda;
         if let Some(name) = self.atom(name_index) {
-            let n = self.names.intern(&name);
-            self.tables.accessor_defs.insert(n);
+            let name = self.names.intern(&name);
+            self.tables.accessor_defs.insert(name);
+            if let (Some(f), Some(obj)) = (f, self.stack.last().cloned()) {
+                let obj = self.key_of(&obj);
+                self.con(Constraint::Accessor { obj, name, f, set });
+            }
         }
     }
 
@@ -1227,6 +1236,12 @@ impl<'a, 'b> Scan<'a, 'b> {
                 | NewContent
                 | Return
                 | SetRval
+                | InitPropGetter
+                | InitPropSetter
+                | InitHiddenPropGetter
+                | InitHiddenPropSetter
+                | InitHomeObject
+                | SetFunName
                 | CheckReturn
                 | FunWithProto
                 | SuperFun
@@ -1636,11 +1651,12 @@ impl OpcodeVisitor for Scan<'_, '_> {
 
     // --- function values / literals ---
     fn lambda(&mut self, func_index: u32) {
-        let e = match self.gcthing_fn(func_index) {
+        let lambda = self.gcthing_fn(func_index);
+        let e = match lambda {
             Some(s) => self.const_entry(TypeSet::fn_one(FnId::script(s))),
             None => Entry::imm(Prims::EMPTY),
         };
-        self.push_e(e);
+        self.push_e(Entry { lambda, ..e });
     }
     fn object(&mut self, object_index: u32) {
         let e = match self.gcthing_obj(object_index) {
@@ -1961,18 +1977,25 @@ impl OpcodeVisitor for Scan<'_, '_> {
     fn init_locked_prop(&mut self, name_index: u32) {
         self.prop_write(name_index, true);
     }
-    // The stack effect is `before_op`'s; these only record the name.
     fn init_prop_getter(&mut self, name_index: u32) {
-        self.accessor_def(name_index);
+        self.accessor_def(name_index, false);
     }
     fn init_hidden_prop_getter(&mut self, name_index: u32) {
-        self.accessor_def(name_index);
+        self.accessor_def(name_index, false);
     }
     fn init_prop_setter(&mut self, name_index: u32) {
-        self.accessor_def(name_index);
+        self.accessor_def(name_index, true);
     }
     fn init_hidden_prop_setter(&mut self, name_index: u32) {
-        self.accessor_def(name_index);
+        self.accessor_def(name_index, true);
+    }
+    fn init_home_object(&mut self) {
+        // [function, home] -> [function]
+        self.pop_e();
+    }
+    fn set_fun_name(&mut self, _prefix_kind: u8) {
+        // [function, name] -> [function]
+        self.pop_e();
     }
     fn arguments(&mut self) {
         let mut e = Entry::imm(Prims::EMPTY);

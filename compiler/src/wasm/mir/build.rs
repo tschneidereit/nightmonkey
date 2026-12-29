@@ -3701,7 +3701,7 @@ impl<'s, 'a> Run<'s, 'a> {
             return false;
         };
         let x = self.boxed(recv);
-        let r = self.accessor_call(a, false, target, vec![x], MType::VAL_TOP, Opcode::JsGetProp(a));
+        let r = self.accessor_call(a, None, target, recv, None, vec![x], MType::VAL_TOP, Opcode::JsGetProp(a));
         self.push(r, Ty::Val(TagSet::ALL));
         let claim = self.s.ctx.facts.field_sites.get(&self.site(pc)).copied();
         self.guard_result(claim.unwrap_or_default(), next, false);
@@ -3716,7 +3716,7 @@ impl<'s, 'a> Run<'s, 'a> {
             return false;
         };
         let (x, y) = (self.boxed(recv), self.boxed(v));
-        self.accessor_call(a, true, target, vec![x, y], MType::VAL_TOP, Opcode::JsSetProp(a, strict));
+        self.accessor_call(a, Some(v), target, recv, None, vec![x, y], MType::VAL_TOP, Opcode::JsSetProp(a, strict));
         true
     }
 
@@ -4240,27 +4240,41 @@ impl<'s, 'a> Run<'s, 'a> {
     }
 
     /// The probe-and-call diamond of `accessor_get`/`accessor_set`:
-    /// `vals` the receiver (and the value); `generic` the IC op on a miss.
+    /// `vals` the receiver `recv` (and the value, `set`, if it's a setter);
+    /// `generic` the IC op on a miss. For `super.a`, the accessor is that of `base`,
+    /// which is the last operand of `generic`.
     /// A getter's result, or (for a setter) the call's, unused.
     fn accessor_call(
         &mut self,
         a: mir::entity::AtomId,
-        set: bool,
+        set: Option<Slot>,
         target: Option<ScriptId>,
+        recv: Slot,
+        base: Option<mir::Value>,
         vals: Vec<mir::Value>,
         out: MType,
         generic: Opcode,
     ) -> mir::Value {
+        // The accessor, built for a receiver of a proven type.
+        let this_obj = match recv.ty {
+            Ty::Obj(keys, t, sl) if TYPED_THIS => Some((keys.lo.get(), keys.hi.get(), t, sl)),
+            _ => None,
+        };
         self.argc = u32::try_from(vals.len() - 1).ok();
+        let inlined = self.admit(target.as_slice(), false, false, &|s, k, ictx| s.callee_ctx(k, &[], None, this_obj, ictx));
         // Arms that fence meet at `join`: `Obj` slots go in as `ObjHint`.
+        if inlined.iter().flatten().any(|(_, c)| c.fenced) {
+            self.demote_objs();
+        }
         self.demote_for_generic_arm(1);
+        let set = set.map(|v| self.renamed(v));
         let join = self.new_block();
         let jr = self.f.add_param(join, out);
         let (hit, miss) = (self.new_block(), self.new_block());
         let callee = self.f.add_param(hit, MType::val(TagSet::OBJECT));
         self.term(
-            Opcode::AccessorProbe(a, set),
-            vec![vals[0]],
+            Opcode::AccessorProbe(a, set.is_some()),
+            vec![base.unwrap_or(vals[0])],
             vec![
                 Edge {
                     block: hit,
@@ -4276,7 +4290,14 @@ impl<'s, 'a> Run<'s, 'a> {
             Some(k) if DIRECT_CALLS && self.s.direct_ok(k) => vec![k],
             _ => vec![],
         };
-        let r = if set {
+        let r = if let Some(targets) = inlined {
+            let r = self.inline_call_as(&targets, &call, None, this_obj.map(|_| recv.v), false, set);
+            if set.is_some() {
+                vals[1]
+            } else {
+                r
+            }
+        } else if set.is_some() {
             // The stack after the op holds the stored value, not the
             // setter's result.
             self.js_void_keep(Opcode::Call, call, Slot { v: vals[1], ty: Ty::Val(TagSet::ALL) });
@@ -4294,10 +4315,11 @@ impl<'s, 'a> Run<'s, 'a> {
             }],
         );
         self.at(miss);
-        let r = if set {
+        let r = if set.is_some() {
             self.js_void_keep(generic, vals.clone(), Slot { v: vals[1], ty: Ty::Val(TagSet::ALL) });
             vals[1]
         } else {
+            let vals = vals.into_iter().chain(base).collect();
             self.js(generic, vals, out)
         };
         self.term(
@@ -4933,6 +4955,20 @@ impl<'s, 'a> Run<'s, 'a> {
         this_raw: Option<mir::Value>,
         this_ctor: bool,
     ) -> mir::Value {
+        self.inline_call_as(targets, vals, fallback, this_raw, this_ctor, None)
+    }
+
+    /// `inline_call_this` for an op that leaves `post` on the stack, if given, and
+    /// not the call's result.
+    fn inline_call_as(
+        &mut self,
+        targets: &[(ScriptId, std::rc::Rc<super::inline::Callee>)],
+        vals: &[mir::Value],
+        fallback: Option<(Opcode, Vec<mir::Value>)>,
+        this_raw: Option<mir::Value>,
+        this_ctor: bool,
+        post: Option<Slot>,
+    ) -> mir::Value {
         // Facts are fixed: with every kill in the callees exiting (none
         // fenced), a kill leaves for baseline at the call's next pc, and
         // this frame's `Obj` slots keep their facts through the splice.
@@ -4945,7 +4981,8 @@ impl<'s, 'a> Run<'s, 'a> {
             self.demote_objs();
         }
         let dirty = if keep {
-            self.dirty_exit_as(Some(MType::VAL_TOP), None, true)
+            let out = post.is_none().then_some(MType::VAL_TOP);
+            self.dirty_exit_as(out, post, true)
         } else {
             None
         };
@@ -8760,6 +8797,9 @@ impl<'s, 'a> Run<'s, 'a> {
                 // Only a getter uses the receiver, and `data_get` exits for one.
                 let r = if self.data_get_ok(a) {
                     self.data_get(a, y)
+                } else if let Some(target) = self.accessor_site(pc, a, false) {
+                    let op = Opcode::JsRt(RtOp::GetPropSuper(a));
+                    self.accessor_call(a, None, target, recv, Some(y), vec![x], MType::VAL_TOP, op)
                 } else {
                     self.js(Opcode::JsRt(RtOp::GetPropSuper(a)), vec![x, y], MType::VAL_TOP)
                 };

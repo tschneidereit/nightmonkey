@@ -178,6 +178,9 @@ pub struct Heap {
     /// Literal sites whose allocation became a prototype object (their
     /// "fields" are a method table, not instance layout evidence).
     pub site_is_proto: HashSet<Site>,
+    /// The getters and setters (name, function, whether it's a setter) of objects
+    /// that aren't known to be a class's prototype yet.
+    pub accessors_of: HashMap<AbsId, Vec<(NameId, ScriptId, bool)>>,
     /// Allocation sites whose objects receive computed-name property
     /// writes (a for-in copy like `Object.extend`): the generic store path
     /// cannot certify slot conformance, so SLOTS never holds on these
@@ -1009,6 +1012,9 @@ impl Solver<'_> {
         }
         if own && self.heap[src].owner_class.is_none() {
             self.heap[src].owner_class = Some(c);
+            for (name, f, set) in self.heap.accessors_of.remove(&src).unwrap_or_default() {
+                self.accessor_add(c, name, (!set).then_some(f), set.then_some(f));
+            }
         }
         self.ensure_seeded(src);
         let pa = self.heap[c].proto_abs;
@@ -1772,6 +1778,22 @@ impl Solver<'_> {
                 }
                 true
             }
+            Constraint::Accessor { obj, name, f, set } => {
+                let cell = self.engine.resolve(sid, ctx, obj);
+                if let ObjType::One(a) = self.engine.read(cell, user).obj {
+                    match self.heap[a].proto_of.or(self.heap[a].owner_class) {
+                        Some(c) => self.accessor_add(c, name, (!set).then_some(f), set.then_some(f)),
+                        // Once the object is a class's prototype.
+                        None => {
+                            let of = self.heap.accessors_of.entry(a).or_default();
+                            if !of.contains(&(name, f, set)) {
+                                of.push((name, f, set));
+                            }
+                        }
+                    }
+                }
+                true
+            }
             Constraint::Alloc { dst, pc, kind } => {
                 let abs = match kind {
                     AllocKind::Snapshot(oid) => self.intern_snap(oid),
@@ -2136,10 +2158,23 @@ impl Solver<'_> {
         fns
     }
 
+    /// The getter and setter `name` of class `c`: its own, else those of the nearest
+    /// class that it extends.
+    pub(super) fn class_accessor(&self, mut c: ClassId, name: NameId) -> Option<(Option<ScriptId>, Option<ScriptId>)> {
+        for _ in 0..CHAIN_DEPTH {
+            if let Some(&x) = self.accessors.get(&(c, name)) {
+                return Some(x);
+            }
+            let ProtoLink::Abs(up) = self.heap[self.heap[c].proto_abs].proto else { return None };
+            c = self.heap[up].proto_of.or(self.heap[up].owner_class)?;
+        }
+        None
+    }
+
     /// Accessor consultation on a classed read: the getter's return joins
     /// the result (subscribing, so late getter evidence re-fires).
     fn accessor_read(&mut self, c: ClassId, name: NameId, user: (ConId, CtxId), out: &mut TypeSet) {
-        if let Some(&(Some(g), _)) = self.accessors.get(&(c, name)) {
+        if let Some((Some(g), _)) = self.class_accessor(c, name) {
             let r = self.engine.cell(CellKey::Ret {
                 script: g,
                 ctx: CTX0,
@@ -2152,7 +2187,7 @@ impl Solver<'_> {
     /// Accessor consultation on a classed write: the stored value binds
     /// the setter's first formal at the generic context.
     fn accessor_write(&mut self, c: ClassId, name: NameId, v: &TypeSet, user: (ConId, CtxId)) {
-        if let Some(&(_, Some(s))) = self.accessors.get(&(c, name)) {
+        if let Some((_, Some(s))) = self.class_accessor(c, name) {
             let dst = self.engine.cell(CellKey::Arg {
                 script: s,
                 arg: FormalIndex::new(0),

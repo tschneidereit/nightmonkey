@@ -215,6 +215,9 @@ pub enum Constraint {
     /// Allocation site: dst <- One(Alloc(sid, pc, ctx)) (heap semantics).
     /// `Snap` yields the ctx-free snapshot abstraction instead.
     Alloc { dst: CKey, pc: Pc, kind: AllocKind },
+    /// `obj` gets the getter or setter (`set`) `f` for `name`: `get name() {…}` in a
+    /// class or an object literal.
+    Accessor { obj: CKey, name: NameId, f: ScriptId, set: bool },
     /// dst <- op(a[, b]): the operand-sensitive arithmetic transfer
     /// (`types::arith_transfer`), which reads the operands' own claims
     /// rather than returning one generic numeric mask. `a_lit`/`b_lit` are
@@ -243,11 +246,12 @@ pub enum ConstraintKind {
     ElemBuiltin,
     KeyedRead,
     Alloc,
+    Accessor,
     Arith,
 }
 
 impl ConstraintKind {
-    pub const ALL: [ConstraintKind; 10] = [
+    pub const ALL: [ConstraintKind; 11] = [
         ConstraintKind::Move,
         ConstraintKind::Const,
         ConstraintKind::Read,
@@ -257,6 +261,7 @@ impl ConstraintKind {
         ConstraintKind::ElemBuiltin,
         ConstraintKind::KeyedRead,
         ConstraintKind::Alloc,
+        ConstraintKind::Accessor,
         ConstraintKind::Arith,
     ];
 
@@ -271,6 +276,7 @@ impl ConstraintKind {
             ConstraintKind::ElemBuiltin => "elem",
             ConstraintKind::KeyedRead => "keyed",
             ConstraintKind::Alloc => "alloc",
+            ConstraintKind::Accessor => "accessor",
             ConstraintKind::Arith => "arith",
         }
     }
@@ -288,6 +294,7 @@ impl Constraint {
             Constraint::ElemBuiltin { .. } => ConstraintKind::ElemBuiltin,
             Constraint::KeyedRead { .. } => ConstraintKind::KeyedRead,
             Constraint::Alloc { .. } => ConstraintKind::Alloc,
+            Constraint::Accessor { .. } => ConstraintKind::Accessor,
             Constraint::Arith { .. } => ConstraintKind::Arith,
         }
     }

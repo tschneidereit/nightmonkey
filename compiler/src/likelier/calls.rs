@@ -898,7 +898,7 @@ impl Solver<'_> {
     /// every same-name Read/Write constraint at its live contexts --
     /// registrations are rare (a handful per corpus), so the cons scan is
     /// cheap.
-    fn accessor_add(
+    pub(super) fn accessor_add(
         &mut self,
         c: super::types::ClassId,
         name: super::types::NameId,

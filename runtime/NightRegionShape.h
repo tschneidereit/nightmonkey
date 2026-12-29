@@ -78,6 +78,9 @@ namespace night {
   _(accessorAtomKindOff, 12)                                                   \
   _(accessorHolderPtrOff, 16)                                                  \
   _(accessorHolderShapeOff, 20)                                                \
+  _(accessorSlotEncOff, 24)                                                    \
+  _(accessorGetterSetterOff, 28)                                               \
+  _(accessorSlotOwnBit, 2)                                                     \
   /* The host-constant block at gEnv.propicGenPtr. Startup writes these    */  \
   /* words; compiled code loads them at these offsets. Two of the region   */  \
   /* bases below are NOT in the region table -- C++ recomputes them from   */  \

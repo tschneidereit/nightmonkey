@@ -99,11 +99,22 @@ bool NightPopulateGuardedChainPrim(JSContext* cx, JSObject* proto, jsid id,
                                    uint32_t maxHops, uint32_t* nHopsOut,
                                    uint32_t* protoPtrs, uint32_t* protoShapes,
                                    uint32_t* slotEncOut);
+// What the compiled accessor arm needs to call the scripted getter or setter that a
+// receiver of shape `recvShape` has, and to check that it still has it.
+struct NightAccessor {
+  uint64_t callee;
+  uint32_t recvShape;
+  uint32_t holderPtr;
+  uint32_t holderShape;
+  // The holder's slot, as in a get IC's way, and the `GetterSetter` in it. With
+  // `Night_accessorSlotOwnBit`, the slot is the receiver's own.
+  uint32_t slotEnc;
+  uint32_t getterSetter;
+};
 // Accessor-call cache populate: resolve `id` on the proto chain to a scripted
-// getter/setter and yield the guard words the compiled accessor arm checks.
+// getter/setter.
 bool NightPrimeAccessor(JSContext* cx, JSObject* obj, jsid id, bool wantSetter,
-                        uint64_t* calleeOut, uint32_t* recvShapeOut,
-                        uint32_t* holderPtrOut, uint32_t* holderShapeOut);
+                        NightAccessor* out);
 // Inline SetProp-IC populate: an own writable data slot the inline hit path
 // can store to (encoded slot for the address, absolute slot for the barrier
 // edge).

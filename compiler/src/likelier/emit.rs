@@ -2172,6 +2172,8 @@ impl Solver<'_> {
         // target also resolves the site as a scripted call so the
         // accessor-call arm inherits the likely-callee machinery (funcidx
         // patch, typed entries).
+        // A site whose accessor isn't known probes for one.
+        facts.accessor_names.extend(self.tables.accessor_defs.iter().copied());
         if !self.accessors.is_empty() {
             for &(_, n) in self.accessors.keys() {
                 facts.accessor_names.insert(n);
@@ -2188,7 +2190,7 @@ impl Solver<'_> {
                 let Some(&c) = self.site_recv_class.get(&site).and_then(Agreed::get) else {
                     continue;
                 };
-                let Some(&(g, s)) = self.accessors.get(&(c, name)) else {
+                let Some((g, s)) = self.class_accessor(c, name) else {
                     continue;
                 };
                 let target = if is_write { s } else { g };

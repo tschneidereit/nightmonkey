@@ -15,6 +15,7 @@
 #include "mozilla/Maybe.h"
 
 #include "runtime/Night.h"  // js::night::NightAddPropCheck
+#include "runtime/NightRegionShape.h"  // Night_accessorSlotOwnBit
 #include "vm/JSContext.h"
 #include "vm/JSFunction.h"
 #include "vm/JSObject.h"
@@ -546,11 +547,13 @@ bool NightPopulateGuardedChainPrim(JSContext* cx, JSObject* proto, jsid id,
 // Accessor-call cache populate: resolve `id` on the receiver's proto chain
 // to a SCRIPTED getter/setter, yielding the guard words the compiled
 // accessor arm needs (receiver shape word, holder pointer + shape word,
-// callee value). Tenured-only for the cached pointers (the region is
-// zeroed on major GC; minor GCs must not be able to move a cached cell).
+// callee value). Another object of the receiver's shape can have other
+// functions as its own accessors, so for one of these, the compiled arm
+// compares the slot of the object that it has. Tenured-only for the cached
+// pointers (the region is zeroed on major GC, and minor GCs must not be able to
+// move a cached cell).
 bool NightPrimeAccessor(JSContext* cx, JSObject* obj, jsid id, bool wantSetter,
-                        uint64_t* calleeOut, uint32_t* recvShapeOut,
-                        uint32_t* holderPtrOut, uint32_t* holderShapeOut) {
+                        NightAccessor* out) {
   if (!obj->is<NativeObject>()) {
     return false;
   }
@@ -568,13 +571,32 @@ bool NightPrimeAccessor(JSContext* cx, JSObject* obj, jsid id, bool wantSetter,
           !fnobj->as<JSFunction>().hasBaseScript()) {
         return false;
       }
-      if (gc::IsInsideNursery(fnobj) || gc::IsInsideNursery(cur)) {
+      // The caller compares the slot's `GetterSetter`, since an accessor can be
+      // redefined without a change of the holder's shape
+      // (`HadGetterSetterChange`). No other one can have its address before the
+      // next major GC, which clears the cache.
+      if (gc::IsInsideNursery(fnobj) || gc::IsInsideNursery(cur) ||
+          gc::IsInsideNursery(gs)) {
         return false;
       }
-      *calleeOut = JS::ObjectValue(*fnobj).asRawBits();
-      *recvShapeOut = uint32_t(reinterpret_cast<uintptr_t>(recv->shape()));
-      *holderPtrOut = uint32_t(reinterpret_cast<uintptr_t>(cur));
-      *holderShapeOut = uint32_t(reinterpret_cast<uintptr_t>(cur->shape()));
+      // The two shapes only cover changes to the prototypes in between while
+      // the holder supports teleporting (see PopulateGetFrom).
+      if (hops > 1 && cur->hasInvalidatedTeleporting()) {
+        return false;
+      }
+      uint32_t slot = prop->slot();
+      uint32_t nfixed = cur->numFixedSlots();
+      out->callee = JS::ObjectValue(*fnobj).asRawBits();
+      out->recvShape = uint32_t(reinterpret_cast<uintptr_t>(recv->shape()));
+      out->holderPtr = uint32_t(reinterpret_cast<uintptr_t>(cur));
+      out->holderShape = uint32_t(reinterpret_cast<uintptr_t>(cur->shape()));
+      out->slotEnc = slot < nfixed
+                         ? uint32_t(NativeObject::getFixedSlotOffset(slot))
+                         : uint32_t((slot - nfixed) * sizeof(JS::Value)) | 1;
+      if (hops == 0) {
+        out->slotEnc |= js::night::Night_accessorSlotOwnBit;
+      }
+      out->getterSetter = uint32_t(reinterpret_cast<uintptr_t>(gs));
       return true;
     }
     JSObject* proto = cur->staticPrototype();

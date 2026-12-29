@@ -415,27 +415,29 @@ static const uint32_t kAppendCacheRowBytes =
 
 // Accessor-call cache (sized through NightRegionShape.h): entries
 // [callee u64, recvShape, atomId << 1 | kind, holderPtr, holderShape,
-// pad], (recvShape, atom^kind)-hashed, GC-zeroed. The base rides its own
+// slotEnc, getterSetter], (recvShape, atom^kind)-hashed, GC-zeroed. The base rides its own
 // region-table slot (ABI v5); images from older tools leave it 0 =
 // disabled.
 static const uint32_t kAccessorCacheRows = js::night::Night_accessorCacheRows;
 static const uint32_t kAccessorCacheRowBytes =
     js::night::Night_accessorCacheRowBytes;
 
-static void WriteAccessorEntry(JSContext* cx, uint32_t recvShape, uint32_t atomId,
-                               uint32_t kind, uint64_t callee,
-                               uint32_t holderPtr, uint32_t holderShape) {
+static void WriteAccessorEntry(JSContext* cx,
+                               const js::night::NightAccessor& a,
+                               uint32_t atomId, uint32_t kind) {
   uint32_t ak = (atomId << 1) | kind;
-  uint32_t h = ((recvShape >> 3) * 2654435761u) ^ (ak * 0x9e3779b9u);
+  uint32_t h = ((a.recvShape >> 3) * 2654435761u) ^ (ak * 0x9e3779b9u);
   uint32_t idx = h & (kAccessorCacheRows - 1);
   uint32_t* e =
       LinMem<uint32_t>(RtEnv(cx).accessorCachePtr + idx * kAccessorCacheRowBytes);
   e[2] = 0;  // shape word first cleared, last written: validity marker
-  memcpy(e, &callee, sizeof(callee));
+  memcpy(e, &a.callee, sizeof(a.callee));
   e[3] = ak;
-  e[4] = holderPtr;
-  e[5] = holderShape;
-  e[2] = recvShape;
+  e[4] = a.holderPtr;
+  e[5] = a.holderShape;
+  e[6] = a.slotEnc;
+  e[7] = a.getterSetter;
+  e[2] = a.recvShape;
 }
 // Prime the dense-append cache row for `no`'s shape. Called from the
 // generic set-element helper's dense fast path AFTER a successful
@@ -3265,11 +3267,10 @@ uint32_t night_runtime_get_prop_ic_miss(JSContext* cx, uint32_t top,
   } else if (obj->is<js::NativeObject>() && RtEnv(cx).accessorCachePtr) {
     // BOTH slot populates refused: likely a proto-chain GETTER --
     // prime the accessor-call cache for the compiled accessor arm.
-    uint64_t callee;
-    uint32_t rs, hp, hs;
+    js::night::NightAccessor getter;
     if (js::night::NightPrimeAccessor(cx, obj, id, /*wantSetter=*/false,
-                                      &callee, &rs, &hp, &hs)) {
-      WriteAccessorEntry(cx, rs, atomId, /*kind=*/0, callee, hp, hs);
+                                      &getter)) {
+      WriteAccessorEntry(cx, getter, atomId, /*kind=*/0);
     }
   }
   WriteNightOut(top, res.get().asRawBits());
@@ -3913,11 +3914,10 @@ static uint32_t SetPropIcMiss(JSContext* cx, uint32_t top, uint64_t recv,
       // Populate refused with "no own property": the set may have run a
       // proto-chain SETTER -- prime the accessor-call cache so the
       // compiled accessor arm dispatches it directly from here on.
-      uint64_t callee;
-      uint32_t rs, hp, hs;
+      js::night::NightAccessor setter;
       if (js::night::NightPrimeAccessor(cx, obj, id, /*wantSetter=*/true,
-                                        &callee, &rs, &hp, &hs)) {
-        WriteAccessorEntry(cx, rs, atomId, /*kind=*/1, callee, hp, hs);
+                                        &setter)) {
+        WriteAccessorEntry(cx, setter, atomId, /*kind=*/1);
       }
     }
   }
@@ -6196,6 +6196,13 @@ bool night_runtime_get_prop_super(JSContext* cx, uint32_t top,
   JS::RootedValue res(cx);
   if (!js::GetProperty(cx, obj, receiver, id, &res)) {
     return false;
+  }
+  if (obj->is<js::NativeObject>() && RtEnv(cx).accessorCachePtr) {
+    js::night::NightAccessor getter;
+    if (js::night::NightPrimeAccessor(cx, obj, id, /*wantSetter=*/false,
+                                      &getter)) {
+      WriteAccessorEntry(cx, getter, atomId, /*kind=*/0);
+    }
   }
   WriteNightOut(top, res.get().asRawBits());
   return true;
