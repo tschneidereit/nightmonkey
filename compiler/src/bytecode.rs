@@ -92,6 +92,13 @@ pub struct ScriptPos {
 }
 
 impl Script {
+    /// Whether the script is the constructor of a class with a heritage
+    /// clause, whose `this` is uninitialized until it calls `super`. Every
+    /// such script, and no other, has a `CheckReturn`.
+    pub fn is_derived_class_ctor(&self) -> bool {
+        self.is_class_ctor && self.parser().opcodes().any(|op| op == JSOp::CheckReturn)
+    }
+
     /// The innermost scope note that covers `pc`: the last one, since notes are
     /// nested and ordered by their start. Where `break`, `continue` or `return`
     /// leaves a block, a note in that of the block has the scope outside of it.

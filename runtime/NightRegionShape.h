@@ -227,7 +227,9 @@ namespace night {
   _(allocCellTenuredShapeOff, 40)                                              \
   /* js::gc::AllocSite::nurseryAllocCount                                  */  \
   _(allocSiteCountOff, 16)                                                     \
-  _(constructCellBytes, 56)                                                    \
+  _(constructCellBytes, 72)                                                    \
+  /* The objects past the prototype on the chain that a construct row checks */ \
+  _(constructCellMoreProtos, 3)                                                \
   /* Per-binding value-fuse cells (gGlobalVals, after the slot rows):      */  \
   /* [bits u64 @0][fuse word u32 @8][pad]. Fuse states: 0 unarmed, 1       */  \
   /* armed (bits are the value), 2 blown, 3 armed with the binding's       */  \

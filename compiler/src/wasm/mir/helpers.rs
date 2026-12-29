@@ -26,7 +26,11 @@ use waffle::{Block, Func, Module, Operator, Type};
 /// user code, no user-visible heap. It lives here rather than in `translate`
 /// so it sits next to the inline probe it has to agree with, and reads the
 /// same layout constants.
-pub fn build_call_classify_helper(m: &mut Module, mem: waffle::Memory, fn_class_slot: u32) -> Func {
+///
+/// If `construct` is set, builds `night_construct_classify` for the sites of a
+/// `new`, which also accepts class constructors. The caller tests that the
+/// callee is a constructor.
+pub fn build_call_classify_helper(m: &mut Module, mem: waffle::Memory, fn_class_slot: u32, construct: bool) -> Func {
     use crate::wasm::translate::RawEmit;
     use waffle::{FuncDecl, SignatureData};
     let sig = m.signatures.push(SignatureData {
@@ -92,7 +96,7 @@ pub fn build_call_classify_helper(m: &mut Module, mem: waffle::Memory, fn_class_
     let class_k = e.i32c(FUNCTION_KIND_CLASS_CTOR);
     let is_class = e.bin(Operator::I32Eq, kind, class_k, Type::I32);
     let c3 = e.body.add_block();
-    e.condbr(is_class, fail, c3);
+    e.condbr(is_class, if construct { c3 } else { fail }, c3);
 
     e.cur = c3;
     let script = e.ld32(ptr, FUNC_SCRIPT_SLOT_OFFSET);
@@ -146,7 +150,7 @@ pub fn build_call_classify_helper(m: &mut Module, mem: waffle::Memory, fn_class_
 
     m.funcs.push(FuncDecl::Body(
         sig,
-        "night_call_classify".to_string(),
+        (if construct { "night_construct_classify" } else { "night_call_classify" }).to_string(),
         e.body,
     ))
 }

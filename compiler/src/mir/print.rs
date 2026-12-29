@@ -216,6 +216,7 @@ pub fn type_str_in(m: Option<&Module>, t: &Type) -> String {
         Type::Fact(FactKind::Fuse(f)) => write!(s, "fact.fuse({f})").unwrap(),
         Type::Fact(FactKind::Binding(b)) => write!(s, "fact.binding({b})").unwrap(),
         Type::Fact(FactKind::BindingFn(b)) => write!(s, "fact.binding_fn({b})").unwrap(),
+        Type::Fact(FactKind::Private(a)) => write!(s, "fact.private({})", atom(m, *a)).unwrap(),
         Type::Fact(FactKind::NativeIntact(n)) => write!(s, "fact.native({n})").unwrap(),
     }
     s
@@ -328,6 +329,7 @@ pub fn mnemonic(op: &Opcode) -> String {
         CheckBinding(_, BindingCheck::Write) => "check.binding.write".into(),
         CheckBinding(_, BindingCheck::Fn) => "check.binding.fn".into(),
         CheckNative(_) => "check.native".into(),
+        CheckPrivate(..) => "check.private".into(),
         AccessorProbe(..) => "accessor.probe".into(),
         Jump => "jump".into(),
         Br => "br".into(),
@@ -383,6 +385,7 @@ pub fn mnemonic(op: &Opcode) -> String {
         JsBoxThis => "js.box_this".into(),
         JsBindGName(_) => "js.bindgname".into(),
         JsLambda(_) => "js.lambda".into(),
+        CallEnv => "call.env".into(),
         JsThrow => "js.throw".into(),
         ArgsObject => "args.object".into(),
         RestArray(_) => "args.rest".into(),
@@ -420,7 +423,6 @@ pub fn mnemonic(op: &Opcode) -> String {
             RtOp::GlobalThis => "js.rt.globalthis",
             RtOp::BigInt(_) => "js.rt.bigint",
             RtOp::MutateProto => "js.rt.mutateproto",
-            RtOp::CheckPrivateField(..) => "js.rt.checkprivatefield",
             RtOp::CheckIsObj(_) => "js.rt.checkisobj",
             RtOp::CloseIter(_) => "js.rt.closeiter",
             RtOp::OptimizeSpreadCall => "js.rt.optimizespreadcall",
@@ -433,8 +435,6 @@ pub fn mnemonic(op: &Opcode) -> String {
             RtOp::DelName(_) => "js.rt.delname",
             RtOp::BindVar => "js.rt.bindvar",
             RtOp::InitElemGetSet(_) => "js.rt.initelemgetset",
-            RtOp::SuperBase => "js.rt.superbase",
-            RtOp::SuperFun => "js.rt.superfun",
             RtOp::GetPropSuper(_) => "js.rt.getpropsuper",
             RtOp::GetElemSuper => "js.rt.getelemsuper",
             RtOp::SetPropSuper(_, false) => "js.rt.setpropsuper",
@@ -511,6 +511,10 @@ pub fn mnemonic(op: &Opcode) -> String {
         EnvParent => "env.parent".into(),
         EnvLoad(_) => "env.load".into(),
         EnvStore(_) => "env.store".into(),
+        PrivateKey(_) => "private.key".into(),
+        PrivateHas(_, true) => "private.has".into(),
+        PrivateHas(_, false) => "private.lacks".into(),
+        PrivateCheck(..) => "private.check".into(),
         Call => "call".into(),
         CallIter => "call.iter".into(),
         CallIntrinsic => "call.intrinsic".into(),
@@ -522,6 +526,8 @@ pub fn mnemonic(op: &Opcode) -> String {
         NewThisInit { .. } => "new_this.init".into(),
         FnIsCtor => "fn.is_ctor".into(),
         ArrayAppend => "array.append".into(),
+        SuperFun => "super.fun".into(),
+        SuperBase => "super.base".into(),
         ObjEmulatesUndef => "obj.emulates_undef".into(),
         Restamp(_) => "restamp".into(),
         StampFresh(_) => "stamp.fresh".into(),
@@ -599,6 +605,8 @@ fn immediates(m: &Module, op: &Opcode) -> Option<String> {
         CheckFuse(f) => f.to_string(),
         CheckBinding(b, _) | LoadGName(b) | StoreGName(b) => b.to_string(),
         CheckNative(n) | CallNative(n) => n.to_string(),
+        CheckPrivate(a, s) => format!("{}, {s}", atom(Some(m), *a)),
+        PrivateKey(a) | PrivateHas(a, _) => atom(Some(m), *a),
         AccessorProbe(a, set) => {
             let mut s = atom(Some(m), *a);
             if *set {
@@ -614,7 +622,7 @@ fn immediates(m: &Module, op: &Opcode) -> Option<String> {
             k.to_string()
         }
         JsRt(RtOp::DelProp(a, _)) | JsRt(RtOp::Intrinsic(a)) | JsRt(RtOp::GetNameTypeof(a)) => atom(Some(m), *a),
-        JsRt(RtOp::CheckPrivateField(c, k)) | JsRt(RtOp::PushEnv(c, k)) => format!("{c}, {k}"),
+        PrivateCheck(c, k) | JsRt(RtOp::PushEnv(c, k)) => format!("{c}, {k}"),
         JsRt(RtOp::GetName(a, k)) | JsRt(RtOp::BindName(a, k)) => format!("{}, {k}", atom(Some(m), *a)),
         JsRt(RtOp::DelName(a)) | JsRt(RtOp::SetName(a, _)) | JsRt(RtOp::GetPropSuper(a)) | JsRt(RtOp::SetPropSuper(a, _))
         | JsRt(RtOp::GetBoundName(a)) | JsRt(RtOp::NewPrivateName(a)) => {
@@ -696,6 +704,13 @@ pub fn print_module(m: &Module) -> String {
         out.push_str("module {\n");
         for (_, a) in m.atoms.iter() {
             writeln!(out, "  atom {}", atom_str(a)).unwrap();
+        }
+        for (&a, p) in &m.privates {
+            write!(out, "  private {} = {} of {}", atom(Some(m), a), p.index, atom(Some(m), p.leader)).unwrap();
+            if let Some(s) = p.symbol {
+                write!(out, " symbol={s}").unwrap();
+            }
+            writeln!(out).unwrap();
         }
         for (k, l) in &m.layouts {
             let fields: Vec<_> = l

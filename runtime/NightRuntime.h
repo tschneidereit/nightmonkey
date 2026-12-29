@@ -852,15 +852,22 @@ bool night_runtime_init_elem_getset(JSContext* cx, uint32_t top, uint64_t obj,
 // `CheckPrivateField`: private-field brand/presence check. `obj`/`key` are the
 // receiver and the private-name symbol; `cond`/`kind` are the ThrowCondition
 // and ThrowMsgKind immediate bytes. Writes the presence bool to the out-slot;
-// may throw per the ThrowCondition. May GC.
+// may throw per the ThrowCondition. May GC. If `cellAddr` isn't 0, fills that
+// call cell with the name, the receiver's shape and the result, for the next
+// receiver of the same shape.
 NIGHT_RUNTIME_EXPORT(night_runtime_check_private_field)
 bool night_runtime_check_private_field(JSContext* cx, uint32_t top,
                                        uint64_t obj, uint64_t key,
-                                       uint32_t cond, uint32_t kind);
+                                       uint32_t cond, uint32_t kind,
+                                       uint32_t cellAddr);
 
 // `NewPrivateName atomId`: create a fresh private-name symbol whose description
 // is the atom `atomId` (a `#x` class member). Writes the boxed symbol to the
 // out-slot. May GC.
+NIGHT_RUNTIME_EXPORT(night_runtime_adopt_private_names)
+uint32_t night_runtime_adopt_private_names(JSContext* cx, uint32_t env,
+                                           uint32_t atomId);
+
 NIGHT_RUNTIME_EXPORT(night_runtime_new_private_name)
 bool night_runtime_new_private_name(JSContext* cx, uint32_t top,
                                     uint32_t atomId);

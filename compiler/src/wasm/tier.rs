@@ -66,11 +66,12 @@ pub struct TierStatus {
 
 impl TierStatus {
     /// Interpreted for a reason the coverage gate does not accept, or
-    /// declined by any tier for a compiler bug (a `BUG:` reason): a
-    /// fallback to a lower tier must not hide one.
+    /// declined by any tier for a compiler bug: a `BUG:` reason, or a body that
+    /// was built but that the lowering can't translate. A fallback to a lower
+    /// tier must not hide one.
     pub fn is_gap(&self) -> bool {
         (self.tier == Tier::Interp && !self.declines.iter().any(|d| d.allowed))
-            || self.declines.iter().any(|d| d.reason.contains("BUG:"))
+            || self.declines.iter().any(|d| d.reason.contains("BUG:") || d.reason.starts_with("lowering:"))
     }
 }
 
@@ -209,5 +210,10 @@ mod tests {
         assert!(st.is_gap());
         c.record(ScriptId::new(4), st, false);
         assert!(c.check_strict().is_err());
+        let st = TierStatus {
+            tier: Tier::Baseline,
+            declines: vec![Decline::new(Tier::Mir, "lowering: no such op")],
+        };
+        assert!(st.is_gap());
     }
 }

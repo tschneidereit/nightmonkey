@@ -17,8 +17,11 @@ pub mod dump;
 pub mod emit;
 pub mod engine;
 pub mod heap;
+pub mod initializers;
+pub mod privates;
 pub mod scan;
 pub mod stats;
+pub mod supers;
 pub mod types;
 pub mod viz;
 
@@ -323,6 +326,7 @@ impl<'a> Solver<'a> {
             set: names.intern_str("set"),
             define_property: names.intern_str("defineProperty"),
         };
+        let private_names = privates::collect(source, &mut names);
         let mut engine = Engine::default();
         engine.elems_name = Some(names_of.elems);
         Solver {
@@ -333,6 +337,9 @@ impl<'a> Solver<'a> {
             names,
             tables: scan::ScanTables {
                 viz: opts.diagnostics.viz.is_some(),
+                initializers: initializers::collect(source),
+                private_names,
+                supers: supers::collect(source),
                 ..Default::default()
             },
             heap: heap::Heap::default(),
@@ -690,5 +697,6 @@ pub fn analyze(
     // The string table travels on with the facts: every `NameId` in them
     // resolves through it, and the translator takes it over from here.
     facts.names = std::mem::take(&mut sv.names);
+    facts.private_names = std::mem::take(&mut sv.tables.private_names);
     facts
 }

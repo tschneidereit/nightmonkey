@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::mir::entity::{Block, EntityRef, Inst, Value};
 use crate::mir::func::{Edge, EdgeArg, Func, RootKind, ValueDef};
 use crate::mir::module::Module;
-use crate::mir::ops::{effects, signature, ArithOp, Effects, KillSite, Opcode, SuccRole};
+use crate::mir::ops::{effects, signature, ArithOp, ConstVal, Effects, KillSite, Opcode, SuccRole};
 use crate::mir::types::{is_subtype, IRange, KillPattern, LayoutState, Type};
 
 /// A guard's identity: its op (with its static params) and its operand.
@@ -56,6 +56,7 @@ pub(super) fn is_guard(op: &Opcode) -> bool {
             | Opcode::MethodLoad { .. }
             | Opcode::CheckFuse(_)
             | Opcode::CheckBinding(..)
+            | Opcode::CheckPrivate(..)
             | Opcode::IntToI32
             | Opcode::GuardRange(_)
             | Opcode::F64ToIntExact
@@ -826,6 +827,7 @@ pub fn optimize(m: &Module, f: &mut Func) -> usize {
     }
     let mut promoted = false;
     let mut pea_done = false;
+    let mut sunk_new = false;
     loop {
         // Before the passes that value-number and hoist reads: a receiver
         // proven by an earlier round's folding makes more loads slot
@@ -840,6 +842,8 @@ pub fn optimize(m: &Module, f: &mut Func) -> usize {
             total += trunc_demand(m, f);
         }
         let n = fold_guards(m, f)
+            + forward_actuals(f)
+            + fold_restamps(m, f)
             + if MEM_VN { crate::mir::mem::mem_vn(m, f) } else { 0 }
             + if SROA { crate::mir::mem::sroa(m, f) } else { 0 }
             + fold_unbox(f)
@@ -862,6 +866,14 @@ pub fn optimize(m: &Module, f: &mut Func) -> usize {
             // Then, once each, partial escape analysis and loop-carried
             // caching (neither must see its own materializations,
             // write-backs and reloads as accesses), and the passes again.
+            if SINK_NEW && !sunk_new {
+                sunk_new = true;
+                let p = crate::mir::sink_new::sink_new(m, f);
+                if p > 0 {
+                    total += p;
+                    continue;
+                }
+            }
             if PEA && !pea_done {
                 pea_done = true;
                 let p = crate::mir::pea::pea(m, f);
@@ -1053,6 +1065,9 @@ const MEM_VN: bool = true;
 
 /// Whether `mem::sroa` runs.
 const SROA: bool = true;
+
+/// Whether `sink_new::sink_new` runs (a constructed object made at its stamp).
+const SINK_NEW: bool = true;
 
 /// Whether `pea::pea` runs (literal objects virtual until they escape).
 const PEA: bool = true;
@@ -1879,13 +1894,165 @@ pub(crate) fn replace_values(f: &mut Func, subst: &BTreeMap<Value, Value>) -> us
 /// Whether `sink_to_exits` runs.
 const SINK_TO_EXITS: bool = true;
 
+/// The actuals that an inlined callee reads (`arguments[k]`) are the operands
+/// of its `inline.enter`: a read of one is that operand. Not a formal that the
+/// frame may hold another value for. Returns how many it replaced.
+pub fn forward_actuals(f: &mut Func) -> usize {
+    let mut enter: BTreeMap<u32, Option<Inst>> = BTreeMap::new();
+    let mut stored: BTreeSet<(u32, u32)> = BTreeSet::new();
+    let mut reads = vec![];
+    for &b in &f.layout {
+        for &i in &f.blocks[b].insts {
+            let fr = f.inst_frame[i];
+            match f.insts[i].op {
+                Opcode::InlineEnter => {
+                    enter.entry(fr).and_modify(|e| *e = None).or_insert(Some(i));
+                }
+                Opcode::FrameStore(k) => {
+                    stored.insert((fr, k));
+                }
+                Opcode::ActualArgOr(k) if fr != 0 => reads.push((i, fr, k)),
+                _ => {}
+            }
+        }
+    }
+    let mut n = 0;
+    for (i, fr, k) in reads {
+        let Some(&Some(e)) = enter.get(&fr) else { continue };
+        let fd = &f.inline_frames[fr as usize - 1];
+        let (formals, argc) = (fd.shape.formals, fd.argc.unwrap_or(fd.shape.formals));
+        // Slot 0 is `this`.
+        if k < formals && stored.contains(&(fr, k + 1)) {
+            continue;
+        }
+        let ty = f.values[f.insts[i].results[0]].ty;
+        if k >= argc {
+            if !is_subtype(&crate::mir::ops::const_val_type(ConstVal::Undefined), &ty) {
+                continue;
+            }
+            f.insts[i].op = Opcode::ConstVal(ConstVal::Undefined);
+        } else {
+            let v = f.insts[e].args[2 + k as usize];
+            let vt = f.values[v].ty;
+            if !matches!(vt, Type::Val(_)) || !is_subtype(&vt, &ty) || !vt.killable_components().is_empty() {
+                continue;
+            }
+            f.insts[i].op = Opcode::Weaken;
+            f.insts[i].args = vec![v];
+        }
+        n += 1;
+    }
+    n
+}
+
+/// Removes each `restamp` of an object that `publish_layout` just stamped with
+/// the same layout. Returns how many it removed.
+pub fn fold_restamps(m: &Module, f: &mut Func) -> usize {
+    let mut preds: BTreeMap<Block, Vec<Inst>> = BTreeMap::new();
+    for &b in &f.layout {
+        if let Some(t) = f.terminator(b) {
+            for e in &f.insts[t].succs {
+                preds.entry(e.block).or_default().push(t);
+            }
+        }
+    }
+    let mut gone = BTreeSet::new();
+    for &b in &f.layout {
+        for &i in &f.blocks[b].insts {
+            let Opcode::Restamp(r) = f.insts[i].op else { continue };
+            let o = crate::mir::mem::root(f, f.insts[i].args[0], &preds);
+            let ValueDef::Result(p, 0) = f.values[o].def else { continue };
+            let key = f.values[o].ty.obj_info().and_then(|o| o.layout).map(|c| c.keys);
+            if f.insts[p].op == Opcode::PublishLayout
+                && key.is_some_and(|k| k.lo == k.hi && k.lo.get() == m.restamps[r as usize][0])
+            {
+                gone.insert(i);
+            }
+        }
+    }
+    if !gone.is_empty() {
+        for b in f.layout.clone() {
+            f.blocks[b].insts.retain(|i| !gone.contains(i));
+        }
+    }
+    gone.len()
+}
+
+/// `inline.enter` takes its operands in any representation: a box made for it
+/// is not needed.
+fn unbox_enters(f: &mut Func) {
+    for b in f.layout.clone() {
+        for i in f.blocks[b].insts.clone() {
+            if f.insts[i].op != Opcode::InlineEnter {
+                continue;
+            }
+            for k in 1..f.insts[i].args.len() {
+                let mut v = f.insts[i].args[k];
+                while let ValueDef::Result(j, 0) = f.values[v].def {
+                    match f.insts[j].op {
+                        Opcode::Weaken => v = f.insts[j].args[0],
+                        Opcode::Box | Opcode::BoxDouble => {
+                            let x = f.insts[j].args[0];
+                            if f.values[x].ty.killable_components().is_empty() {
+                                f.insts[i].args[k] = x;
+                            }
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether block `u` runs at most once for each time that `b`, which
+/// dominates it, does: walking back from `u` reaches `b` without meeting `u`.
+/// Gives up (false) after a few blocks.
+fn at_most_once(preds: &BTreeMap<Block, Vec<Block>>, b: Block, u: Block) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut work = vec![u];
+    while let Some(x) = work.pop() {
+        for &p in preds.get(&x).map(Vec::as_slice).unwrap_or(&[]) {
+            if p == u || seen.len() > 32 {
+                return false;
+            }
+            if p != b && seen.insert(p) {
+                work.push(p);
+            }
+        }
+    }
+    true
+}
+
 /// §10.4: a value only exits use (a `box` of a value no fence can weaken,
 /// the global object) is made on their paths, not on the hot one: a copy
-/// at the head of each exit block that uses it, and none where it was.
+/// at the head of each exit block that uses it, and none where it was. So is
+/// one that a single other block uses, if that block runs no more often.
 /// Its operands dominated the original, and so every exit block it
 /// reached; a value with killable type components is left alone (its
 /// live range would cross the fences the original's ended before).
 pub fn sink_to_exits(f: &mut Func) -> usize {
+    unbox_enters(f);
+    let mut total = 0;
+    // A sunk `weaken` leaves its operand to sink next.
+    for _ in 0..3 {
+        let n = sink_once(f);
+        total += n;
+        if n == 0 {
+            break;
+        }
+    }
+    total
+}
+
+fn sink_once(f: &mut Func) -> usize {
+    let mut bpreds: BTreeMap<Block, Vec<Block>> = BTreeMap::new();
+    for &b in &f.layout {
+        for s in f.succs(b) {
+            bpreds.entry(s).or_default().push(b);
+        }
+    }
     let is_exit = |f: &Func, b: Block| {
         f.terminator(b).is_some_and(|t| {
             matches!(f.insts[t].op, Opcode::Exit { .. } | Opcode::ExitThrow { .. } | Opcode::ExitInline { .. })
@@ -1914,8 +2081,8 @@ pub fn sink_to_exits(f: &mut Func) -> usize {
         for i in f.blocks[b].insts.clone() {
             let d = f.insts[i].clone();
             let sinkable = match d.op {
-                Opcode::GlobalObject | Opcode::GlobalLexicalEnv => true,
-                Opcode::Box => d
+                Opcode::GlobalObject | Opcode::GlobalLexicalEnv | Opcode::PrivateKey(_) => true,
+                Opcode::Box | Opcode::BoxDouble | Opcode::Weaken => d
                     .args
                     .iter()
                     .all(|&a| !matches!(f.values[a].ty, Type::Raw(_)) && f.values[a].ty.killable_components().is_empty()),
@@ -1926,7 +2093,11 @@ pub fn sink_to_exits(f: &mut Func) -> usize {
                 continue;
             }
             let Some(ub) = use_blocks.get(&r) else { continue };
-            if ub.contains(&b) || !ub.iter().all(|&u| is_exit(f, u)) {
+            if ub.contains(&b) {
+                continue;
+            }
+            let mut other = ub.iter().filter(|&&u| !is_exit(f, u));
+            if other.next().is_some_and(|&u| other.next().is_some() || !at_most_once(&bpreds, b, u)) {
                 continue;
             }
             let ty = f.values[r].ty;
@@ -2220,6 +2391,8 @@ pub fn licm(m: &Module, f: &mut Func) -> usize {
                         | Opcode::ConstI32(_)
                         | Opcode::ConstF64(_)
                         | Opcode::ConstBool(_)
+                        | Opcode::PrivateKey(_)
+                        | Opcode::PrivateHas(..)
                         | Opcode::Box
                         | Opcode::BoxDouble
                         | Opcode::Weaken
@@ -2282,6 +2455,7 @@ fn hoistable_guard(op: &Opcode) -> bool {
             | Opcode::GuardScript(_)
             | Opcode::CheckFuse(_)
             | Opcode::CheckBinding(..)
+            | Opcode::CheckPrivate(..)
             | Opcode::IntToI32
             | Opcode::GuardRange(_)
             | Opcode::F64ToIntExact
@@ -2534,6 +2708,7 @@ pub fn hoist_reads(m: &Module, f: &mut Func) -> usize {
             && fx.kill.is_empty()
             && matches!(fx.flags, crate::mir::ops::FlagsEffect::Bits(b) if b == crate::mir::ops::FlagBits::NONE)
     };
+    let private = crate::mir::verify::private_checks(f, &cfg.rpo);
     for li in 0..f.loops.len() {
         let l = f.loops[li].clone();
         let Some(entry) = l.entry.clone() else { continue };
@@ -2641,7 +2816,14 @@ pub fn hoist_reads(m: &Module, f: &mut Func) -> usize {
             }
             let tys: Vec<Type> = d.args.iter().map(|&v| f.values[v].ty).collect();
             match d.op {
-                Opcode::Jump | Opcode::GetPropData(_) => {}
+                Opcode::Jump => {}
+                // A read by a private name needs the check of its scope.
+                Opcode::GetPropData(a) => {
+                    let checked = |leader| private.get(&p0).is_some_and(|c| c.contains(&leader));
+                    if m.privates.get(&a).is_some_and(|p| !checked(p.leader)) {
+                        return false;
+                    }
+                }
                 ref op if hoistable_guard(op) && !matches!(op, Opcode::CheckFuse(_) | Opcode::CheckBinding(..)) => {}
                 ref op if !op.is_terminator() => {
                     if matches!(op, Opcode::FrameStore(_)) {

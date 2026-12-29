@@ -371,8 +371,8 @@ reason.
     decline with its reason, then a summary.
   - `--strict-coverage` fails the compilation if a script is interpreted
     for any reason but `ForceInterpreter`, or if any tier declined one
-    with a `BUG:` reason. That is how a test lane proves it ran compiled
-    code.
+    with a `BUG:` or `lowering:` reason. The test lanes use it, so that
+    they can't pass without running compiled code.
 - **In-process options**: `NIGHT_OPTIONS` is passed by
   `scripts/inproc-shell.sh.in` to the shell's `--night-options`, and on
   to the in-process batch. `Options::apply_flag` parses it, as it does

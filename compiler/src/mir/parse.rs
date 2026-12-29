@@ -668,6 +668,12 @@ impl Parser {
             "raw.tadata" => Type::Raw(RawKind::TaData),
             "w32" => Type::W32,
             "w64" => Type::W64,
+            "fact.private" => {
+                self.expect_punct("(")?;
+                let a = self.atom()?;
+                self.expect_punct(")")?;
+                Type::Fact(FactKind::Private(a))
+            }
             "fact.fuse" | "fact.binding" | "fact.binding_fn" | "fact.native" => {
                 self.expect_punct("(")?;
                 let k = match w.as_str() {
@@ -858,6 +864,20 @@ impl Parser {
                         None
                     };
                     self.m.bindings.push(BindingDef { name, claim, slot, lexical, pred });
+                }
+                "private" => {
+                    let name = self.atom()?;
+                    self.expect_punct("=")?;
+                    let index = self.int()?;
+                    self.expect_word("of")?;
+                    let leader = self.atom()?;
+                    let symbol = if self.eat_word("symbol") {
+                        self.expect_punct("=")?;
+                        Some(self.int()?)
+                    } else {
+                        None
+                    };
+                    self.m.privates.insert(name, PrivateDef { leader, index, symbol });
                 }
                 "native" => {
                     self.decl_id("N", "native", self.m.natives.len())?;
@@ -1292,10 +1312,10 @@ impl Parser {
             }
             JsRt(RtOp::DelName(_)) => JsRt(RtOp::DelName(self.atom()?)),
             JsRt(RtOp::SetName(_, strict)) => JsRt(RtOp::SetName(self.atom()?, strict)),
-            JsRt(RtOp::CheckPrivateField(..)) => {
+            PrivateCheck(..) => {
                 let c = self.int()?;
                 self.expect_punct(",")?;
-                JsRt(RtOp::CheckPrivateField(c, self.int()?))
+                PrivateCheck(c, self.int()?)
             }
             JsRt(RtOp::Symbol(_)) => JsRt(RtOp::Symbol(self.int()?)),
             Restamp(_) => Restamp(self.int()?),
@@ -1370,6 +1390,13 @@ impl Parser {
             LoadGName(_) => LoadGName(BindingId::from_u32(self.prefixed("G", "a binding")?)),
             StoreGName(_) => StoreGName(BindingId::from_u32(self.prefixed("G", "a binding")?)),
             CheckNative(_) => CheckNative(NativeId::from_u32(self.prefixed("N", "a native")?)),
+            CheckPrivate(..) => {
+                let a = self.atom()?;
+                self.expect_punct(",")?;
+                CheckPrivate(a, EnvSlot::new(self.int()?))
+            }
+            PrivateKey(_) => PrivateKey(self.atom()?),
+            PrivateHas(_, has) => PrivateHas(self.atom()?, has),
             AccessorProbe(..) => {
                 let a = self.atom()?;
                 let set = self.eat_word("set");
@@ -1652,6 +1679,10 @@ fn template(mn: &str) -> Option<Opcode> {
         CheckBinding(BindingId::from_u32(0), BindingCheck::Fn),
         CheckNative(NativeId::from_u32(0)),
         AccessorProbe(AtomId::from_u32(0), false),
+        CheckPrivate(placeholder_atom, EnvSlot::new(0)),
+        PrivateKey(placeholder_atom),
+        PrivateHas(placeholder_atom, true),
+        PrivateHas(placeholder_atom, false),
         Jump,
         Br,
         Switch(0),
@@ -1690,6 +1721,7 @@ fn template(mn: &str) -> Option<Opcode> {
         JsBoxThis,
         JsBindGName(placeholder_atom),
         JsLambda(0),
+        CallEnv,
         JsThrow,
         ArgsObject,
         RestArray(0),
@@ -1721,8 +1753,6 @@ fn template(mn: &str) -> Option<Opcode> {
         EnvCallee(0),
         ObjectLit(0),
         JsRt(RtOp::InitElemGetSet(0)),
-        JsRt(RtOp::SuperBase),
-        JsRt(RtOp::SuperFun),
         JsRt(RtOp::GetPropSuper(placeholder_atom)),
         JsRt(RtOp::GetElemSuper),
         JsRt(RtOp::SetPropSuper(placeholder_atom, false)),
@@ -1773,7 +1803,7 @@ fn template(mn: &str) -> Option<Opcode> {
         JsRt(RtOp::Check(0)),
         JsRt(RtOp::SetFunName(0)),
         JsRt(RtOp::BigInt(0)),
-        JsRt(RtOp::CheckPrivateField(0, 0)),
+        PrivateCheck(0, 0),
         JsRt(RtOp::ToString),
         JsRt(RtOp::Symbol(0)),
         JsRt(RtOp::BuiltinObject(0)),
@@ -1833,6 +1863,8 @@ fn template(mn: &str) -> Option<Opcode> {
         },
         FnIsCtor,
         ArrayAppend,
+        SuperFun,
+        SuperBase,
         ObjEmulatesUndef,
         Restamp(0),
         StampFresh(0),

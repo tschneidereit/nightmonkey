@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::mir;
 use crate::mir::entity::{AtomId, Block, FuseId, Inst, Value};
 use crate::mir::func::{Edge, EdgeArg, Func, InlineFrame, LoopDecl, RootKind};
-use crate::mir::module::{FieldDef, Module};
+use crate::mir::module::{FieldDef, Module, PrivateDef};
 use crate::mir::ops::Opcode;
 use crate::mir::types::{FactKind, StrInfo, Type};
 
@@ -118,6 +118,7 @@ impl Maps {
                 Type::Val(v)
             }
             Type::Fact(FactKind::Fuse(f)) => Type::Fact(FactKind::Fuse(self.fuses[&f])),
+            Type::Fact(FactKind::Private(a)) => Type::Fact(FactKind::Private(self.atom(a))),
             Type::Fact(FactKind::NativeIntact(n)) => Type::Fact(FactKind::NativeIntact(self.natives[&n])),
             Type::Fact(FactKind::Binding(b)) => Type::Fact(FactKind::Binding(self.bindings[&b])),
             Type::Fact(FactKind::BindingFn(b)) => Type::Fact(FactKind::BindingFn(self.bindings[&b])),
@@ -154,6 +155,9 @@ impl Maps {
             StoreGName(b) => StoreGName(self.bindings[&b]),
             CheckNative(n) => CheckNative(self.natives[&n]),
             AccessorProbe(a, set) => AccessorProbe(self.atom(a), set),
+            CheckPrivate(a, slot) => CheckPrivate(self.atom(a), slot),
+            PrivateKey(a) => PrivateKey(self.atom(a)),
+            PrivateHas(a, has) => PrivateHas(self.atom(a), has),
             MethodLoad { cell, atom, script } => MethodLoad {
                 cell,
                 atom: self.atom(atom),
@@ -188,6 +192,10 @@ fn merge_module(mm: &mut Module, k: &Module) -> Result<Maps, String> {
     mm.restamps.extend(k.restamps.iter().copied());
     for (a, s) in k.atoms.iter() {
         maps.atoms.insert(a, mm.intern_atom(s.chars()));
+    }
+    for (&a, p) in &k.privates {
+        let leader = maps.atom(p.leader);
+        mm.privates.insert(maps.atom(a), PrivateDef { leader, ..*p });
     }
     for (fid, d) in k.fuses.iter() {
         let found = mm.fuses.iter().find(|(_, x)| x.addr == d.addr).map(|(f, _)| f);
@@ -260,6 +268,7 @@ fn merge_module(mm: &mut Module, k: &Module) -> Result<Maps, String> {
         }
     }
     mm.script_addrs.extend(k.script_addrs.iter().map(|(&s, &a)| (s, a)));
+    mm.class_ctors.extend(&k.class_ctors);
     Ok(maps)
 }
 
@@ -524,6 +533,8 @@ pub(crate) fn splice_closure_cost(
     const APPLY_FWD_COST: usize = 40;
     const RESOLVED_COST: usize = 60;
     const LOOP_WEIGHT: usize = 3;
+    /// The bytecode that a constructor has for each initializer call.
+    const INIT_CALL_LEN: usize = 11;
     let SourceObject::Script(s) = ctx.source.object(sid.source()) else {
         return 0;
     };
@@ -539,16 +550,27 @@ pub(crate) fn splice_closure_cost(
         return total;
     }
     for (cpc, op) in call_site_pcs(s) {
-        if !matches!(op, JSOp::Call | JSOp::CallIgnoresRv | JSOp::New) {
+        if !matches!(op, JSOp::Call | JSOp::CallIgnoresRv | JSOp::New | JSOp::SuperCall) {
             continue;
         }
         let site = Site::new(sid, Pc::new(cpc));
+        // A field initializer's cost is that of its body.
+        if let Some(&t) = ctx.facts.init_calls.get(&site) {
+            total = total.saturating_sub(INIT_CALL_LEN);
+            if depth_left > 0 {
+                total += splice_closure_cost(ctx, t, depth_left - 1, room.saturating_sub(total), Some(site));
+            }
+            if total > room {
+                return total;
+            }
+            continue;
+        }
         let fwd_target = entry
             .and_then(|e| ctx.facts.apply_targets_in.get(&(e, site)))
             .or_else(|| ctx.facts.apply_targets.get(&site))
             .copied()
             .filter(|_| {
-                op != JSOp::New && callee_apply_fwd_pcs(ctx, sid, s).contains(&Pc::new(cpc))
+                !matches!(op, JSOp::New | JSOp::SuperCall) && callee_apply_fwd_pcs(ctx, sid, s).contains(&Pc::new(cpc))
             });
         let targets: Vec<ScriptId> = match fwd_target {
             Some(t) => {
@@ -556,7 +578,10 @@ pub(crate) fn splice_closure_cost(
                 vec![t]
             }
             None => {
-                let ts = ctx.facts.scripted_targets(site).to_vec();
+                let ts = match op {
+                    JSOp::SuperCall => ctx.facts.apply_targets.get(&site).copied().into_iter().collect(),
+                    _ => ctx.facts.scripted_targets(site).to_vec(),
+                };
                 // A mono-resolved site splices behind one identity
                 // guard (a construct site adds its shape guards and
                 // the inline `this` creation); any other site costs
@@ -601,7 +626,7 @@ fn call_site_pcs(script: &Script) -> Vec<(u32, JSOp)> {
     struct Scan(Vec<(u32, JSOp)>);
     impl OpcodeVisitor for Scan {
         fn before_op(&mut self, pc: Pc, op: JSOp, _nuses: usize, _ndefs: usize) {
-            if matches!(op, JSOp::Call | JSOp::CallIgnoresRv | JSOp::New) {
+            if matches!(op, JSOp::Call | JSOp::CallIgnoresRv | JSOp::New | JSOp::SuperCall) {
                 self.0.push((pc.get(), op));
             }
         }

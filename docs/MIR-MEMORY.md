@@ -307,6 +307,30 @@ function with many literals and many exits grows accordingly.
   an `.apply` that is not the builtin, exits instead of forwarding
   generically, so no generic op sees the object under construction.
 
+`sink_new` (`sink_new.rs`) makes a constructed object at its
+`publish_layout` instead of at its `new_this`. The ops between the two are
+the region. It must have a single stamp, no loop, and no op that writes
+memory or runs JS, except for the object's own `init_field`s, which must be
+in the layout's order. Then:
+
+- `new_this`, its guards and the `init_field`s go away. Before the stamp,
+  one `new_this.init` makes the object with every field.
+- An edge from the region to an exit goes to the allocation's `fail` edge,
+  which exits before the `new`. Baseline then runs the whole `new`, which
+  is not observable because the region only read memory and allocated.
+  `new_this` has a `fail` edge for this purpose and never takes it.
+- A `getprop.data` on the object, of a name that its layout lacks (the
+  `initialize` of a forwarding wrapper), reads from the prototype.
+- If an edge leaves the region for a path that is not an exit (a
+  constructor that returns early), the object is left as it is.
+
+It works on the innermost constructor first, so a constructor that makes
+other objects can be sunk too.
+
+`forward_actuals` replaces a read of an inlined callee's actual by the
+operand of its `inline.enter`, and `fold_restamps` removes the restamp of an
+object that was just published with the same layout.
+
 `sroa` and `pea` do not handle constructed objects, only `lit.new`.
 
 ## 7. Pass order
@@ -323,11 +347,14 @@ integer narrowing. Each round:
    `hoist_reads`;
 4. `forward_params`, `thread_jumps`.
 
-When a round changes nothing, `pea` (§10) runs once, then the fixpoint
-again, then `promote` (§11) once, and the fixpoint again. Each of the
-two runs once because neither may take its own output as input: `pea`
-would virtualize its own materializations, and `promote` would count its
-own write-backs and reloads as accesses. `sink_to_exits` runs last.
+When a round doesn't change the function, `sink_new` (§6), `pea` (§10)
+and `promote` (§11) run once each, in this order, and the fixpoint runs
+again after each of them that changed the function. `sink_new` runs
+after a fixpoint so that a load of a field has already been forwarded
+from its `init_field`. Each of the other two runs once because neither
+may take its own output as input: `pea` would virtualize its own
+materializations, and `promote` would count its own write-backs and
+reloads as accesses. `sink_to_exits` runs last.
 
 ## 8. Rules for passes
 

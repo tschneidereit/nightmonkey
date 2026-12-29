@@ -46,6 +46,14 @@ EnterNightStatus NightApplyOrCall(JSContext* cx, const JS::Value& targetv,
                                   uint32_t argc, const JS::Value* applyArr,
                                   uint64_t* rvalOut);
 
+// `new target(...)` with `this` already created, for a target with a compiled
+// body; otherwise NotEntered. The caller keeps `argv` and `newTarget` rooted.
+EnterNightStatus NightConstructCompiled(JSContext* cx, HandleFunction target,
+                                        HandleValue thisv,
+                                        const JS::Value* argv, uint32_t argc,
+                                        const JS::Value& newTarget,
+                                        uint64_t* rvalOut);
+
 // Whether `gen`'s body was AOT-compiled, in which case JSOp::Resume must
 // re-enter it through EnterNightResume: the interpreter cannot resume it,
 // because the saved stack-storage layout is the AOT's own.

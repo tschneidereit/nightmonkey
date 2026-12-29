@@ -354,6 +354,59 @@ EnterNightStatus NightApplyOrCall(JSContext* cx, const Value& targetv,
   return EnterNightStatus::Ok;
 }
 
+EnterNightStatus NightConstructCompiled(JSContext* cx, HandleFunction target,
+                                        HandleValue thisv, const Value* argv,
+                                        uint32_t argc, const Value& newTarget,
+                                        uint64_t* rvalOut) {
+  if (!target->hasBaseScript() || !target->baseScript()->hasBytecode()) {
+    return EnterNightStatus::NotEntered;
+  }
+  JSScript* script = target->baseScript()->asJSScript();
+  uint32_t index = script->externalTierWord();
+  if (index == 0 || !js::night::gNightActivated ||
+      !js::nightrt::NightStateOf(cx)) {
+    return EnterNightStatus::NotEntered;
+  }
+  AutoCheckRecursionLimit recursion(cx);
+  if (!recursion.check(cx)) {
+    return EnterNightStatus::Error;
+  }
+
+  js::nightrt::AutoNightReentry reentry(cx);
+  js::nightrt::NightStack& stack = js::nightrt::TheNightStack(cx);
+  JS::Value* sp = reentry.frameBase();
+  uint32_t nslots = std::max(argc, uint32_t(target->nargs()));
+  if (FrameNeverFits(script, nslots)) {
+    return EnterNightStatus::NotEntered;
+  }
+  JS::Value* frameTop = sp + 2 + nslots;
+  if (frameTop + js::nightrt::kNightStackHeadroomSlots > stack.limit()) {
+    ReportOverRecursed(cx);
+    return EnterNightStatus::Error;
+  }
+  sp[0] = ObjectValue(*target);
+  sp[1] = thisv;
+  for (uint32_t i = 0; i < argc; i++) {
+    sp[2 + i] = argv[i];
+  }
+  for (uint32_t i = argc; i < nslots; i++) {
+    sp[2 + i] = JS::UndefinedValue();
+  }
+  stack.setTop(frameTop);
+
+  uint64_t retval = 0;
+  js::nightrt::AutoEntryFrame entry(cx, sp, argc);
+  NightFn fn = reinterpret_cast<NightFn>(static_cast<uintptr_t>(index));
+  if (fn(cx, reinterpret_cast<void*>(sp), argc, &retval,
+         reinterpret_cast<void*>(script), newTarget.asRawBits()) != 0) {
+    return EnterNightStatus::Error;
+  }
+  *rvalOut = JS::Value::fromRawBits(retval).isObject()
+                 ? retval
+                 : thisv.get().asRawBits();
+  return EnterNightStatus::Ok;
+}
+
 bool IsNightResumable(AbstractGeneratorObject* gen) {
   JSFunction& callee = gen->callee();
   return callee.hasBaseScript() && callee.baseScript()->hasBytecode() &&

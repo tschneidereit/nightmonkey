@@ -214,6 +214,23 @@ struct NightNameTables {
   // stable element addresses (PersistentRooted registers itself by address).
   std::deque<JS::PersistentRooted<JS::PropertyKey>>* ids = nullptr;
 
+  // The atoms that stand for the private names of classes, the names of one
+  // class scope in a row (compiler/src/likelier/privates.rs). Their entry in
+  // `ids` is the symbol of the class evaluation that they stand for, or void as
+  // long as there is none. The cell has the same symbol as a boxed value, or 0.
+  // The symbols are in the atoms zone, which isn't compacted, and `ids` keeps
+  // them alive, so the cells need no update.
+  struct PrivateName {
+    uint32_t atom;
+    uint32_t leader;
+    uint32_t slot;
+    uint32_t symbol;
+    uint32_t cell;
+  };
+  std::vector<PrivateName> privates;
+  // The atom of each symbol that one of them stands for.
+  std::unordered_map<JS::Symbol*, uint32_t> atomOfPrivate;
+
   // The pre-interned global-binding names (binding-id -> PropertyKey), the
   // resolver's keys (mirrors `ids` above), in the order the `RtEnv(cx).gslotsPtr`
   // region the inlined `GetGName` reads uses.
@@ -986,13 +1003,16 @@ static inline void FillTransRow(uint32_t* row, uint32_t oldShape,
 // place of the first proto the class word for which `NightAddPropCheck` had
 // nothing to do, or 0. Its effect depends only on the word, the name, the slot
 // and the number of fixed slots, so it does nothing for any receiver with the
-// row's old shape and this word.
+// row's old shape and this word. A word with TYPES has no row, since keeping that
+// bit depends on the value.
 static inline void FillInitRow(uint32_t* row, uint32_t oldShape,
                                uint32_t newShape, uint32_t slot,
                                uint32_t nfixed, uint32_t wordBefore,
                                uint32_t wordAfter) {
   FillTransRow(row, oldShape, newShape, slot, nfixed, nullptr, nullptr, 0);
-  row[4] = wordBefore == wordAfter ? wordBefore : 0;
+  bool replays =
+      wordBefore == wordAfter && !(wordBefore & js::night::kWordTypes);
+  row[4] = replays ? wordBefore : 0;
 }
 
 // The element-add table's row for a SetAddRow (Night_strlitElemAddOff), for
@@ -1260,7 +1280,27 @@ static inline JS::HandleId AtomIdChecked(JSContext* cx, uint32_t atomId) {
   if (atomId >= RtNames(cx).atoms.size()) {
     MOZ_CRASH("night-rt: atomId out of range");
   }
-  return (*RtNames(cx).ids)[atomId];
+  JS::HandleId id = (*RtNames(cx).ids)[atomId];
+  MOZ_RELEASE_ASSERT(!id.isVoid(), "a private name without a symbol");
+  return id;
+}
+
+// The atom that stands for the private name `key`, or UINT32_MAX.
+static uint32_t PrivateAtom(JSContext* cx, uint64_t key) {
+  JS::Value v = JS::Value::fromRawBits(key);
+  if (!v.isSymbol() || !v.toSymbol()->isPrivateName()) {
+    return UINT32_MAX;
+  }
+  auto it = RtNames(cx).atomOfPrivate.find(v.toSymbol());
+  return it == RtNames(cx).atomOfPrivate.end() ? UINT32_MAX : it->second;
+}
+
+static void SetPrivateName(JSContext* cx, const NightNameTables::PrivateName& p,
+                           JS::Symbol* symbol) {
+  MOZ_RELEASE_ASSERT(symbol->isPrivateName());
+  (*RtNames(cx).ids)[p.atom] = JS::PropertyKey::Symbol(symbol);
+  RtNames(cx).atomOfPrivate.emplace(symbol, p.atom);
+  *LinMem<uint64_t>(p.cell) = JS::SymbolValue(symbol).asRawBits();
 }
 
 // Intern each atom-table name to a `PropertyKey` once, after the realm is
@@ -1274,6 +1314,12 @@ static bool BuildAtomIds(JSContext* cx) {
     }
     JS::RootedId id(cx, js::AtomToId(atom));
     RtNames(cx).ids->emplace_back(cx, id);
+  }
+  for (const auto& p : RtNames(cx).privates) {
+    (*RtNames(cx).ids)[p.atom] = JS::PropertyKey::Void();
+    if (p.symbol) {
+      SetPrivateName(cx, p, LinMem<JS::Symbol>(p.symbol));
+    }
   }
   return true;
 }
@@ -1545,6 +1591,18 @@ static void BuildAtoms(uint32_t atom_ptr, uint32_t atom_len) {
     RtNames(cx).latin1.push_back(std::move(l));
     RtNames(cx).atoms.push_back(std::move(s));
   }
+  // The private names (`serialize_atom_table`).
+  uint32_t privates = br.remaining() >= sizeof(uint32_t) ? br.u32() : 0;
+  for (uint32_t i = 0; i < privates; i++) {
+    NightNameTables::PrivateName p;
+    MOZ_RELEASE_ASSERT(br.remaining() >= sizeof(p));
+    p.atom = br.u32();
+    p.leader = br.u32();
+    p.slot = br.u32();
+    p.symbol = br.u32();
+    p.cell = br.u32();
+    RtNames(cx).privates.push_back(p);
+  }
 }
 
 int32_t night_runtime_regex_ci_compare(uint32_t a_ptr, uint32_t b_ptr,
@@ -1675,6 +1733,12 @@ bool night_runtime_install_env(JSContext* cx,
   // (translate.rs BASESHAPE_PROTO_OFFSET = 8); assert no layout drift.
   MOZ_RELEASE_ASSERT(js::BaseShape::offsetOfProto() == 8,
                      "BaseShape::proto_ offset drift (instanceof inline)");
+  // Generated code tests for the constructor of a derived class (abi.rs
+  // BASESCRIPT_IMMUTABLE_FLAGS_OFFSET, SCRIPT_FLAG_DERIVED_CLASS_CTOR).
+  MOZ_RELEASE_ASSERT(js::BaseScript::offsetOfImmutableFlags() == 40 &&
+                         uint32_t(js::ImmutableScriptFlagsEnum::
+                                      IsDerivedClassConstructor) == 1u << 19,
+                     "BaseScript::immutableFlags_ layout drift");
   // Generated code bakes fixed slots at object+16 with an 8-byte stride
   // (translate.rs FIXED_SLOTS_BASE / SLOT_SIZE); the pre-decoded IC way
   // offsets computed in this file assume the same layout.
@@ -2417,7 +2481,7 @@ static bool PlainStore(JSObject* obj, JS::HandleId id) {
   if (prop.isSome()) {
     return prop->isDataProperty() && prop->writable();
   }
-  if (!nobj->isExtensible()) {
+  if (!nobj->isExtensible() || id.isPrivateName()) {
     return false;
   }
   for (JSObject* p = nobj->staticPrototype(); p; p = p->staticPrototype()) {
@@ -3018,7 +3082,7 @@ uint64_t night_runtime_get_prop_pure(JSContext* cx, uint64_t recv,
   JS::AutoCheckCannotGC nogc;
   const uint64_t fail = JS::MagicValue(JS_GENERIC_MAGIC).asRawBits();
   JS::HandleId id = AtomIdChecked(cx, atomId);
-  if (!id.isAtom()) {
+  if (!id.isAtom() && !id.isPrivateName()) {
     return fail;
   }
   JS::Value rv = JS::Value::fromRawBits(recv);
@@ -3271,8 +3335,9 @@ static bool NoCodeStore(JSContext* cx, JSObject* obj, JS::HandleId id) {
     }
     return prop->isDataProperty() && prop->writable();
   }
-  // An array's addProperty hook is the engine's own length bookkeeping.
-  if (!nobj->isExtensible() ||
+  // An array's addProperty hook is the engine's own length bookkeeping. An
+  // assignment never adds a private name.
+  if (!nobj->isExtensible() || id.isPrivateName() ||
       (nobj->getClass()->getAddProperty() && !nobj->is<js::ArrayObject>()) ||
       js::ClassMayResolveId(cx->names(), nobj->getClass(), id, nobj)) {
     return false;
@@ -3617,7 +3682,7 @@ uint32_t night_runtime_set_prop_pure(JSContext* cx, uint32_t top,
   }
   JSObject* obj = robj;
   JS::HandleId id = AtomIdChecked(cx, atomId);
-  if (!id.isAtom() || !NoCodeStore(cx, obj, id)) {
+  if ((!id.isAtom() && !id.isPrivateName()) || !NoCodeStore(cx, obj, id)) {
     return 0;
   }
   // The claims MIR reads of the object's published class: TYPES (kept
@@ -3922,6 +3987,45 @@ static bool NightHasExactlyFields(js::NativeObject* obj, uint32_t w,
          obj->slotSpan() == span;
 }
 
+// Defines the field of private name `id` on `obj`, and fills the site's row and
+// the shared table with the transition, for `init_field`.
+static bool InitPrivateField(JSContext* cx, JS::HandleObject obj, JS::HandleId id,
+                             uint32_t atomId, uint64_t val, uint32_t cacheIdx) {
+  uint32_t shapeBefore = js::night::NightObjectShape(obj);
+  uint32_t* site = InlineTransRow(cx, cacheIdx);
+  const InitAddRow& cached = InitAddAt(cx, shapeBefore, atomId);
+  if (cached.oldShape == shapeBefore && cached.atomId == atomId &&
+      cached.gen == InlineGen(cx) &&
+      js::night::NightTryInitAddTransition(
+          cx, JS::ObjectValue(*obj).asRawBits(), shapeBefore, cached.newShape,
+          cached.slot, val)) {
+    FillTransRow(site, shapeBefore, cached.newShape, cached.slot,
+                 obj->as<js::NativeObject>().numFixedSlots(), nullptr, nullptr, 0);
+    return true;
+  }
+  uint32_t spanBefore = js::night::NightObjectSlotSpanIfShared(obj);
+  JS::RootedValue v(cx, JS::Value::fromRawBits(val));
+  const MissQuiet quiet(cx);
+  if (!JS_DefinePropertyById(cx, obj, id, v, 0)) {
+    return false;
+  }
+  InitAddRow row;
+  uint32_t protoPtrs[4], protoShapes[4], numProtos;
+  bool nurseryProto = false;
+  if (js::night::NightObjectShape(obj) != shapeBefore && quiet.noGC(cx) &&
+      js::night::NightPopulateAddTransition(
+          cx, obj, id, spanBefore, &row.newShape, &row.slot, protoPtrs,
+          protoShapes, &numProtos, &nurseryProto, &row.skip)) {
+    row.gen = InlineGen(cx);
+    row.oldShape = shapeBefore;
+    row.atomId = atomId;
+    InitAddAt(cx, shapeBefore, atomId) = row;
+    FillTransRow(site, shapeBefore, row.newShape, row.slot,
+                 obj->as<js::NativeObject>().numFixedSlots(), nullptr, nullptr, 0);
+  }
+  return true;
+}
+
 uint32_t night_runtime_init_field(JSContext* cx, uint32_t top, uint64_t recv,
                                   uint32_t atomId, uint64_t val,
                                   uint32_t cacheIdx, uint32_t expectSet,
@@ -3935,11 +4039,23 @@ uint32_t night_runtime_init_field(JSContext* cx, uint32_t top, uint64_t recv,
   JS::RootedObject obj(cx, &rv.toObject());
   JS::HandleId id = AtomIdChecked(cx, atomId);
   uint32_t key = obj->externalWord() & (js::night::kWordConstructing | 0x3FFC0000u);
-  if (!PlainStore(obj, id) || obj->as<js::NativeObject>().lookupPure(id).isSome()) {
+  if (obj->as<js::NativeObject>().lookupPure(id).isSome()) {
     return 0;
   }
-  uint32_t r =
-      SetPropIcMiss(cx, top, recv, atomId, val, cacheIdx, false, true, true);
+  uint32_t r;
+  if (id.isPrivateName()) {
+    // The field of a private name is defined, whatever the prototypes have.
+    if (!obj->is<js::PlainObject>()) {
+      return 0;
+    }
+    AutoVouchedStore v(true);
+    r = InitPrivateField(cx, obj, id, atomId, val, cacheIdx) ? kMissOk : kMissErr;
+  } else {
+    if (!PlainStore(obj, id)) {
+      return 0;
+    }
+    r = SetPropIcMiss(cx, top, recv, atomId, val, cacheIdx, false, true, true);
+  }
   WriteNightOut(top, JS::ObjectValue(*obj).asRawBits());
   if (r == kMissErr) {
     cx->clearPendingException();
@@ -4864,6 +4980,22 @@ static bool TryPureElementRead(JSContext* cx, uint32_t top, uint64_t recv,
 bool night_runtime_get_element(JSContext* cx, uint32_t top, uint64_t recv,
                                uint64_t key) {
   SetNightTop(cx, top);
+  if (uint32_t atom = PrivateAtom(cx, key); atom != UINT32_MAX) {
+    if (JS::Value rv = JS::Value::fromRawBits(recv); rv.isObject()) {
+      JS::Value out;
+      if (TryLeafGetProbesV(&rv.toObject(), atom, kNoCacheIdx, &out)) {
+        WriteNightOut(top, out.asRawBits());
+        return true;
+      }
+      JSObject* obj = &rv.toObject();
+      JS::HandleId id = AtomIdChecked(cx, atom);
+      if (js::GetPropertyPure(cx, obj, id, &out)) {
+        PopulateGetCaches(cx, obj, id, atom, kNoCacheIdx);
+        WriteNightOut(top, out.asRawBits());
+        return true;
+      }
+    }
+  }
   if (TryPureElementRead(cx, top, recv, key)) {
     return true;
   }
@@ -4930,6 +5062,9 @@ static uint32_t ElemAtomKey(JSContext* cx, uint64_t recv, uint64_t key) {
 bool night_runtime_set_element(JSContext* cx, uint32_t top, uint64_t recv,
                                uint64_t key, uint64_t val, uint32_t strict) {
   SetNightTop(cx, top);
+  if (uint32_t atom = PrivateAtom(cx, key); atom != UINT32_MAX) {
+    return night_runtime_set_property(cx, top, recv, atom, val, strict);
+  }
   // Typed-array store fast path: in-bounds int32 index, numeric value. The
   // inline dense-store arm rejects typed arrays (their dense initializedLength
   // is 0), so `ta[i] = number` lands here. `SetTypedArrayElement` does the
@@ -5213,9 +5348,18 @@ bool night_runtime_init_prop(JSContext* cx, uint32_t top, uint64_t obj,
                         "night_runtime_init_prop: receiver is not an object");
     return false;
   }
+  // A value of the field's predicted type keeps TYPES. The definition runs no JS
+  // on a plain object.
+  JSObject* target = &objv.toObject();
+  AutoVouchedStore vouch(target->is<js::PlainObject>() &&
+                         (target->externalWord() & js::night::kWordTypes) &&
+                         NightStoreConforms(cx, target, atomId,
+                                            JS::Value::fromRawBits(val)));
   // Plain-attr fast arm: replay a cached (oldShape, atom) -> newShape add
-  // without the define machinery. Populated below from the generic path.
-  if (attrs == 0) {
+  // without the define machinery. Populated below from the generic path. All
+  // fields of a private name have the same attributes.
+  const bool cacheable = attrs == 0 || (attrs == 1 && id.isPrivateName());
+  if (cacheable) {
     uint32_t shapeW = js::night::NightObjectShape(&objv.toObject());
     uint32_t wordBefore = objv.toObject().externalWord();
     InitAddRow& row = InitAddAt(cx, shapeW, atomId);
@@ -5247,7 +5391,7 @@ bool night_runtime_init_prop(JSContext* cx, uint32_t top, uint64_t obj,
   if (!JS_DefinePropertyById(cx, o, id, v, InitAttrFlags(attrs))) {
     return false;
   }
-  if (attrs == 0 && isAdd && js::night::NightObjectShape(o) != shapeBefore &&
+  if (cacheable && isAdd && js::night::NightObjectShape(o) != shapeBefore &&
       quiet.noGC(cx)) {
     InitAddRow row;
     uint32_t protoPtrs[4], protoShapes[4], numProtos;
@@ -5278,6 +5422,9 @@ bool night_runtime_init_prop(JSContext* cx, uint32_t top, uint64_t obj,
 bool night_runtime_init_elem(JSContext* cx, uint32_t top, uint64_t obj,
                              uint64_t key, uint64_t val, uint32_t attrs) {
   SetNightTop(cx, top);
+  if (uint32_t atom = PrivateAtom(cx, key); atom != UINT32_MAX) {
+    return night_runtime_init_prop(cx, top, obj, atom, val, attrs, UINT32_MAX);
+  }
   JS::RootedValue objv(cx, JS::Value::fromRawBits(obj));
   if (!objv.isObject()) {
     JS_ReportErrorASCII(cx,
@@ -7270,7 +7417,8 @@ bool night_runtime_init_elem_getset(JSContext* cx, uint32_t top, uint64_t obj,
 // throws per the ThrowCondition. May GC.
 bool night_runtime_check_private_field(JSContext* cx, uint32_t top,
                                        uint64_t obj, uint64_t key,
-                                       uint32_t cond, uint32_t kind) {
+                                       uint32_t cond, uint32_t kind,
+                                       uint32_t cellAddr) {
   SetNightTop(cx, top);
   JS::RootedValue val(cx, JS::Value::fromRawBits(obj));
   JS::RootedValue idval(cx, JS::Value::fromRawBits(key));
@@ -7306,8 +7454,52 @@ bool night_runtime_check_private_field(JSContext* cx, uint32_t top,
     return false;
   }
 
+  // The shape of a native object determines its own properties. It also
+  // determines the class, on which the embedding's hook above depends.
+  if (cellAddr && val.isObject() && val.toObject().is<js::NativeObject>() &&
+      !js::ClassMayResolveId(cx->names(), val.toObject().getClass(),
+                             JS::PropertyKey::Symbol(idval.toSymbol()),
+                             &val.toObject())) {
+    *LinMem<uint64_t>(cellAddr) = idval.asRawBits();
+    LinMem<uint32_t>(cellAddr)[2] =
+        js::night::NightObjectShape(&val.toObject());
+    LinMem<uint32_t>(cellAddr)[3] = result;
+  }
+
   WriteNightOut(top, JS::BooleanValue(result).asRawBits());
   return true;
+}
+
+// Drops the slot tables, whose keys are void for the names of layouts that had no
+// symbol.
+static void ClearSlotTables(JSContext* cx);
+
+// Compiled code has compared the symbol in environment `env` with the empty cell
+// of private name `atomId`, the first one of a class scope. The names of the scope
+// stand for the symbols of this environment from now on. Leaf.
+uint32_t night_runtime_adopt_private_names(JSContext* cx, uint32_t env,
+                                           uint32_t atomId) {
+  JS::AutoCheckCannotGC nogc;
+  const auto& all = RtNames(cx).privates;
+  auto from = std::find_if(all.begin(), all.end(), [&](const auto& p) {
+    return p.leader == atomId;
+  });
+  auto to = std::find_if(from, all.end(), [&](const auto& p) {
+    return p.leader != atomId;
+  });
+  auto& scope = LinMem<JSObject>(env)->as<js::EnvironmentObject>();
+  for (auto p = from; p != to; ++p) {
+    if (p->slot >= scope.slotSpan() || !scope.getSlot(p->slot).isSymbol() ||
+        !scope.getSlot(p->slot).toSymbol()->isPrivateName() ||
+        !(*RtNames(cx).ids)[p->atom].get().isVoid()) {
+      return 0;
+    }
+  }
+  for (auto p = from; p != to; ++p) {
+    SetPrivateName(cx, *p, scope.getSlot(p->slot).toSymbol());
+  }
+  ClearSlotTables(cx);
+  return from != to;
 }
 
 // `NewPrivateName atomId`: create a fresh private-name symbol whose description
@@ -8496,13 +8688,19 @@ static void FillConstructCellFinal(JSContext* cx, uint32_t cellAddr, JSObject* o
       js::gc::IsInsideNursery(p)) {
     return;
   }
-  JSObject* p2 = p->staticPrototype();
-  if (p2 && (p2->staticPrototype() || js::gc::IsInsideNursery(p2))) {
+  JSObject* q = p->staticPrototype();
+  for (auto& more : cell->moreProtos) {
+    if (q && js::gc::IsInsideNursery(q)) {
+      return;
+    }
+    more.ptr = uint32_t(reinterpret_cast<uintptr_t>(q));
+    more.shape = q ? js::night::NightObjectShape(q) : 0;
+    q = q ? q->staticPrototype() : nullptr;
+  }
+  if (q) {
     return;
   }
   cell->protoShape = js::night::NightObjectShape(p);
-  cell->proto2Ptr = uint32_t(reinterpret_cast<uintptr_t>(p2));
-  cell->proto2Shape = p2 ? js::night::NightObjectShape(p2) : 0;
   // Written last: it arms the row.
   cell->finalShape = js::night::NightObjectShape(obj);
 }
@@ -8748,6 +8946,8 @@ struct NightSlotTable {
 };
 static std::vector<NightSlotTable>& RtSlotTables(JSContext* cx);
 
+static void ClearSlotTables(JSContext* cx) { RtSlotTables(cx).clear(); }
+
 static const NightSlotTable& NightSlotTableFor(JSContext* cx, uint32_t layout) {
   if (RtSlotTables(cx).size() < RtLayouts(cx).rows.size()) {
     RtSlotTables(cx).resize(RtLayouts(cx).rows.size());
@@ -8840,8 +9040,12 @@ bool js::night::NightShapeForAdd(JSContext* cx,
                                  js::SharedShape** result) {
   *result = nullptr;
   uint32_t w = obj->externalWord();
-  if (!(w & kWordSlots) || !RtNames(cx).ids ||
-      flags != js::PropertyFlags::defaultDataPropFlags.toRaw()) {
+  // The property of a private name isn't enumerable.
+  js::PropertyFlags expected = js::PropertyFlags::defaultDataPropFlags;
+  if (id.isPrivateName()) {
+    expected.clearFlag(js::PropertyFlag::Enumerable);
+  }
+  if (!(w & kWordSlots) || !RtNames(cx).ids || flags != expected.toRaw()) {
     return true;
   }
   uint32_t layout = NightWordLayout(cx, w);

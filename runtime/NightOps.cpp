@@ -12,6 +12,7 @@
  */
 
 #include "runtime/NightOps.h"
+#include "runtime/NightEntry.h"
 #include "runtime/NightRegionShape.h"  // Night_bindingEntryLexical
 #include "runtime/NightObjectWord.h"
 #include "runtime/NightOpsInterp.h"
@@ -663,10 +664,11 @@ static JSObject* AllocNSlots(JSContext* cx, HandleFunction callee, uint32_t n,
 // `nSlots` is the construct site's predicted fixed-slot count (the resolved
 // ctor's full layout row length), or `NO_NSLOTS` for an ordinary `new`. There
 // is no global state and no CreateThis hook: a sized site creates an empty
-// `this` with enough fixed slots and runs the constructor on it via
+// `this` with enough fixed slots, another one creates it as the engine does.
+// The constructor runs on it through its compiled body, or, if it has none,
 // `InternalConstructWithProvidedThis` (the same entry the JITs use when they
-// create `this` caller-side); the ordinary case lets `js::Construct` create
-// `this` itself. Writes the boxed result to `*out`.
+// create `this` caller-side). Natives and derived constructors go through
+// `js::Construct`. Writes the boxed result to `*out`.
 static constexpr uint32_t NIGHT_NO_NSLOTS = UINT32_MAX;
 
 bool NightConstruct(JSContext* cx, void* spPtr, uint32_t argc, uint32_t nSlots,
@@ -690,13 +692,6 @@ bool NightConstruct(JSContext* cx, void* spPtr, uint32_t argc, uint32_t nSlots,
                         "night_runtime_construct: new.target is not an object");
     return false;
   }
-  ConstructArgs args(cx);
-  if (!args.init(cx, argc)) {
-    return false;
-  }
-  for (uint32_t i = 0; i < argc; i++) {
-    args[i].set(frame[2 + i]);
-  }
 
   RootedValue rval(cx);
   // Provided-this is only legal for a SCRIPTED non-derived constructor: a
@@ -706,36 +701,64 @@ bool NightConstruct(JSContext* cx, void* spPtr, uint32_t argc, uint32_t nSlots,
   // The nSlots prediction resolves the callee statically, but this generic
   // helper can see ANY runtime callee -- everything else falls to the
   // ordinary js::Construct path below.
-  bool provideThis =
-      nSlots != NIGHT_NO_NSLOTS && callee.isObject() &&
+  // A constructor of another realm creates `this` in its own realm, which
+  // js::Construct enters.
+  bool createThis =
       callee.toObject().is<JSFunction>() &&
       !callee.toObject().as<JSFunction>().isNativeFun() &&
-      !callee.toObject().as<JSFunction>().constructorNeedsUninitializedThis();
-  if (provideThis) {
-    // Sized allocation: synthesize an empty `this` with enough fixed slots
-    // (proto from newTarget) and construct on it -- no CreateThis hook.
+      !callee.toObject().as<JSFunction>().constructorNeedsUninitializedThis() &&
+      callee.toObject().as<JSFunction>().realm() == cx->realm();
+  RootedValue thisv(cx);
+  if (createThis) {
     RootedFunction fun(cx, &callee.toObject().as<JSFunction>());
     RootedObject newTarget(cx, &newTargetVal.toObject());
-    RootedObject proto(cx);
-    if (!GetPrototypeFromConstructor(cx, newTarget, JSProto_Object, &proto)) {
+    if (nSlots != NIGHT_NO_NSLOTS) {
+      // Sized allocation: synthesize an empty `this` with enough fixed slots
+      // (proto from newTarget) and construct on it -- no CreateThis hook.
+      RootedObject proto(cx);
+      if (!GetPrototypeFromConstructor(cx, newTarget, JSProto_Object, &proto)) {
+        return false;
+      }
+      RootedObject thisObj(cx, AllocNSlots(cx, fun, nSlots, proto));
+      if (!thisObj) {
+        return false;
+      }
+      // Fresh pre-construction object: seed the site's alloc word (sentinel
+      // + validity bits + early key when the compiled site resolved one) --
+      // the generic-path population needs the key so its adds are checkable
+      // and SLOTS can survive to the stamp. A mispredicted runtime callee is
+      // harmless: the ctor-exit stamp's ownership gate declines a foreign
+      // key, and the add checks only ever CLEAR the bit.
+      if (stampWord != 0) {
+        js::night::NightSetClassWord(thisObj, stampWord, js::night::NightBumpSite::ConstructStamp);
+      } else {
+        js::night::NightSetConstructingSentinel(thisObj);
+      }
+      thisv.setObject(*thisObj);
+    } else if (thisv.setMagic(JS_IS_CONSTRUCTING);
+               !CreateThis(cx, fun, newTarget, GenericObject, &thisv)) {
       return false;
     }
-    RootedObject thisObj(cx, AllocNSlots(cx, fun, nSlots, proto));
-    if (!thisObj) {
-      return false;
+    // `frame` is on the AOT stack, below its top, so it stays rooted.
+    switch (NightConstructCompiled(cx, fun, thisv, frame + 2, argc,
+                                   newTargetVal, out)) {
+      case EnterNightStatus::Ok:
+        return true;
+      case EnterNightStatus::Error:
+        return false;
+      case EnterNightStatus::NotEntered:
+        break;
     }
-    // Fresh pre-construction object: seed the site's alloc word (sentinel
-    // + validity bits + early key when the compiled site resolved one) --
-    // the generic-path population needs the key so its adds are checkable
-    // and SLOTS can survive to the stamp. A mispredicted runtime callee is
-    // harmless: the ctor-exit stamp's ownership gate declines a foreign
-    // key, and the add checks only ever CLEAR the bit.
-    if (stampWord != 0) {
-      js::night::NightSetClassWord(thisObj, stampWord, js::night::NightBumpSite::ConstructStamp);
-    } else {
-      js::night::NightSetConstructingSentinel(thisObj);
-    }
-    RootedValue thisv(cx, ObjectValue(*thisObj));
+  }
+
+  ConstructArgs args(cx);
+  if (!args.init(cx, argc)) {
+    return false;
+  }
+  for (uint32_t i = 0; i < argc; i++) {
+    args[i].set(frame[2 + i]);
+  }
+  if (createThis) {
     if (!InternalConstructWithProvidedThis(cx, callee, thisv, args,
                                            newTargetVal, &rval)) {
       return false;

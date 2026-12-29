@@ -280,7 +280,7 @@ fn sval(source: &Source, id: SourceObjectId) -> Option<SVal> {
             ..
         }) => SVal::Obj(id),
         SourceObject::String(_) => SVal::Prim(PRIM_STRING, Interval::Empty),
-        SourceObject::Symbol => SVal::Prim(PRIM_SYMBOL, Interval::Empty),
+        SourceObject::Symbol(_) => SVal::Prim(PRIM_SYMBOL, Interval::Empty),
         SourceObject::Primitive(p) => match p {
             Primitive::Undefined => SVal::Prim(PRIM_UNDEFINED, Interval::Empty),
             Primitive::Null => SVal::Prim(PRIM_NULL, Interval::Empty),
@@ -810,7 +810,7 @@ impl Solver<'_> {
             let pcs: Vec<Pc> = evs
                 .iter()
                 .filter_map(|e| match e {
-                    TEvent::Deleg(pc) => Some(*pc),
+                    TEvent::Deleg(pc) | TEvent::Init(pc) => Some(*pc),
                     _ => None,
                 })
                 .collect();
@@ -1219,6 +1219,19 @@ impl Solver<'_> {
         fs
     }
 
+    /// The name of the property with key `key`, a string or the symbol of a
+    /// private name.
+    fn key_name(&mut self, key: SourceObjectId) -> Option<NameId> {
+        if key.is_other() {
+            return None;
+        }
+        match self.source.object(key) {
+            SourceObject::String(name) => Some(self.names.intern(name.chars())),
+            SourceObject::Symbol(addr) => self.tables.private_names.of_symbol(*addr),
+            _ => None,
+        }
+    }
+
     pub(super) fn ensure_seeded(&mut self, abs: AbsId) {
         if self.heap[abs].seeded {
             return;
@@ -1232,36 +1245,21 @@ impl Solver<'_> {
             }
             _ => return,
         };
-        let (props, elems): (Vec<(JsString, SourceObjectId)>, Vec<SourceObjectId>) =
+        let (props, elems): (Vec<(SourceObjectId, SourceObjectId)>, Vec<SourceObjectId>) =
             match self.source.object(oid) {
                 SourceObject::Object(ObjectData {
                     non_native: false,
                     properties,
                     elements,
                     ..
-                }) => (
-                    properties
-                        .iter()
-                        .filter_map(|(k, v)| {
-                            if k.is_other() {
-                                return None;
-                            }
-                            let SourceObject::String(name) = self.source.object(*k) else {
-                                return None;
-                            };
-                            Some((JsString::from_chars(name.chars().to_vec()), *v))
-                        })
-                        .collect(),
-                    elements.iter().map(|(_, v)| *v).collect(),
-                ),
+                }) => (properties.clone(), elements.iter().map(|(_, v)| *v).collect()),
                 _ => return,
             };
-        for (name, v) in props {
-            let Some(v) = sval(self.source, v) else {
+        for (key, v) in props {
+            let (Some(name), Some(v)) = (self.key_name(key), sval(self.source, v)) else {
                 continue;
             };
             let ts = self.ts_of_sval(v);
-            let name = self.names.intern(name.chars());
             let cell = self.field_cell(abs, name);
             self.engine.raise(cell, &ts, (SEED, CTX0));
         }
@@ -1306,27 +1304,16 @@ impl Solver<'_> {
             .cloned()
             .unwrap_or_default();
         for oid in oids {
-            let props: Vec<(JsString, SourceObjectId)> = match self.source.object(oid) {
+            let props = match self.source.object(oid) {
                 SourceObject::Object(ObjectData {
                     non_native: false,
                     properties,
                     ..
-                }) => properties
-                    .iter()
-                    .filter_map(|(k, v)| {
-                        if k.is_other() {
-                            return None;
-                        }
-                        let SourceObject::String(name) = self.source.object(*k) else {
-                            return None;
-                        };
-                        Some((JsString::from_chars(name.chars().to_vec()), *v))
-                    })
-                    .collect(),
+                }) => properties.clone(),
                 _ => continue,
             };
-            for (name, v) in props {
-                let Some(v) = sval(self.source, v) else {
+            for (key, v) in props {
+                let (Some(name), Some(v)) = (self.key_name(key), sval(self.source, v)) else {
                     continue;
                 };
                 // Function- and prim-valued statics only: instance-valued
@@ -1336,7 +1323,6 @@ impl Solver<'_> {
                 if matches!(v, SVal::Obj(_)) {
                     continue;
                 }
-                let name = self.names.intern(name.chars());
                 if name == prototype {
                     continue;
                 }

@@ -108,6 +108,7 @@ fn alloc_of(f: &Func, r: Value, preds: &BTreeMap<Block, Vec<Inst>>) -> Option<In
             | Opcode::LitNew(_)
             | Opcode::CreateThis(..)
             | Opcode::JsLambda(_)
+            | Opcode::CallEnv
             | Opcode::ArgsObject
             | Opcode::RestArray(_)
     );

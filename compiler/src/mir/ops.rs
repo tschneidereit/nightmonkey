@@ -294,7 +294,6 @@ pub enum RtOp {
     MutateProto,
     /// `#x in obj` style checks (`CheckPrivateField`: condition, kind),
     /// `obj, key` -> boolean.
-    CheckPrivateField(u32, u32),
     /// Throw unless `v` is an object (`CheckIsObj`, the message kind).
     CheckIsObj(u32),
     /// Close iterator `it` (`CloseIter`, the completion kind): calls its
@@ -333,10 +332,6 @@ pub enum RtOp {
     /// A computed-key accessor in a literal or class (`InitElemGetter`
     /// and kin: bit 0 setter, bit 1 hidden): `obj, key, fn`.
     InitElemGetSet(u32),
-    /// The home object's prototype (`SuperBase`: home) -> value.
-    SuperBase,
-    /// The constructor's parent (`SuperFun`: callee) -> value.
-    SuperFun,
     /// `super.name` (`GetPropSuper`): `recv, base` -> value.
     GetPropSuper(AtomId),
     /// `super[key]` (`GetElemSuper`): `recv, key, base` -> value.
@@ -423,9 +418,9 @@ impl RtOp {
             NewPrivateName(a) => NewPrivateName(f(a)),
             op @ (Instanceof | In | HasOwn | DelElem(_) | NewObject(_) | NewArray(_) | InitElem(..)
             | ToPropertyKey | RegExp(_) | Iter | Check(_) | SetFunName(_) | GlobalThis | BigInt(_)
-            | MutateProto | CheckPrivateField(..) | CheckIsObj(_) | CloseIter(_) | OptimizeSpreadCall
+            | MutateProto | CheckIsObj(_) | CloseIter(_) | OptimizeSpreadCall
             | SpreadCall(_) | PushEnv(..) | EnterWith(_) | FreshenEnv(_) | BindVar | InitElemGetSet(_)
-            | SuperBase | SuperFun | GetElemSuper | SetElemSuper(_) | InitHomeObject | FunWithProto(_)
+            | GetElemSuper | SetElemSuper(_) | InitHomeObject | FunWithProto(_)
             | CheckReturn | AddDisposable(_) | TakeDisposeCapability | CreateSuppressedError
             | ObjWithProto | DynamicImport(_) | SpreadEval(_) | CreateGenerator | GenFinal | GenCheckResume
             | AsyncAwait(_) | AsyncReject | CanSkipAwait | MaybeExtractAwait | Resume | ToString | Symbol(_)
@@ -569,6 +564,9 @@ pub enum Opcode {
     /// The binding is usable as `BindingCheck` says.
     CheckBinding(BindingId, BindingCheck),
     CheckNative(NativeId),
+    /// Slot 1 of the environment holds the symbol of private name 0, the first
+    /// one of its scope, so the other slots of the scope hold those of theirs.
+    CheckPrivate(AtomId, EnvSlot),
     /// The receiver (boxed) has, for property `name`, the accessor the
     /// runtime's accessor-call cache recorded for its shape (a getter, or
     /// with the flag a setter), on a holder whose shape is still the one
@@ -779,6 +777,10 @@ pub enum Opcode {
     /// A closure of the script's inner function `index` (a gcthing index)
     /// over environment `args[0]` (`Lambda`).
     JsLambda(u32),
+    /// The environment object of the frame's callee, which has bindings of
+    /// its own, over the callee's environment -> object. `env.set` makes it
+    /// the frame's.
+    CallEnv,
 
     // Objects.
     LoadField(AtomId),
@@ -845,6 +847,14 @@ pub enum Opcode {
     EnvParent,
     EnvLoad(EnvSlot),
     EnvStore(EnvSlot),
+    /// The symbol of a private name.
+    PrivateKey(AtomId),
+    /// Whether the object has the private name, which its type proves: the
+    /// flag.
+    PrivateHas(AtomId, bool),
+    /// `CheckPrivateField` (condition, message kind) of an object and a private
+    /// name's symbol, both boxed -> boolean.
+    PrivateCheck(u32, u32),
 
     // Calls. Operands: callee (or new.target pair), `this`, args.
     Call,
@@ -870,7 +880,8 @@ pub enum Opcode {
     /// new.target, with its `prototype` (`callee, proto`): a fresh object
     /// sized `nslots`, seeded with the alloc word, whose prototype is
     /// `proto` (or Object.prototype if `proto` is no object). Runs no code;
-    /// an allocation (MIR-MEMORY.md §6).
+    /// an allocation (MIR-MEMORY.md §6). It never takes `fail`, which exits
+    /// before the `new`: that edge is for `sink_new`.
     NewThis(u32, u32),
     /// `new_this` with the first `n` fields of layout `key` added, their
     /// values the operands after `callee, proto` (a constructor whose body
@@ -892,6 +903,11 @@ pub enum Opcode {
     /// Add the elements of packed array `src` to array literal `a`, which has `n`
     /// elements: `a, n, src` -> the new number of elements.
     ArrayAppend,
+    /// The prototype of function `f` (`JSOp::SuperFun`), an object or null.
+    SuperFun,
+    /// The prototype of the home object of method `f` (`JSOp::SuperBase`), an
+    /// object or null.
+    SuperBase,
     /// Whether object `o` emulates `undefined` (`document.all`): what
     /// loose equality with null or undefined asks of an object.
     ObjEmulatesUndef,
@@ -992,6 +1008,7 @@ impl Opcode {
             | CheckFuse(_)
             | CheckBinding(..)
             | CheckNative(_)
+            | CheckPrivate(..)
             | AccessorProbe(..)
             | I32Ovf(_)
             | LoadElem
@@ -1008,10 +1025,13 @@ impl Opcode {
             // Clean if the callee's baseline rest demoted nothing.
             ExitInline { .. } => CLEAN_DIRTY_ERR.to_vec(),
             // Allocations: no kill, so no effect report.
-            JsLambda(_) | LitNew(_) | LitInit(..) => OK_ERR.to_vec(),
+            JsLambda(_) | CallEnv | LitNew(_) | LitInit(..) => OK_ERR.to_vec(),
             // The global `this`, or a primitive's wrapper: no user code.
-            JsBoxThis | NewThis(..) => OK_ERR.to_vec(),
-            NewThisInit { .. } => OK_FAIL_ERR.to_vec(),
+            JsBoxThis => OK_ERR.to_vec(),
+            // Private names are never looked up on a prototype or by a proxy's
+            // handler: no user code.
+            PrivateCheck(..) => OK_ERR.to_vec(),
+            NewThis(..) | NewThisInit { .. } => OK_FAIL_ERR.to_vec(),
             JsRt(_) | ApplyFwd => CLEAN_DIRTY_ERR.to_vec(),
             ArgsObject | RestArray(_) | ArrayAppend => OK_ERR.to_vec(),
             JsThrow => vec![SuccRole::Err],
@@ -1035,7 +1055,7 @@ impl Opcode {
             | LoadGName(..) | StoreGName(..) | GlobalObject | GlobalLexicalEnv | EnvCurrent
             | EnvCallee(..)
             | ObjectLit(..) | EnvSet | EnvPop | EnvParent | EnvLoad(..) | EnvStore(..)
-            | FnIsCtor | ObjEmulatesUndef | Restamp(..) | StampFresh(..) | CtorStamp(..)
+            | PrivateKey(..) | PrivateHas(..) | FnIsCtor | SuperFun | SuperBase | ObjEmulatesUndef | Restamp(..) | StampFresh(..) | CtorStamp(..)
             | CtorPublish(..) => vec![],
         }
     }
@@ -1905,7 +1925,6 @@ pub fn signature(op: &Opcode, args: &[Type], m: &Module) -> SigResult {
                 RtOp::SetFunName(_) | RtOp::MutateProto => (2, None),
                 RtOp::GlobalThis => (0, Some(Type::val(TagSet::OBJECT))),
                 RtOp::BigInt(_) => (0, Some(Type::VAL_TOP)),
-                RtOp::CheckPrivateField(..) => (2, Some(Type::val(TagSet::BOOLEAN))),
                 RtOp::CheckIsObj(_) | RtOp::CloseIter(_) => (1, None),
                 RtOp::OptimizeSpreadCall => (1, Some(Type::VAL_TOP)),
                 RtOp::PushEnv(..) | RtOp::FreshenEnv(_) | RtOp::BindName(..) | RtOp::BindVar => {
@@ -1916,7 +1935,6 @@ pub fn signature(op: &Opcode, args: &[Type], m: &Module) -> SigResult {
                 RtOp::DelName(_) => (0, Some(Type::val(TagSet::BOOLEAN))),
                 RtOp::SetName(..) => (2, None),
                 RtOp::InitElemGetSet(_) => (3, None),
-                RtOp::SuperBase | RtOp::SuperFun => (1, Some(Type::VAL_TOP)),
                 RtOp::GetPropSuper(_) | RtOp::CheckReturn => (2, Some(Type::VAL_TOP)),
                 RtOp::GetElemSuper | RtOp::SetPropSuper(..) => (3, Some(Type::VAL_TOP)),
                 RtOp::SetElemSuper(_) => (4, Some(Type::VAL_TOP)),
@@ -2072,6 +2090,12 @@ pub fn signature(op: &Opcode, args: &[Type], m: &Module) -> SigResult {
             arity(args, 0)?;
             Sig::output(Type::VAL_TOP)
         }
+        PrivateCheck(..) => {
+            arity(args, 2)?;
+            val(&args[0], "private.check")?;
+            val(&args[1], "private.check key")?;
+            Sig::output(Type::val(TagSet::BOOLEAN))
+        }
         JsBoxThis => {
             arity(args, 1)?;
             val(&args[0], "js.box_this")?;
@@ -2143,6 +2167,11 @@ pub fn signature(op: &Opcode, args: &[Type], m: &Module) -> SigResult {
             }
             Sig::output(Type::val(TagSet::INT32))
         }
+        SuperFun | SuperBase => {
+            arity(args, 1)?;
+            val(&args[0], "super's function")?;
+            Sig::result(Type::val(TagSet::OBJECT.union(TagSet::prims(PRIM_NULL))))
+        }
         FnIsCtor => {
             arity(args, 1)?;
             obj(&args[0], "fn.is_ctor")?;
@@ -2167,6 +2196,10 @@ pub fn signature(op: &Opcode, args: &[Type], m: &Module) -> SigResult {
             arity(args, 1)?;
             val(&args[0], "ctor.stamp")?;
             Sig::none()
+        }
+        CallEnv => {
+            arity(args, 0)?;
+            Sig::output(Type::val(TagSet::OBJECT))
         }
         JsLambda(_) => {
             arity(args, 1)?;
@@ -2470,6 +2503,28 @@ pub fn signature(op: &Opcode, args: &[Type], m: &Module) -> SigResult {
             want_kind(&obj(&args[0], "env.parent")?, ObjKind::Env, "env.parent")?;
             Sig::result(Type::Obj(ObjInfo::kind(ObjKind::Env)))
         }
+        CheckPrivate(a, _) => {
+            arity(args, 1)?;
+            want_kind(&obj(&args[0], "check.private")?, ObjKind::Env, "check.private")?;
+            want(m.privates.get(a).is_some_and(|p| p.leader == *a), || {
+                "check.private: not the first private name of a scope".into()
+            })?;
+            Sig::output(Type::Fact(FactKind::Private(*a)))
+        }
+        PrivateKey(a) => {
+            arity(args, 0)?;
+            want(m.privates.contains_key(a), || "private.key: not a private name".into())?;
+            Sig::result(Type::val(TagSet::prims(crate::opsem::PRIM_SYMBOL)))
+        }
+        PrivateHas(a, has) => {
+            arity(args, 1)?;
+            want(m.privates.contains_key(a), || "private.has: not a private name".into())?;
+            let c = obj(&args[0], "private.has")?.layout.ok_or("private.has: no layout claim")?;
+            want(private_held(m, &c, *a) == Some(*has), || {
+                format!("private.has: the layout doesn't prove {has}")
+            })?;
+            Sig::result(Type::Bool)
+        }
         EnvLoad(_) => {
             arity(args, 1)?;
             want_kind(&obj(&args[0], "env.load")?, ObjKind::Env, "env.load")?;
@@ -2746,7 +2801,7 @@ pub fn effects(op: &Opcode, args: &[Type], m: &Module) -> Effects {
         ApplyFwd => return Effects::generic(FlagsEffect::Callee),
         // Allocations: they run no JS and change no class word (a GC moves
         // objects but keeps their words), so they kill nothing.
-        ArgsObject | RestArray(_) | JsLambda(_) | JsBoxThis | NewThis(..) | NewThisInit { .. } => {
+        ArgsObject | RestArray(_) | JsLambda(_) | CallEnv | JsBoxThis | PrivateCheck(..) | NewThis(..) | NewThisInit { .. } => {
             fx.may_gc = true;
             fx.may_throw = true;
         }
@@ -2879,6 +2934,8 @@ pub fn effects(op: &Opcode, args: &[Type], m: &Module) -> Effects {
             fx.kill = KillPattern::ALL;
             fx.flags = FlagsEffect::Bits(FlagBits::MUT_OTHER);
         }
+        // Script can change a prototype.
+        SuperFun | SuperBase => fx.reads = vec![Region::Unknown],
         ElementsPtr => fx.reads = vec![Region::Elements(elements_root(recv, m))],
         // Reading a rope's chars flattens it, which allocates.
         StrCharCodeAt => fx.may_gc = true,
@@ -2916,9 +2973,49 @@ pub fn effects(op: &Opcode, args: &[Type], m: &Module) -> Effects {
         | ArgsLength | FrameNewTarget | FrameCallee | IterIsDone | ActualArg | ActualArgOr(..)
         | JsIsBuiltin(..) | FrameStore(..) | LengthString | GlobalObject | GlobalLexicalEnv
         | ObjectLit(..)
-        | EnvParent | FnIsCtor | ObjEmulatesUndef => {}
+        | EnvParent | FnIsCtor | ObjEmulatesUndef | CheckPrivate(..) | PrivateKey(..)
+        | PrivateHas(..) => {}
     }
     fx
+}
+
+/// The names that `op` refers to.
+pub fn op_atoms(op: &Opcode) -> Vec<AtomId> {
+    use Opcode::*;
+    match *op {
+        ConstStr(a) | JsGetProp(a) | JsSetProp(a, _) | JsGetName(a) | JsBindGName(a) | JsSetName(a, _)
+        | LoadField(a) | LoadSlot(a) | StoreSlot(a) | GetPropData(a) | SetPropData(a) | LitInit(a, _)
+        | StoreField(a) | InitField(a) | AccessorProbe(a, _) | MethodLoad { atom: a, .. } | PrivateKey(a)
+        | PrivateHas(a, _) => vec![a],
+        PathLoad { names, .. } => names.into_iter().flatten().collect(),
+        JsRt(r) => {
+            let out = std::cell::RefCell::new(vec![]);
+            r.map_atoms(|a| {
+                out.borrow_mut().push(a);
+                a
+            });
+            out.into_inner()
+        }
+        _ => vec![],
+    }
+}
+
+/// Whether an object with layout claim `c` has private name `name`, if the claim
+/// proves it. The fields of an object under construction are known exactly, and
+/// a published object with its fields in their slots has all of its row.
+/// The absence of a name from a row doesn't prove that the object lacks it.
+pub fn private_held(m: &Module, c: &LayoutClaim, name: AtomId) -> Option<bool> {
+    let slot_in = |k: u32| m.layouts.get(&crate::ids::LayoutKey::new(k))?.field(name).map(|(i, _)| i);
+    match c.state {
+        LayoutState::Constructing(n) => {
+            let i = slot_in(c.keys.lo.get()).filter(|_| c.keys.lo == c.keys.hi)?;
+            Some(n.contains(u32::try_from(i).unwrap()))
+        }
+        LayoutState::Published if c.slots => {
+            (c.keys.lo.get()..=c.keys.hi.get()).all(|k| slot_in(k).is_some()).then_some(true)
+        }
+        _ => None,
+    }
 }
 
 /// What `store_gname` to binding `b` kills: every fuse (a fused literal's

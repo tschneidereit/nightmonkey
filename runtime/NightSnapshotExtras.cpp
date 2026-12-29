@@ -733,7 +733,8 @@ struct NightHeapEntry {
   const JSClass* clasp = nullptr;
   uint32_t kind = 0;
   JSObject* proto = nullptr;
-  std::vector<std::pair<JSAtom*, JS::Value>> props;
+  // The keys are atoms and the symbols of private names.
+  std::vector<std::pair<PropertyKey, JS::Value>> props;
   std::vector<std::pair<uint32_t, JS::Value>> elems;
 };
 
@@ -818,9 +819,9 @@ uint32_t HeapKindOf(JSObject* obj) {
 // Add the initialized `let`, `const` and `class` bindings of `global`'s scripts to
 // `props`, instead of the properties of the global that they shadow.
 void AddGlobalLexicalBindings(
-    GlobalObject* global, std::vector<std::pair<JSAtom*, JS::Value>>* props) {
+    GlobalObject* global, std::vector<std::pair<PropertyKey, JS::Value>>* props) {
   NativeObject& lexical = global->lexicalEnvironment();
-  std::vector<std::pair<JSAtom*, JS::Value>> bindings;
+  std::vector<std::pair<PropertyKey, JS::Value>> bindings;
   std::set<JSAtom*> names;
   for (ShapePropertyIter<NoGC> iter(lexical.shape()); !iter.done(); iter++) {
     if (!iter->isDataProperty() || !iter->key().isAtom()) {
@@ -830,12 +831,15 @@ void AddGlobalLexicalBindings(
     names.insert(name);
     const JS::Value& v = lexical.getSlot(iter->slot());
     if (!v.isMagic()) {
-      bindings.emplace_back(name, v);
+      bindings.emplace_back(iter->key(), v);
     }
   }
   props->erase(
       std::remove_if(props->begin(), props->end(),
-                     [&](const auto& p) { return names.count(p.first) != 0; }),
+                     [&](const auto& p) {
+                       return p.first.isAtom() &&
+                              names.count(p.first.toAtom()) != 0;
+                     }),
       props->end());
   // The iteration is most-recent-first.
   props->insert(props->end(), bindings.rbegin(), bindings.rend());
@@ -909,7 +913,8 @@ bool js::NightSnapshotCaptureHeap(JSContext* cx) {
   JSObject* protoFunction = global->maybeGetPrototype(JSProto_Function);
 
   std::vector<NightHeapEntry> entries;
-  // Scope -> (environment slot -> the value every live activation holds).
+  // Scope -> (environment slot -> the value every live
+  // activation holds).
   std::unordered_map<js::Scope*, std::unordered_map<uint32_t, JS::Value>>
       envSlots;
   std::unordered_map<JSObject*, size_t> seen;
@@ -973,10 +978,10 @@ bool js::NightSnapshotCaptureHeap(JSContext* cx) {
       }
 
       // `slotsExact` (kind bit 8): the object's own properties are exactly
-      // writable data-atom properties at slots 0..n-1, all fixed,
-      // non-dictionary -- the precondition for the compiler to stamp this
+      // writable data properties of atoms and private names at slots 0..n-1,
+      // all fixed, non-dictionary -- the precondition for the compiler to stamp this
       // image object with a SLOTS-carrying layout word (a skipped accessor or
-      // non-atom key shifts positions, so a props-list match alone is not
+      // other key shifts positions, so a props-list match alone is not
       // enough, and compiled code writes the slots).
       bool slotsExact = !nobj->inDictionaryMode();
       js::Vector<uint32_t, 8, SystemAllocPolicy> propSlots;
@@ -986,7 +991,7 @@ bool js::NightSnapshotCaptureHeap(JSContext* cx) {
           continue;
         }
         PropertyKey key = iter->key();
-        if (!key.isAtom()) {
+        if (!key.isAtom() && !key.isPrivateName()) {
           slotsExact = false;
           continue;
         }
@@ -996,7 +1001,7 @@ bool js::NightSnapshotCaptureHeap(JSContext* cx) {
         if (!propSlots.append(iter->slot())) {
           slotsExact = false;
         }
-        entry.props.emplace_back(key.toAtom(), nobj->getSlot(iter->slot()));
+        entry.props.emplace_back(key, nobj->getSlot(iter->slot()));
       }
       // ShapePropertyIter runs most-recent-first; the reader wants
       // definition order (it is also the slot order for shared shapes).
@@ -1033,27 +1038,32 @@ bool js::NightSnapshotCaptureHeap(JSContext* cx) {
       if (obj->is<JSFunction>()) {
         JSObject* env = obj->as<JSFunction>().environment();
         for (int hops = 0; env && hops < 32; hops++) {
+          // The body scope of a function, or a lexical scope.
+          js::Scope* scope = nullptr;
           if (env->is<CallObject>()) {
-            CallObject& call = env->as<CallObject>();
-            JSFunction& callee = call.callee();
+            JSFunction& callee = env->as<CallObject>().callee();
             if (callee.hasBytecode()) {
-              if (js::Scope* scope = callee.nonLazyScript()->bodyScope()) {
-                auto& slots = envSlots[scope];
-                uint32_t span = call.slotSpan();
-                for (uint32_t i = 0; i < span; i++) {
-                  const JS::Value& v = call.getSlot(i);
-                  auto it = slots.find(i);
-                  if (it == slots.end()) {
-                    slots.emplace(i, v);
-                  } else if (it->second != v) {
-                    // Two live activations disagree: no single value to
-                    // report, so the slot reads as unknown.
-                    it->second = JS::MagicValue(JS_GENERIC_MAGIC);
-                  }
-                  if (v.isObject()) {
-                    enqueue(&v.toObject());
-                  }
-                }
+              scope = callee.nonLazyScript()->bodyScope();
+            }
+          } else if (env->is<ScopedLexicalEnvironmentObject>()) {
+            scope = &env->as<ScopedLexicalEnvironmentObject>().scope();
+          }
+          if (scope) {
+            NativeObject& nenv = env->as<NativeObject>();
+            auto& slots = envSlots[scope];
+            uint32_t span = nenv.slotSpan();
+            for (uint32_t i = 0; i < span; i++) {
+              const JS::Value& v = nenv.getSlot(i);
+              auto it = slots.find(i);
+              if (it == slots.end()) {
+                slots.emplace(i, v);
+              } else if (it->second != v) {
+                // Two live activations disagree: no single value to
+                // report, so the slot reads as unknown.
+                it->second = JS::MagicValue(JS_GENERIC_MAGIC);
+              }
+              if (v.isObject()) {
+                enqueue(&v.toObject());
               }
             }
           }
@@ -1082,7 +1092,8 @@ bool js::NightSnapshotCaptureHeap(JSContext* cx) {
   // Serialized heap-oracle table (read by the external tool):
   //   u32 count, per entry: u32 objAddr, u32 claspAddr, u32 kind,
   //     u32 protoAddr (0 = none/primordial),
-  //     u32 numProps, per prop: u32 atomAddr, u32 valueLow, u32 valueHigh,
+  //     u32 numProps, per prop: u32 atomAddr (or the address of a private
+  //     name's symbol, with the low bit set), u32 valueLow, u32 valueHigh,
   //     u32 numElems, per elem: u32 index, u32 valueLow, u32 valueHigh
   // Leaked by design: the address is recorded in the registration block and
   // must survive into the snapshot.
@@ -1103,7 +1114,11 @@ bool js::NightSnapshotCaptureHeap(JSContext* cx) {
     AppendU32(*bytes, uint32_t(reinterpret_cast<uintptr_t>(e.proto)));
     AppendU32(*bytes, uint32_t(e.props.size()));
     for (const auto& p : e.props) {
-      AppendU32(*bytes, uint32_t(reinterpret_cast<uintptr_t>(p.first)));
+      // The low bit tells a symbol from an atom.
+      AppendU32(*bytes, p.first.isAtom()
+                            ? uint32_t(reinterpret_cast<uintptr_t>(p.first.toAtom()))
+                            : uint32_t(reinterpret_cast<uintptr_t>(
+                                  p.first.toSymbol())) | 1);
       appendValue(p.second);
     }
     AppendU32(*bytes, uint32_t(e.elems.size()));

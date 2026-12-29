@@ -146,7 +146,8 @@ bool NightPopulateAddTransition(JSContext* cx, JSObject* obj, jsid id,
   *skipOut = skip;
   mozilla::Maybe<PropertyInfo> prop = nobj->lookupPure(id);
   if (prop.isNothing() || !prop->isDataProperty() || !prop->hasSlot() ||
-      !prop->writable() || !prop->enumerable() || !prop->configurable()) {
+      !prop->writable() || prop->enumerable() == id.isPrivateName() ||
+      !prop->configurable()) {
     return false;
   }
   *nurseryOut = false;

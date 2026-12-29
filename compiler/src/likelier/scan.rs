@@ -64,7 +64,7 @@ fn elem_builtin_kind(name: &[u16]) -> Option<ElemBuiltinKind> {
     None
 }
 
-/// The primary event count (Write/Deleg only). The event budget keys on
+/// The primary event count (all but DelegM). The event budget keys on
 /// this, so recording a DelegM never displaces slot evidence.
 pub(super) fn primary_events(ev: &[TEvent]) -> usize {
     ev.iter()
@@ -79,11 +79,17 @@ pub(super) fn primary_events(ev: &[TEvent]) -> usize {
 pub enum TEvent {
     Write(NameId),
     Deleg(Pc),
+    /// The call of a field initializer.
+    Init(Pc),
     /// `this.m(...)` delegation (the two-phase construction channel);
     /// resolved through the calls table at emission. Kept a separate
     /// variant with its own cap accounting so recording it never displaces
     /// Write/Deleg evidence from the 64-event budget.
     DelegM(Pc),
+    /// A property whose name isn't known here: a computed field, or a private
+    /// accessor.
+    /// The slots of the properties after it aren't either.
+    Opaque,
 }
 
 /// One `GetAliasedVar` site whose defining scope the scanner resolved
@@ -97,6 +103,10 @@ pub struct AliasedRead {
 /// Scan-side outputs beyond the constraint graph.
 #[derive(Default)]
 pub struct ScanTables {
+    /// The field initializer calls.
+    pub initializers: super::initializers::Initializers,
+    pub private_names: super::privates::PrivateNames,
+    pub supers: super::supers::Supers,
     pub this_events: HashMap<ScriptId, Vec<TEvent>>,
     pub lit_order: HashMap<Site, Vec<NameId>>,
     /// The object literals that contain a spread, `{...o}`. They get no layout:
@@ -215,6 +225,11 @@ struct Entry {
     /// The object being iterated over, for its `Symbol.iterator` method, the
     /// iterator, the iterator's `next` and its results.
     iterated: Option<CKey>,
+    /// A private name (`#x`). An access with this key doesn't touch any
+    /// property that another key or a name can.
+    private: bool,
+    /// The name that stands for it, if it has one.
+    private_name: Option<NameId>,
 }
 
 impl Entry {
@@ -234,6 +249,8 @@ impl Entry {
             str_const: None,
             iterator_symbol: false,
             iterated: None,
+            private: false,
+            private_name: None,
         }
     }
 
@@ -281,6 +298,8 @@ pub struct Scan<'a, 'b> {
     live: std::collections::BTreeMap<Pc, Vec<bool>>,
     /// The script makes an `arguments` object, which may alias its formals.
     uses_arguments: bool,
+    /// Where the script's closures find its `this`.
+    this_binding: Option<(SourceObjectId, u32)>,
     /// `--viz`: the last op's pc and how many values it pushed, recorded
     /// at the next op (when they are on the stack).
     viz_pending: Option<(Pc, usize)>,
@@ -378,6 +397,7 @@ impl<'a, 'b> Scan<'a, 'b> {
                 crate::wasm::baseline::layout::local_count(script),
             ),
             uses_arguments: crate::wasm::translate::uses_arguments(script),
+            this_binding: crate::source::this_binding(source, script),
             viz_pending: None,
         }
     }
@@ -751,10 +771,13 @@ impl<'a, 'b> Scan<'a, 'b> {
 
     fn prop_read(&mut self, name_index: u32) {
         let obj = self.pop_e();
-        let Some(name) = self.atom(name_index) else {
-            self.push_e(Entry::imm(Prims::EMPTY));
-            return;
-        };
+        match self.atom(name_index) {
+            Some(name) => self.named_read(obj, name),
+            None => self.push_e(Entry::imm(Prims::EMPTY)),
+        }
+    }
+
+    fn named_read(&mut self, obj: Entry, name: JsString) {
         if let Some(slot) = Self::fill_slot(&obj) {
             let n = self.names.intern(&name);
             let o = self
@@ -816,8 +839,12 @@ impl<'a, 'b> Scan<'a, 'b> {
         // SetProp: [obj, val] -> [val]. InitProp: [obj, val] -> [obj].
         let val = self.pop_e();
         let obj = self.pop_e();
-        if let Some(name) = self.atom(name_index) {
-            let name_id = self.names.intern(&name);
+        let name = self.atom(name_index).map(|name| self.names.intern(&name));
+        self.named_write(obj, name, val, is_init);
+    }
+
+    fn named_write(&mut self, obj: Entry, name: Option<NameId>, val: Entry, is_init: bool) {
+        if let Some(name_id) = name {
             if obj.val == Val::Key(CKey::This) {
                 self.record_this_event(TEvent::Write(name_id));
             }
@@ -881,7 +908,10 @@ impl<'a, 'b> Scan<'a, 'b> {
         let val = self.pop_e();
         let key = self.pop_e();
         let obj = self.pop_e();
-        if Self::symbol_key(&key) {
+        if key.private_name.is_some() {
+            return self.named_write(obj, key.private_name, val, false);
+        }
+        if key.private || Self::symbol_key(&key) {
             self.push_e(val);
             return;
         }
@@ -1009,9 +1039,12 @@ impl<'a, 'b> Scan<'a, 'b> {
         // `this.m(...)`: a this-method delegation event (the two-phase
         // construction channel). Resolution to the callee happens at
         // emission through the calls table, exactly like apply_targets
-        // for the `.call/.apply` shape above.
+        // for the `.call/.apply` shape above. A field initializer runs
+        // before the constructor's own writes, as a superclass's
+        // constructor does.
+        let init = self.tables.initializers.calls.get(&Site::new(self.script_id, pc)).copied();
         if !construct && this_.val == Val::Key(CKey::This) {
-            self.record_this_event(TEvent::DelegM(pc));
+            self.record_this_event(if init.is_some() { TEvent::Init(pc) } else { TEvent::DelegM(pc) });
         }
         // The element-node effect of an array builtin rides beside the
         // call itself: the callee is still resolved and bound, so a
@@ -1085,7 +1118,13 @@ impl<'a, 'b> Scan<'a, 'b> {
                 *callee_pos = true;
             }
         }
-        let callee_k = self.key_of(&callee);
+        let callee_k = match init {
+            Some(k) => {
+                let e = self.const_entry(TypeSet::fn_one(FnId::script(k)));
+                self.key_of(&e)
+            }
+            None => self.key_of(&callee),
+        };
         let this_k = if construct {
             None
         } else {
@@ -1188,6 +1227,55 @@ impl<'a, 'b> Scan<'a, 'b> {
                 | NewContent
                 | Return
                 | SetRval
+                | CheckReturn
+                | FunWithProto
+                | SuperFun
+                | SuperBase
+                | SuperCall
+                | SpreadSuperCall
+                | GetPropSuper
+        )
+    }
+
+    /// The cell that has the parent of derived constructor `k`, if the class is
+    /// evaluated by a script of the program and not in the snapshot.
+    fn parent_key(&mut self, k: ScriptId) -> CKey {
+        let name: Vec<u16> = format!("%parent {}", k.get()).encode_utf16().collect();
+        CKey::GName(self.names.intern(&name))
+    }
+
+    /// `super(args)`: the parent's constructor adds its properties to the object
+    /// that the call returns, which becomes `this`, as with `P.call(this, args)`.
+    /// `spread`: the arguments are in an array.
+    fn super_call_op(&mut self, argc: usize, spread: bool) {
+        self.pop_e();
+        let mut args: Vec<Entry> = (0..argc).map(|_| self.pop_e()).collect();
+        args.push(Entry::key(CKey::This));
+        args.reverse();
+        self.pop_e();
+        let callee = self.pop_e();
+        let target = self.key_of(&callee);
+        let args: std::rc::Rc<[CKey]> = args.iter().map(|e| self.key_of(e)).collect();
+        let pc = self.cur_pc;
+        self.record_this_event(TEvent::Deleg(pc));
+        let ret = CKey::Var(self.fresh_var());
+        self.con(Constraint::Apply {
+            target,
+            args,
+            arg1_is_arguments: false,
+            ret,
+            pc,
+            form: if spread { CallForm::Apply } else { CallForm::Call },
+        });
+        self.push_e(Entry::key(CKey::This));
+    }
+
+    /// Whether `op` only checks its operand, which stays on the stack.
+    fn keeps_operand(op: JSOp) -> bool {
+        use JSOp::*;
+        matches!(
+            op,
+            CheckIsObj | CheckLexical | CheckAliasedLexical | CheckThis | CheckThisReinit | CheckObjCoercible | CheckClassHeritage
         )
     }
 
@@ -1336,9 +1424,38 @@ impl OpcodeVisitor for Scan<'_, '_> {
             self.adopt(pc, op == LoopHead);
             return;
         }
-        // `CheckIsObj` leaves its operand as it is.
-        if Self::special(op) || op == CheckIsObj {
+        if Self::special(op) || Self::keeps_operand(op) {
             return;
+        }
+        if op == CheckPrivateField {
+            // [obj, key] -> [obj, key, has]. A read for the layout of the object.
+            let n = self.stack.len();
+            if let Some(name) = n.checked_sub(1).and_then(|i| self.stack[i].private_name) {
+                let obj = self.stack.get(n.wrapping_sub(2)).cloned();
+                let recv = obj.map(|obj| self.key_of(&obj));
+                let dst = CKey::Var(self.fresh_var());
+                if let Some(recv) = recv {
+                    self.con(Constraint::Read { recv, name, dst, pc, callee_pos: false, key: None });
+                }
+            }
+            self.push_e(Entry::imm(PRIM_BOOLEAN));
+            return;
+        }
+        if op == InitHiddenElem && self.stack.iter().rev().nth(1).is_some_and(|key| key.private_name.is_some()) {
+            // [obj, key, val] -> [obj]
+            let val = self.pop_e();
+            let name = self.pop_e().private_name;
+            let obj = self.pop_e();
+            return self.named_write(obj, name, val, true);
+        }
+        if matches!(op, InitHiddenElemGetter | InitHiddenElemSetter) {
+            let name = self.stack.iter().rev().nth(1).and_then(|key| key.private_name);
+            self.tables.accessor_defs.extend(name);
+        }
+        if matches!(op, InitElem | InitHiddenElem | InitElemGetter | InitElemSetter | InitHiddenElemGetter | InitHiddenElemSetter)
+            && self.stack.iter().rev().nth(2).is_some_and(|e| e.val == Val::Key(CKey::This))
+        {
+            self.record_this_event(TEvent::Opaque);
         }
         if let Some(ak) = Self::arith_op(op) {
             let need = if ak.unary() { 1 } else { 2 };
@@ -1570,7 +1687,11 @@ impl OpcodeVisitor for Scan<'_, '_> {
         // [obj, key] -> [val]
         let key = self.pop_e();
         let obj = self.pop_e();
-        if Self::symbol_key(&key) {
+        if let Some(name) = key.private_name {
+            let name = self.names.get(name).clone();
+            return self.named_read(obj, name);
+        }
+        if key.private || Self::symbol_key(&key) {
             let iterated = key.iterator_symbol.then(|| self.key_of(&obj));
             self.push_e(Entry {
                 iterated,
@@ -1789,7 +1910,16 @@ impl OpcodeVisitor for Scan<'_, '_> {
                     scope,
                     slot,
                 });
-                Entry::key(CKey::Aliased { scope, slot })
+                let key = if self.this_binding == Some((scope, slot.get())) {
+                    CKey::This
+                } else {
+                    CKey::Aliased { scope, slot }
+                };
+                Entry {
+                    private: super::initializers::is_private_name(self.source, scope, slot),
+                    private_name: self.tables.private_names.of_binding(scope, slot.get()),
+                    ..Entry::key(key)
+                }
             }
             None => Entry::imm(Prims::EMPTY),
         };
@@ -1873,6 +2003,50 @@ impl OpcodeVisitor for Scan<'_, '_> {
         self.call_op(argc, true);
     }
 
+    // --- classes ---
+    fn super_fun(&mut self) {
+        self.pop_e();
+        let e = match self.tables.supers.parents.get(&self.script_id) {
+            Some(&p) => self.const_entry(TypeSet::fn_one(FnId::script(p))),
+            None => Entry::key(self.parent_key(self.script_id)),
+        };
+        self.push_e(e);
+    }
+    fn super_call(&mut self, argc: u16) {
+        self.super_call_op(usize::from(argc), false);
+    }
+    fn spread_super_call(&mut self) {
+        self.super_call_op(1, true);
+    }
+    fn super_base(&mut self) {
+        self.pop_e();
+        let e = match self.tables.supers.bases.get(&self.script_id) {
+            Some(&oid) => self.lit_alloc(AllocKind::Snapshot(oid)),
+            None => Entry::imm(Prims::EMPTY),
+        };
+        self.push_e(e);
+    }
+    fn get_prop_super(&mut self, name_index: u32) {
+        // [receiver, base] -> [value]
+        let base = self.pop_e();
+        self.pop_e();
+        self.push_e(base);
+        self.prop_read(name_index);
+    }
+    fn check_return(&mut self) {
+        // [this] -> [this, or the object that a `return` gave]. `SetRval` has
+        // recorded the latter.
+    }
+    fn fun_with_proto(&mut self, func_index: u32) {
+        let parent = self.pop_e();
+        self.lambda(func_index);
+        if let Some(k) = self.gcthing_fn(func_index) {
+            let dst = self.parent_key(k);
+            let src = self.key_of(&parent);
+            self.con(Constraint::Move { src, dst });
+        }
+    }
+
     // --- returns ---
     fn return_(&mut self) {
         self.ret_flow();
@@ -1911,6 +2085,17 @@ pub fn scan_all(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ops that only check a value have one operand, which they leave in place.
+    #[test]
+    fn checks_keep_their_operand() {
+        for b in 0..=u8::MAX {
+            let Some(op) = JSOp::from_byte(b).filter(|&op| Scan::keeps_operand(op)) else {
+                continue;
+            };
+            assert_eq!((op.nuses(), op.ndefs()), (Some(1), 1), "{op:?}");
+        }
+    }
 
     /// In the bytecode of `for (x of a)`, the value of each step is one of the
     /// elements of `a`. The iterator and its results pass through `CheckIsObj`.

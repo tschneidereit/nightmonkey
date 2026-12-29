@@ -27,7 +27,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ids::LayoutKey;
-use crate::mir::entity::{Block, EntityMap, Inst, Value};
+use crate::mir::entity::{AtomId, Block, EntityMap, Inst, Value};
 use crate::mir::func::{EdgeArg, Func, RootKind, ValueDef};
 use crate::mir::module::Module;
 use crate::mir::ops::{effects, signature, Effects, KillSite, Opcode, Sig, SuccRole};
@@ -773,7 +773,8 @@ impl<'a> Verifier<'a> {
                 | Opcode::ConstObj(_)
                 | Opcode::ConstStr(_)
                 | Opcode::GlobalObject
-                | Opcode::GlobalLexicalEnv => true,
+                | Opcode::GlobalLexicalEnv
+                | Opcode::PrivateKey(_) => true,
                 Opcode::StampFresh(_) => fresh.contains(&f.insts[i].args[0]),
                 _ => false,
             });
@@ -1089,6 +1090,46 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// A private name stands for a symbol that the runtime may not have yet, and
+    /// another evaluation of the class has other symbols. An op that uses the name
+    /// as a key needs a `check.private` of its scope on every path to it. Nothing
+    /// ends that fact. (`load_slot` and `private.has` depend on a layout, not on a
+    /// key.)
+    fn private_names(&mut self) {
+        let (m, f) = (self.m, self.f);
+        if m.privates.is_empty() {
+            return;
+        }
+        let checked = private_checks(f, &self.rpo);
+        for &b in &self.rpo.clone() {
+            for &i in &f.blocks[b].insts {
+                let op = &f.insts[i].op;
+                if matches!(op, Opcode::LoadSlot(_) | Opcode::PrivateHas(..)) {
+                    continue;
+                }
+                // `new_this.init` adds the first fields of its layout.
+                let made = match op {
+                    Opcode::NewThisInit { key, n, .. } => m
+                        .layouts
+                        .get(key)
+                        .map(|l| l.fields.iter().take(*n as usize).flatten().map(|f| f.name).collect())
+                        .unwrap_or_default(),
+                    _ => vec![],
+                };
+                for a in crate::mir::ops::op_atoms(op).into_iter().chain(made) {
+                    let Some(p) = m.privates.get(&a) else { continue };
+                    if !checked.get(&b).is_some_and(|c| c.contains(&p.leader)) {
+                        self.err(
+                            Check::OperandType,
+                            Some(b),
+                            format!("{} names a private name that isn't checked", mnemonic(op)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     // --- 8. boundary ------------------------------------------------------------
 
     fn boundary(&mut self) {
@@ -1212,6 +1253,37 @@ impl<'a> Verifier<'a> {
     }
 }
 
+/// The scopes of private names, by their first names, that `check.private` has
+/// passed for on every path to each block of `rpo`.
+pub(crate) fn private_checks(f: &Func, rpo: &[Block]) -> BTreeMap<Block, BTreeSet<AtomId>> {
+    let mut checked: BTreeMap<Block, BTreeSet<AtomId>> = BTreeMap::new();
+    for r in &f.roots {
+        checked.insert(r.block, BTreeSet::new());
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in rpo {
+            let (Some(have), Some(t)) = (checked.get(&b).cloned(), f.terminator(b)) else { continue };
+            for (role, e) in f.succ_edges(t) {
+                let mut out = have.clone();
+                if let (Opcode::CheckPrivate(a, _), SuccRole::Ok) = (f.insts[t].op, role) {
+                    out.insert(a);
+                }
+                let new = match checked.get(&e.block) {
+                    None => out,
+                    Some(old) => old.intersection(&out).copied().collect(),
+                };
+                if checked.get(&e.block) != Some(&new) {
+                    checked.insert(e.block, new);
+                    changed = true;
+                }
+            }
+        }
+    }
+    checked
+}
+
 /// Check `f` (a function of `m`). Returns every error found.
 pub fn verify(m: &Module, f: &Func) -> Result<(), Vec<VerifyError>> {
     let mut v = Verifier {
@@ -1242,6 +1314,7 @@ pub fn verify(m: &Module, f: &Func) -> Result<(), Vec<VerifyError>> {
         v.fences();
         v.inline_exits();
         v.inline_frames();
+        v.private_names();
         v.boundary();
     }
     if v.errors.is_empty() {

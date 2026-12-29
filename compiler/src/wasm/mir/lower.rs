@@ -78,17 +78,17 @@ use crate::wasm::mir::abi::{
     STRING_LENGTH_OFFSET, STRING_FLAGS_OFFSET, STRING_CHARS_OFFSET, STRING_LINEAR_BIT,
     STRING_INLINE_CHARS_BIT, STRING_LATIN1_CHARS_BIT, STRING_MAX_LENGTH, FAT_INLINE_MAX_LATIN1,
     FAT_INLINE_MAX_TWO_BYTE, JSCLASS_COPS_OFFSET, JSCLASS_EMULATES_UNDEFINED, JSCLASS_FLAGS_OFFSET,
-    JSCLASS_IS_PROXY, JSCLASSOPS_CALL_OFFSET, ROPE_BYTES, ROPE_LEFT_OFFSET, ROPE_RIGHT_OFFSET, CALL_CELL_ADDR_PLACEHOLDER, CALL_CELL_FUNCIDX,
+    JSCLASS_IS_PROXY, JSCLASSOPS_CALL_OFFSET, ROPE_BYTES, ROPE_LEFT_OFFSET, ROPE_RIGHT_OFFSET, CALL_CELL_ADDR_PLACEHOLDER, PRIVATE_CELL_HAS, PRIVATE_CELL_SHAPE, CALL_CELL_FUNCIDX,
     CALL_CELL_SCRIPT, EARLY_KEY_MAX, EARLY_KEY_SHIFT, IC_SET_ABSSLOT,
     IC_SET_RECVSHAPE, IC_SET_SLOTENC, IC_TRANS_ABSSLOT, IC_TRANS_INIT_WORD, IC_TRANS_NEWSHAPE,
     IC_TRANS_OLDSHAPE, IC_TRANS_PROTO0, IC_TRANS_PROTO_HOPS, IC_TRANS_PROTO_ROW_BYTES,
     IC_TRANS_ROW_OFF, IC_TRANS_SLOTOFF, BASESHAPE_PROTO_OFFSET, IOF_CELL_ADDR_PLACEHOLDER,
     IOF_CELL_GEN, IOF_CELL_SLOTENC, CONSTRUCT_CELL_ADDR_PLACEHOLDER, CONSTRUCT_CELL_CTORSHAPE,
     CONSTRUCT_CELL_GEN, CONSTRUCT_CELL_PROTOPTR, CONSTRUCT_CELL_PROTOSLOTENC, NURSERY_HEADER_BYTES,
-    CONSTRUCT_CELL_FINALSHAPE, CONSTRUCT_CELL_PROTOSHAPE, CONSTRUCT_CELL_PROTO2PTR, CONSTRUCT_CELL_PROTO2SHAPE,
+    CONSTRUCT_CELL_FINALSHAPE, CONSTRUCT_CELL_PROTOSHAPE, CONSTRUCT_CELL_PROTO2,
     IC_WAY_HOLDERPTR, IC_WAY_MONO_OFF, IC_WAY_RECVSHAPE,
     IC_WAY_ADDR_PLACEHOLDER, IC_PATCH_RELATIVE, NATIVE_SLOTS_OFFSET, SHAPE_BASESHAPE_OFFSET, BASESHAPE_CLASP_OFFSET,
-    BASESCRIPT_NIGHTFUNCINDEX_OFFSET, FUNC_FLAGS_SLOT_OFFSET, FUNCTION_FLAGS_CONSTRUCTOR, FUNCTION_FLAGS_SELF_HOSTED, FUNC_ENV_SLOT_OFFSET, FUNC_SCRIPT_SLOT_OFFSET,
+    BASESCRIPT_IMMUTABLE_FLAGS_OFFSET, BASESCRIPT_NIGHTFUNCINDEX_OFFSET, SCRIPT_FLAG_DERIVED_CLASS_CTOR, FUNC_FLAGS_SLOT_OFFSET, FUNCTION_FLAGS_CONSTRUCTOR, FUNCTION_FLAGS_SELF_HOSTED, FUNC_ENV_SLOT_OFFSET, FUNC_HOME_OBJECT_SLOT_OFFSET, FUNC_SCRIPT_SLOT_OFFSET,
     SHAPE_FIXED_SLOTS_MASK_BITS, SHAPE_FIXED_SLOTS_SHIFT, JSCONTEXT_REALM_OFFSET,
     REALM_GLOBAL_OFFSET, CHUNK_STORE_BUFFER_OFFSET, CMP_EQ, CMP_GE, CMP_GT, CMP_LE, CMP_LT, CMP_NE, CMP_STRICTEQ, CMP_STRICTNE,
     ELEMENTS_FLAGS_BACK, ELEMENTS_FROZEN_FLAG, ELEMENTS_NON_PACKED_FLAG, ELEMENTS_INITLEN_BACK, FIXED_SLOTS_BASE, FLAGS_ALL, OBJ_CLASS_IDX_OFFSET, OBJ_ELEMENTS_OFFSET,
@@ -294,6 +294,11 @@ fn builtin_getter(name: &str, typed_arrays: bool) -> Option<bool> {
     }
 }
 
+/// The bits of the boxed symbol at `addr`.
+fn boxed_symbol(addr: u32) -> u64 {
+    (TAG_SYMBOL << 32) | u64::from(addr)
+}
+
 /// Whether a value of type `t` may be a GC thing once boxed.
 fn may_be_gc_thing(t: &MType) -> bool {
     match t {
@@ -329,6 +334,7 @@ fn gc_only_off_path(op: &Opcode) -> bool {
             | Opcode::NewThisInit { .. }
             | Opcode::ExitInline { .. }
             | Opcode::JsBoxThis
+            | Opcode::PrivateCheck(..)
     )
 }
 
@@ -2447,7 +2453,7 @@ impl<'a> Lower<'a> {
             let idx = self.atoms.next_construct_cell();
             self.construct_cell_patches.push((cell, idx + 1));
             let slow = self.body.add_block();
-            let env = self.env_inline(cell, slow);
+            let env = self.env_inline(self.sp, cell, slow);
             self.store_i64(vp, l.env(), env);
             let dirty = self.dirty.clone();
             self.enter_entry_root(root, &vals)?;
@@ -2982,6 +2988,11 @@ impl<'a> Lower<'a> {
     /// own frame right above the rooting slots its region keeps
     /// (`inline_k`), one inlined into another at its parent's end.
     fn inline_layout(&mut self) {
+        let placed: Vec<mir::Inst> = mir::opt::Cfg::new(self.f)
+            .rpo
+            .iter()
+            .flat_map(|&b| self.f.blocks[b].insts.iter().copied())
+            .collect();
         for (i, fr) in self.f.inline_frames.iter().enumerate() {
             // The callee's own layout (its baseline body resumes on the
             // frame), with the actuals placed by `voff` rather than a rebase.
@@ -3001,17 +3012,20 @@ impl<'a> Lower<'a> {
             let mut fixed = Fixed::None;
             // Whether an op reads the frame's actuals from memory.
             let mut reads = false;
+            // Whether the callee can continue in baseline, which reads any
+            // actuals past the formals from the frame.
+            let mut exits = false;
             let mut call_pc = Pc::new(0);
-            for (i, d) in self.f.insts.iter() {
-                if self.f.inst_frame[i] != fid {
-                    continue;
-                }
+            for &i in placed.iter().filter(|&&i| self.f.inst_frame[i] == fid) {
+                let d = &self.f.insts[i];
                 if d.op == Opcode::InlineEnter {
                     call_pc = self.pc_of(i);
                 }
+                exits |= matches!(d.op, Opcode::ExitInline { .. });
                 match d.op {
                     Opcode::ArgsObject | Opcode::FrameNewTarget => fixed = Fixed::All,
-                    Opcode::InlineEnter if d.args.len() != 2 + nact => fixed = Fixed::All,
+                    // A construct whose callee reads its new.target.
+                    Opcode::InlineEnter if d.args.len() != 2 + nact && lay.has_new_target => fixed = Fixed::All,
                     Opcode::EnvSet | Opcode::EnvPop if fixed == Fixed::None => fixed = Fixed::Env,
                     Opcode::RestArray(_) | Opcode::ActualArgOr(_) | Opcode::ActualArg | Opcode::ApplyFwd => reads = true,
                     // The rest use only the part of the frame every inlinee has.
@@ -3025,7 +3039,9 @@ impl<'a> Lower<'a> {
                     | Opcode::MethodLoad { .. } | Opcode::PathLoad { .. }
                     | Opcode::F64ToIntExact | Opcode::IntToI32
                     | Opcode::GuardRange(..) | Opcode::CheckFuse(..) | Opcode::CheckBinding(..)
-                    | Opcode::CheckNative(..) | Opcode::AccessorProbe(..) | Opcode::Jump
+                    | Opcode::CheckNative(..) | Opcode::CheckPrivate(..) | Opcode::PrivateKey(..)
+                    | Opcode::PrivateHas(..) | Opcode::PrivateCheck(..)
+                    | Opcode::AccessorProbe(..) | Opcode::Jump
                     | Opcode::Br | Opcode::Switch(..) | Opcode::SwitchStr(..) | Opcode::Return
                     | Opcode::Exit { .. } | Opcode::ExitThrow { .. } | Opcode::GenSuspend { .. }
                     | Opcode::IsGenClosing | Opcode::ExitInline { .. } | Opcode::InlineEnter
@@ -3045,7 +3061,7 @@ impl<'a> Lower<'a> {
                     | Opcode::ArgsLength | Opcode::FrameCallee | Opcode::IterMore
                     | Opcode::IterIsDone | Opcode::IterEnd | Opcode::IterOptimizable
                     | Opcode::JsIsBuiltin(..) | Opcode::JsThrow | Opcode::FrameStore(..)
-                    | Opcode::JsLambda(..) | Opcode::LoadField(..) | Opcode::LoadSlot(..)
+                    | Opcode::JsLambda(..) | Opcode::CallEnv | Opcode::LoadField(..) | Opcode::LoadSlot(..)
                     | Opcode::StoreSlot(..) | Opcode::StoreField(..) | Opcode::InitField(..)
                     | Opcode::PublishLayout | Opcode::NewObject(..) | Opcode::LitNew(..)
                     | Opcode::LitInit(..) | Opcode::NewArray | Opcode::LoadElem
@@ -3059,7 +3075,7 @@ impl<'a> Lower<'a> {
                     | Opcode::EnvStore(..) | Opcode::Call | Opcode::CallIter | Opcode::CallIntrinsic
                     | Opcode::CallEval(..) | Opcode::CallDirect | Opcode::Construct(..)
                     | Opcode::CreateThis(..) | Opcode::NewThis(..) | Opcode::NewThisInit { .. }
-                    | Opcode::FnIsCtor | Opcode::ArrayAppend | Opcode::ObjEmulatesUndef | Opcode::Restamp(..)
+                    | Opcode::FnIsCtor | Opcode::ArrayAppend | Opcode::SuperFun | Opcode::SuperBase | Opcode::ObjEmulatesUndef | Opcode::Restamp(..)
                     | Opcode::StampFresh(..) | Opcode::CtorStamp(..) | Opcode::CtorPublish(..)
                     | Opcode::CallNative(..) => {}
                 }
@@ -3067,7 +3083,8 @@ impl<'a> Lower<'a> {
             // Lazy: nothing reads `this`, the actuals or the locals from the
             // frame while MIR runs (the callee, which `frame_env`,
             // `script_ptr` and the exit hub load, is still written).
-            self.lazy.push(LAZY_INLINE_FRAMES && fixed == Fixed::None && !reads && nact == lay.nargs as usize);
+            let extra = nact > lay.nargs as usize;
+            self.lazy.push(LAZY_INLINE_FRAMES && fixed == Fixed::None && !reads && !(extra && exits));
             self.frame_off.push(off);
             self.frame_voff.push(voff);
             self.frame_end.push(voff + lay.top(fr.max_depth + 3));
@@ -3332,6 +3349,11 @@ impl<'a> Lower<'a> {
                 k => self.frame_voff[f] + l.local(k - 1 - l.nargs),
             };
             self.store_i64(self.vp, off, undef);
+            stores += 1;
+        }
+        // The actuals past the formals, which nothing reads (`lazy`).
+        for k in l.nargs..self.f.inline_frames[f - 1].argc.unwrap_or(0) {
+            self.store_i64(self.vp, self.frame_off[f] + l.arg(k), undef);
             stores += 1;
         }
         stores
@@ -4042,6 +4064,26 @@ impl<'a> Lower<'a> {
                 let e = self.edge(inst, 1, &[])?;
                 self.cond_br(ok, t, e);
             }
+            Opcode::CallEnv => {
+                // As a function's own prologue makes it: inline from the
+                // site's row, else the helper, which fills the row.
+                let cell = self.i32c(CONSTRUCT_CELL_ADDR_PLACEHOLDER);
+                let idx = self.atoms.next_construct_cell();
+                self.construct_cell_patches.push((cell, idx + 1));
+                let slow = self.body.add_block();
+                let (base, _) = self.actuals();
+                let r = self.env_inline(base, cell, slow);
+                let t = self.edge(inst, 0, &[r])?;
+                self.terminate(Terminator::Br { target: t });
+                self.cur = slow;
+                let script = self.script_ptr();
+                let (base, _) = self.actuals();
+                let live = self.live_across(inst);
+                let (ok, r) = self.gc_call(self.h.env_setup, &[base, script, cell], &live)?;
+                let t = self.edge(inst, 0, &[r])?;
+                let e = self.edge(inst, 1, &[])?;
+                self.cond_br(ok, t, e);
+            }
             Opcode::JsLambda(index) => {
                 // Inline from the site's row: no GC, so the ok edge keeps
                 // everything in registers. The helper (which fills the
@@ -4599,10 +4641,15 @@ impl<'a> Lower<'a> {
                 let ok = self.construct_this_call(top, callee, callee, Some(a[1]), nslots, word, cell);
                 self.after_gc(&live);
                 self.cold = true;
+                let no = self.body.add_block();
                 let r = self.load_i64(self.vp, top_off);
                 let t = self.edge(inst, 0, &[r])?;
-                let e = self.edge(inst, 1, &[])?;
-                self.cond_br(ok, t, e);
+                self.cond_br(ok, t, Self::to(no));
+                self.cur = no;
+                // The helper only fails by throwing: `fail` is `sink_new`'s.
+                let f = self.edge(inst, 1, &[])?;
+                let e = self.edge(inst, 2, &[])?;
+                self.cond_br(ok, f, e);
             }
             Opcode::NewThisInit { nslots, word, types, n, .. } => {
                 // As `new_this`, with the first `n` fields made with the
@@ -4689,6 +4736,24 @@ impl<'a> Lower<'a> {
                 self.cur = join;
                 self.def(inst, r);
             }
+            Opcode::SuperFun | Opcode::SuperBase => {
+                let f = self.un(Operator::I32WrapI64, a[0], Type::I32);
+                let o = if self.f.insts[inst].op == Opcode::SuperBase {
+                    let home = self.load_i64(f, FUNC_HOME_OBJECT_SLOT_OFFSET);
+                    self.un(Operator::I32WrapI64, home, Type::I32)
+                } else {
+                    f
+                };
+                // Neither object is a proxy, so its shape has the prototype.
+                let shape = self.load_i32(o, SHAPE_OFFSET);
+                let base = self.load_i32(shape, SHAPE_BASESHAPE_OFFSET);
+                let proto = self.load_i32(base, BASESHAPE_PROTO_OFFSET);
+                let p = self.un(Operator::I64ExtendI32U, proto, Type::I64);
+                let (obj, null) = (self.i64c(TAG_OBJECT << 32), self.i64c(TAG_NULL << 32));
+                let tag = self.select(Type::I64, obj, null, proto);
+                let r = self.bin(Operator::I64Or, tag, p, Type::I64);
+                self.def(inst, r);
+            }
             Opcode::FnIsCtor => {
                 let flags = self.load_i32(a[0], FUNC_FLAGS_SLOT_OFFSET);
                 let cbit = self.i32c(FUNCTION_FLAGS_CONSTRUCTOR);
@@ -4743,7 +4808,9 @@ impl<'a> Lower<'a> {
                         (h.new_array, vec![lv, cell])
                     }
                     RtOp::InitProp(name, attrs) => {
-                        let site = if attrs == crate::wasm::mir::abi::INIT_ATTR_ENUMERATE {
+                        let site = if attrs == crate::wasm::mir::abi::INIT_ATTR_ENUMERATE
+                            || self.mm.privates.contains_key(&name)
+                        {
                             self.init_prop_inline(inst, a[0], a[1], true)?
                         } else {
                             u32::MAX
@@ -4927,8 +4994,6 @@ impl<'a> Lower<'a> {
                         (h.del_name, vec![env, self.atom(name)])
                     }
                     RtOp::BindVar => (h.bind_var, vec![self.frame_env()]),
-                    RtOp::SuperBase => (h.super_base, vec![a[0]]),
-                    RtOp::SuperFun => (h.super_fun, vec![a[0]]),
                     RtOp::GetPropSuper(name) => (h.get_prop_super, vec![a[0], a[1], self.atom(name)]),
                     RtOp::GetElemSuper => (h.get_elem_super, vec![a[0], a[1], a[2]]),
                     RtOp::SetPropSuper(name, strict) => {
@@ -5005,10 +5070,6 @@ impl<'a> Lower<'a> {
                     RtOp::SpreadCall(construct) => {
                         let c = self.i32c(construct);
                         (h.spread_call, vec![a[0], a[1], a[2], a[3], c])
-                    }
-                    RtOp::CheckPrivateField(cond, kind) => {
-                        let (cv, kv) = (self.i32c(cond), self.i32c(kind));
-                        (h.check_private_field, vec![a[0], a[1], cv, kv])
                     }
                     RtOp::GetNameTypeof(name) => {
                         // `get_gname`'s typeof form: unbound is undefined.
@@ -5205,7 +5266,7 @@ impl<'a> Lower<'a> {
                 // by a direct call, with no trip through the engine's
                 // construct.
                 const HEADROOM: u32 = 64 * 1024;
-                let (funcidx, script) = self.classify(callee);
+                let (funcidx, script, _) = self.classify_with(self.h.construct_classify, callee);
                 let z = self.i32c(0);
                 let compiled = self.bin(Operator::I32Ne, funcidx, z, Type::I32);
                 let fits = self.stack_fits(top, HEADROOM);
@@ -5221,9 +5282,20 @@ impl<'a> Lower<'a> {
                 let is_ctor = self.bin(Operator::I32And, flags, cbit, Type::I32);
                 let direct = self.body.add_block();
                 self.cond_br(is_ctor, Self::to(direct), Self::to(generic));
+                // A derived class's constructor starts with `this`
+                // uninitialized: its `super` call makes the object.
                 self.cur = direct;
+                let script_flags = self.load_i32(script, BASESCRIPT_IMMUTABLE_FLAGS_OFFSET);
+                let bit = self.i32c(SCRIPT_FLAG_DERIVED_CLASS_CTOR);
+                let derived = self.bin(Operator::I32And, script_flags, bit, Type::I32);
+                let (derived_b, base_b, call_b) = (self.body.add_block(), self.body.add_block(), self.body.add_block());
+                self.cond_br(derived, Self::to(derived_b), Self::to(base_b));
+                self.cur = derived_b;
+                let uninit = self.i64c((TAG_MAGIC << 32) | MAGIC_UNINITIALIZED_LEXICAL);
+                self.store_i64(top, 0, uninit);
+                self.terminate(Terminator::Br { target: Self::to(call_b) });
+                self.cur = base_b;
                 let made = self.construct_this(top, callee, new_target, nslots, word);
-                let call_b = self.body.add_block();
                 let undef = self.i64c(UNDEF);
                 self.cond_br(
                     made,
@@ -5609,6 +5681,58 @@ impl<'a> Lower<'a> {
                     let sv = self.i32c(slot);
                     self.post_barrier(self.h.post_write_barrier, a[0], sv, a[1]);
                 }
+            }
+            Opcode::CheckPrivate(leader, slot) => {
+                let (addr, off) = self.env_slot(a[0], slot.get());
+                let v = self.load_i64(addr, off);
+                let p = self.mm.privates[&leader];
+                if let Some(symbol) = p.symbol {
+                    let want = self.i64c(boxed_symbol(symbol));
+                    let same = self.bin(Operator::I64Eq, v, want, Type::I32);
+                    self.guard(inst, same, &[])?;
+                } else {
+                    // An empty cell takes the symbols of the first environment
+                    // that it is compared with.
+                    let cell = self.i32c(self.h.private_cells_base + 8 * p.index);
+                    let have = self.load_i64(cell, 0);
+                    let same = self.bin(Operator::I64Eq, v, have, Type::I32);
+                    let (miss, adopt) = (self.body.add_block(), self.body.add_block());
+                    let t = self.edge(inst, 0, &[])?;
+                    self.cond_br(same, t, Self::to(miss));
+                    self.cur = miss;
+                    let empty = self.un(Operator::I64Eqz, have, Type::I32);
+                    let fail = self.edge(inst, 1, &[])?;
+                    self.cond_br(empty, Self::to(adopt), fail);
+                    self.cur = adopt;
+                    let at = self.atom(leader);
+                    let ok = self.call1(self.h.adopt_private_names, &[self.cx, a[0], at], Type::I32);
+                    self.guard(inst, ok, &[])?;
+                }
+            }
+            Opcode::PrivateKey(name) => {
+                let p = self.mm.privates[&name];
+                let v = match p.symbol {
+                    Some(symbol) => self.i64c(boxed_symbol(symbol)),
+                    None => {
+                        let cell = self.i32c(self.h.private_cells_base + 8 * p.index);
+                        self.load_i64(cell, 0)
+                    }
+                };
+                self.def(inst, v);
+            }
+            Opcode::PrivateHas(_, has) => {
+                let v = self.i32c(u32::from(has));
+                self.def(inst, v);
+            }
+            Opcode::PrivateCheck(cond, kind) => {
+                let cell = self.private_check_inline(inst, a[0], a[1])?;
+                let (cv, kv) = (self.i32c(cond), self.i32c(kind));
+                let live = self.live_across(inst);
+                let (ok, r) = self.gc_call(self.h.check_private_field, &[a[0], a[1], cv, kv, cell], &live)?;
+                self.epoch_same = None;
+                let t = self.edge(inst, 0, &[r])?;
+                let e = self.edge(inst, 1, &[])?;
+                self.cond_br(ok, t, e);
             }
             Opcode::JsBoxThis => {
                 // Allocates (a primitive's wrapper); runs no user code.
@@ -8846,11 +8970,11 @@ impl<'a> Lower<'a> {
         self.bin(Operator::I64Or, payload, tag, Type::I64)
     }
 
-    /// The prologue's CallObject inline from the script's row
+    /// The CallObject of the frame at `frame` inline from the script's row
     /// (`NightEnvCell`): enclosing environment the callee's, callee, then
     /// the bindings undefined. Returns it boxed; `slow` where the row is
     /// not armed under the live generation or the nursery has no room.
-    fn env_inline(&mut self, cell: Value, slow: Block) -> Value {
+    fn env_inline(&mut self, frame: Value, cell: Value, slow: Block) -> Value {
         let span = self.check_row(cell, ENV_CELL_ARMED, ENV_CELL_GEN, slow);
         let total = self.load_i32(cell, 4);
         let pos = self.nursery_bump(total, slow);
@@ -8866,7 +8990,7 @@ impl<'a> Lower<'a> {
         self.store_i32(obj, NATIVE_SLOTS_OFFSET, slotsw);
         let elemsw = self.load_i32(cell, 12);
         self.store_i32(obj, OBJ_ELEMENTS_OFFSET, elemsw);
-        let callee = self.load_i64(self.sp, FrameLayout::CALLEE);
+        let callee = self.load_i64(frame, FrameLayout::CALLEE);
         let f = self.un(Operator::I32WrapI64, callee, Type::I32);
         let enclosing = self.load_i64(f, FUNC_ENV_SLOT_OFFSET);
         self.store_i64(obj, CALLOBJ_ENCLOSING_OFFSET, enclosing);
@@ -8996,16 +9120,20 @@ impl<'a> Lower<'a> {
         let cps = self.load_i32(cell, CONSTRUCT_CELL_PROTOSHAPE);
         let ps_ok = self.bin(Operator::I32Eq, ps, cps, Type::I32);
         self.check(ps_ok, slow);
-        let p2 = self.load_i32(cell, CONSTRUCT_CELL_PROTO2PTR);
-        let (has2, done2) = (self.body.add_block(), self.body.add_block());
-        self.cond_br(p2, Self::to(has2), Self::to(done2));
-        self.cur = has2;
-        let p2s = self.load_i32(p2, SHAPE_OFFSET);
-        let cp2s = self.load_i32(cell, CONSTRUCT_CELL_PROTO2SHAPE);
-        let p2_ok = self.bin(Operator::I32Eq, p2s, cp2s, Type::I32);
-        self.check(p2_ok, slow);
-        self.terminate(Terminator::Br { target: Self::to(done2) });
-        self.cur = done2;
+        let done = self.body.add_block();
+        for k in 0..crate::region_shape::CONSTRUCT_CELL_MORE_PROTOS {
+            let at = CONSTRUCT_CELL_PROTO2 + 8 * k;
+            let p = self.load_i32(cell, at);
+            let has = self.body.add_block();
+            self.cond_br(p, Self::to(has), Self::to(done));
+            self.cur = has;
+            let live = self.load_i32(p, SHAPE_OFFSET);
+            let want = self.load_i32(cell, at + 4);
+            let ok = self.bin(Operator::I32Eq, live, want, Type::I32);
+            self.check(ok, slow);
+        }
+        self.terminate(Terminator::Br { target: Self::to(done) });
+        self.cur = done;
         let total = self.load_i32(cell, 4);
         let pos = self.nursery_bump(total, slow);
         let hdr = self.load_i32(cell, 16);
@@ -9501,7 +9629,7 @@ impl<'a> Lower<'a> {
         // that), no native, its table index in its script.
         let proven = match self.ty(self.f.insts[inst].args[0]) {
             MType::Val(v) if v.tags.is_nonempty_subset_of(TagSet::OBJECT) => match v.obj.kind {
-                ObjKind::Function(Some(k)) => self.mm.script_addrs.get(&k).copied(),
+                ObjKind::Function(Some(k)) if !self.mm.class_ctors.contains(&k) => self.mm.script_addrs.get(&k).copied(),
                 _ => None,
             },
             _ => None,
@@ -9754,7 +9882,8 @@ impl<'a> Lower<'a> {
     /// `js_call_op` for a callee of a known compiled script at `addr`: no
     /// native arms and no classify; the script's table index, and the
     /// site's static call of that body where it is the one the site
-    /// predicts. (Such a callee is never a class constructor, whose call
+    /// predicts. The callee must not be a class constructor, whose call
+    /// throws.
     fn js_call_proven(&mut self, inst: mir::Inst, ops: &[Value], iter: bool, addr: u32, headroom: u32) -> R<()> {
         let live = self.live_across(inst);
         self.root(&live)?;
@@ -9962,6 +10091,34 @@ impl<'a> Lower<'a> {
         obj
     }
 
+    /// Whether object `objv` has private name `key` from the site's cell: the
+    /// helper, which throws if the check fails, filled it for an object of
+    /// the same shape. Takes `ok_clean`. Returns the cell, with `cur` on the
+    /// miss.
+    fn private_check_inline(&mut self, inst: mir::Inst, objv: Value, key: Value) -> R<Value> {
+        let cell = self.i32c(CALL_CELL_ADDR_PLACEHOLDER);
+        let idx = self.atoms.next_call_cell();
+        self.call_cell_patches.push((cell, idx + 1));
+        let slow = self.body.add_block();
+        let tag = self.tag_of(objv);
+        let is_obj = self.tag_is(tag, TAG_OBJECT as u32);
+        self.check(is_obj, slow);
+        let obj = self.un(Operator::I32WrapI64, objv, Type::I32);
+        let shape = self.load_i32(obj, SHAPE_OFFSET);
+        let known = self.load_i32(cell, PRIVATE_CELL_SHAPE);
+        let same_shape = self.bin(Operator::I32Eq, shape, known, Type::I32);
+        let name = self.load_i64(cell, 0);
+        let same_name = self.bin(Operator::I64Eq, key, name, Type::I32);
+        let hit = self.bin(Operator::I32And, same_shape, same_name, Type::I32);
+        self.check(hit, slow);
+        let has = self.load_i32(cell, PRIVATE_CELL_HAS);
+        let r = self.box_tagged(TAG_BOOLEAN, has);
+        let t = self.edge(inst, 0, &[r])?;
+        self.terminate(Terminator::Br { target: t });
+        self.cur = slow;
+        Ok(cell)
+    }
+
     /// `InitProp` on a literal under construction:
     /// replay the site's add transition from its IC row (the helper fills
     /// it) while the literal has the row's old shape: store the value in
@@ -9970,10 +10127,10 @@ impl<'a> Lower<'a> {
     /// (`NightAddPropCheck`). A literal's adds follow its layout, so it
     /// doesn't need the check. Other receivers may be a constructor's
     /// `this`, to which a class field initializer adds a field that isn't in
-    /// the predicted layout: with `check_claims`, a receiver whose word has
-    /// SLOTS or CLOSED takes the miss, unless the row records that the check does
-    /// nothing for that word. Returns the site's cache index, with `cur` on the
-    /// miss.
+    /// the predicted layout, or one with a value of another type: with
+    /// `check_claims`, a receiver whose word has SLOTS, CLOSED or TYPES takes the
+    /// miss, unless the row records that the check does nothing for that word.
+    /// Returns the site's cache index, with `cur` on the miss.
     fn init_prop_inline(&mut self, inst: mir::Inst, objv: Value, val: Value, check_claims: bool) -> R<u32> {
         let cache = self.atoms.next_prop_cache();
         let slow = self.body.add_block();
@@ -9981,7 +10138,7 @@ impl<'a> Lower<'a> {
         let row = self.ic_addr(cache * INLINE_IC_STRIDE + IC_TRANS_ROW_OFF);
         if check_claims {
             let word = self.load_i32(obj, OBJ_CLASS_IDX_OFFSET);
-            let claims = self.i32c(CLASS_WORD_SLOTS | CLASS_WORD_CLOSED);
+            let claims = self.i32c(CLASS_WORD_SLOTS | CLASS_WORD_CLOSED | CLASS_WORD_SHALLOW);
             let held = self.bin(Operator::I32And, word, claims, Type::I32);
             let none = self.un(Operator::I32Eqz, held, Type::I32);
             let checked = self.load_i32(row, IC_TRANS_INIT_WORD);
@@ -11136,15 +11293,15 @@ impl<'a> Lower<'a> {
     }
 
     /// `night_call_classify` of boxed `callee`: its funcref-table index (0
-    /// when not compiled or not a scripted function) and its `JSScript*`.
-    fn classify(&mut self, callee: Value) -> (Value, Value) {
-        let (f, s, _) = self.classify_native(callee);
-        (f, s)
+    /// when not compiled or not a scripted function), its `JSScript*`, and
+    /// whether the callee is a native function (known only on a cell miss:
+    /// the cell holds scripted callees).
+    fn classify_native(&mut self, callee: Value) -> (Value, Value, Value) {
+        self.classify_with(self.h.call_classify, callee)
     }
 
-    /// `classify`, and whether the callee is a native function (known
-    /// only on a cell miss: the cell holds scripted callees).
-    fn classify_native(&mut self, callee: Value) -> (Value, Value, Value) {
+    /// `classify_native` with `helper` as the classify.
+    fn classify_with(&mut self, helper: Func, callee: Value) -> (Value, Value, Value) {
         // The site's value cell: the steady
         // state is one callee repeating, and a hit is the whole classify.
         // The fill caches tenured functions only, and a major GC zeroes
@@ -11180,7 +11337,7 @@ impl<'a> Lower<'a> {
             .from_iter([Type::I32, Type::I32, Type::I32].into_iter());
         let cls = self.push_val(ValueDef::Operator(
             Operator::Call {
-                function_index: self.h.call_classify,
+                function_index: helper,
             },
             args,
             tys,
@@ -11442,8 +11599,16 @@ impl<'a> Lower<'a> {
                 self.store_i64(sp, vbase + l.new_target(), undef);
             }
         }
-        let callee = self.load_i64(sp, base + FrameLayout::CALLEE);
-        let (funcidx, script) = self.classify(callee);
+        // The frame's callee is a function of the frame's script, which is
+        // compiled (`guard.script`).
+        let sid = self.f.inline_frames[f - 1].script;
+        let addr = *self
+            .mm
+            .script_addrs
+            .get(&sid)
+            .ok_or("lowering: an inline frame without its script's address")?;
+        let script = self.i32c(addr);
+        let funcidx = self.load_i32(script, BASESCRIPT_NIGHTFUNCINDEX_OFFSET);
         let off = self.i32c(u32::MAX);
         self.body_off_patches.push(off);
         let body_idx = self.bin(Operator::I32Sub, funcidx, off, Type::I32);

@@ -13,7 +13,9 @@
 //! Locations: closure variables (`env.load`/`env.store` of an environment
 //! object from before the loop) and fields (`load_slot`/`store_slot`
 //! through an object from before the loop, with a receiver from before it
-//! proving the slot and TYPES, whose claim nothing in the loop kills).
+//! proving the slot and TYPES, whose claim nothing in the loop kills). A
+//! private field also needs the check of its scope before the loop: a
+//! write-back can be on a path without the checks in the loop.
 //! The params go on every block of the loop and `forward_params` prunes
 //! the ones whose incoming values agree.
 
@@ -27,6 +29,7 @@ use crate::mir::module::{Module, Region};
 use crate::mir::ops::{effects, signature, KillSite, Opcode};
 use crate::mir::opt::{def_block, replace_values, Cfg};
 use crate::mir::types::{is_subtype, Type};
+use crate::mir::verify::private_checks;
 
 /// What is cached of the object.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -117,6 +120,7 @@ fn promote(m: &Module, f: &mut Func, done: &mut Vec<(Block, Loc)>) -> bool {
             inst_block.insert(i, b);
         }
     }
+    let checked = private_checks(f, &cfg.rpo);
     for li in 0..f.loops.len() {
         let l = f.loops[li].clone();
         let (h, p0) = (l.header, l.preheader);
@@ -124,6 +128,9 @@ fn promote(m: &Module, f: &mut Func, done: &mut Vec<(Block, Loc)>) -> bool {
         if f.insts[pt].op != Opcode::Jump || f.succs(p0) != vec![h] {
             continue;
         }
+        let unchecked = |name: AtomId| {
+            m.privates.get(&name).is_some_and(|p| !checked.get(&p0).is_some_and(|c| c.contains(&p.leader)))
+        };
         let mut body: BTreeSet<Block> = BTreeSet::new();
         body.insert(h);
         let latches: Vec<Block> = preds
@@ -158,6 +165,9 @@ fn promote(m: &Module, f: &mut Func, done: &mut Vec<(Block, Loc)>) -> bool {
                     Opcode::StoreSlot(n) => (Kind::Field(n), true),
                     _ => continue,
                 };
+                if matches!(kind, Kind::Field(n) if unchecked(n)) {
+                    continue;
+                }
                 let base = root(f, d.args[0], &tpreds);
                 if !outside(base) {
                     continue;

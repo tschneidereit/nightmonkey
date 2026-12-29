@@ -167,6 +167,15 @@ impl<'a, M: MemAccess> Walker<'a, M> {
         Ok(id)
     }
 
+    fn add_symbol(&mut self, addr: u32) -> u32 {
+        if let Some(&id) = self.dedup.get(&addr) {
+            return id;
+        }
+        let id = self.push(SourceObject::Symbol(addr));
+        self.dedup.insert(addr, id);
+        id
+    }
+
     fn drain(&mut self) -> Result<()> {
         while let Some((addr, kind, id)) = self.worklist.pop() {
             let lay = self.lay;
@@ -237,12 +246,7 @@ impl<'a, M: MemAccess> Walker<'a, M> {
         } else if tag == lay.get(Field::valueTagBoolean) {
             prim(Primitive::Boolean(payload != 0))
         } else if tag == lay.get(Field::valueTagSymbol) {
-            if let Some(&id) = self.dedup.get(&payload) {
-                return Ok(id);
-            }
-            let id = self.push(SourceObject::Symbol);
-            self.dedup.insert(payload, id);
-            return Ok(id);
+            return Ok(self.add_symbol(payload));
         } else if tag < lay.get(Field::valueTagClear) {
             prim(Primitive::Double(f64::from_bits(bits)))
         } else {
@@ -277,7 +281,13 @@ impl<'a, M: MemAccess> Walker<'a, M> {
             }
         }
         for (atom, bits) in props {
-            let nid = self.add(atom, kind_string)?;
+            // The key is an atom, or the symbol of a private name if the low bit
+            // is set.
+            let nid = if atom & 1 != 0 {
+                self.add_symbol(atom & !1)
+            } else {
+                self.add(atom, kind_string)?
+            };
             let vid = self.read_value(bits)?;
             self.source
                 .object_mut(SourceObjectId::new(id))
@@ -590,6 +600,7 @@ impl<'a, M: MemAccess> Walker<'a, M> {
             enclosing: None,
             bindings: vec![],
             env_slot_values: vec![],
+            has_live_env: false,
             is_named_lambda: false,
             env_nfixed,
         })))
@@ -630,6 +641,10 @@ impl<'a, M: MemAccess> Walker<'a, M> {
         // Live environment slot values (the closure-captured module handles),
         // when the snapshot caught an activation of this scope.
         if let Some(slots) = self.reg.env_slots.get(&addr).cloned() {
+            self.source
+                .object_mut(SourceObjectId::new(id))
+                .as_scope_mut()
+                .has_live_env = true;
             for (slot, bits) in slots {
                 let vid = self.read_value(bits)?;
                 if vid == SOURCE_OTHER {

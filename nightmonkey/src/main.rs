@@ -319,7 +319,8 @@ fn main() -> Result<()> {
         env.mega_set_base,
         env.strlit_slot,
     );
-    let call_classify = build_call_classify_helper(&mut m, mem_id, env.fn_class_slot);
+    let call_classify = build_call_classify_helper(&mut m, mem_id, env.fn_class_slot, false);
+    let construct_classify = build_call_classify_helper(&mut m, mem_id, env.fn_class_slot, true);
     let elem_append_check = build_elem_append_helper(
         &mut m,
         mem_id,
@@ -382,6 +383,7 @@ fn main() -> Result<()> {
             elem_mega_get,
             elem_mega_set_probe,
             call_classify,
+            construct_classify,
             elem_append_check,
             night_abi_sig,
             indirect_table,
@@ -484,13 +486,19 @@ fn main() -> Result<()> {
             let mut chars = Vec::with_capacity(od.properties.len());
             let mut ok = true;
             for &(nid, _) in &od.properties {
-                match source.object(nid) {
-                    SourceObject::String(s) => chars.push(s.chars().to_vec()),
-                    _ => {
-                        ok = false;
-                        break;
+                let private = match source.object(nid) {
+                    SourceObject::String(s) => {
+                        chars.push(s.chars().to_vec());
+                        continue;
                     }
-                }
+                    SourceObject::Symbol(addr) => env.facts.private_names.of_symbol(*addr),
+                    _ => None,
+                };
+                let Some(name) = private else {
+                    ok = false;
+                    break;
+                };
+                chars.push(names.get(name).chars().to_vec());
             }
             if !ok {
                 continue;
@@ -622,7 +630,7 @@ fn main() -> Result<()> {
     for (name, _) in &env.fused_list {
         atoms.intern(*name);
     }
-    let atom_bytes = serialize_atom_table(&atoms);
+    let atom_bytes = serialize_atom_table(&env, &mut atoms);
     let gbind_bytes =
         serialize_global_binding_table(&atoms.names, &env.syn_gname_names, &env.binding_preds);
     let fuse_bytes = serialize_fuse_table(&env, &mut atoms);
@@ -810,7 +818,7 @@ fn value_conforms(
         SourceObject::Primitive(Primitive::Int32(_)) => prim(PRIM_INT32),
         SourceObject::Primitive(Primitive::Double(_)) => prim(PRIM_DOUBLE),
         SourceObject::String(_) => prim(PRIM_STRING),
-        SourceObject::Symbol => prim(PRIM_SYMBOL),
+        SourceObject::Symbol(_) => prim(PRIM_SYMBOL),
         SourceObject::Object(od) => {
             c.bits() & night_compiler::facts::Claim::OBJECT.bits() != 0
                 && match c.ta_kind() {

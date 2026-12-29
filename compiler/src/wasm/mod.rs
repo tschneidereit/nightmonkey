@@ -267,14 +267,29 @@ pub fn serialize_fuse_table(env: &EnvLayout, atoms: &mut translate::AtomTable) -
 /// (`u32 char_len`, `char_len` × `u16` UTF-16 code units). `atomId` is the
 /// index. `night_runtime_install_env` interns each to a `JSAtom*`; the generic
 /// property helpers index by `atomId`. Little-endian throughout.
-pub fn serialize_atom_table(atoms: &translate::AtomTable) -> Vec<u8> {
+///
+/// Then the private names among them, with those of one class scope in a row:
+/// `u32 count`, then `count` × (`u32 atomId`, `u32` atomId of the scope's first
+/// name, `u32` environment slot, `u32` address of the symbol or 0, `u32` address
+/// of the cell).
+pub fn serialize_atom_table(env: &EnvLayout, atoms: &mut translate::AtomTable) -> Vec<u8> {
     let mut out = Vec::new();
+    let mut privates: Vec<_> = env.facts.private_names.iter().collect();
+    privates.sort_by_key(|(_, p)| p.index);
+    let mut tail = vec![u32::try_from(privates.len()).unwrap()];
+    for (name, p) in privates {
+        let cell = env.private_cells_base + 8 * p.index;
+        tail.extend([atoms.intern(name), atoms.intern(p.leader), p.slot, p.symbol.unwrap_or(0), cell]);
+    }
     out.extend_from_slice(&(atoms.emitted_len() as u32).to_le_bytes());
     for name in atoms.emitted_names() {
         out.extend_from_slice(&(name.len() as u32).to_le_bytes());
         for &u in name.chars() {
             out.extend_from_slice(&u.to_le_bytes());
         }
+    }
+    for w in tail {
+        out.extend_from_slice(&w.to_le_bytes());
     }
     out
 }
@@ -818,6 +833,7 @@ pub struct HelperPrebuilt {
     pub elem_mega_get: Func,
     pub elem_mega_set_probe: Func,
     pub call_classify: Func,
+    pub construct_classify: Func,
     pub elem_append_check: Func,
     pub night_abi_sig: waffle::Signature,
     pub indirect_table: Table,
@@ -849,6 +865,7 @@ pub struct HelperBases {
     pub array_class_slot: u32,
     pub args_class_base: u32,
     pub strlit_slot: u32,
+    pub private_cells_base: u32,
     pub builtin_cells_base: u32,
     pub math_natives_base: u32,
     pub append_cache_base: u32,
@@ -874,6 +891,7 @@ pub fn resolve_helpers(
         elem_mega_get: pre.elem_mega_get,
         elem_mega_set_probe: pre.elem_mega_set_probe,
         call_classify: pre.call_classify,
+        construct_classify: pre.construct_classify,
         elem_append_check: pre.elem_append_check,
         night_abi_sig: pre.night_abi_sig,
         indirect_table: pre.indirect_table,
@@ -979,6 +997,7 @@ pub fn resolve_helpers(
         init_elem_getset: resolve(m, "night_runtime_init_elem_getset")?,
         check_private_field: resolve(m, "night_runtime_check_private_field")?,
         new_private_name: resolve(m, "night_runtime_new_private_name")?,
+        adopt_private_names: resolve(m, "night_runtime_adopt_private_names")?,
         env_setup: resolve(m, "night_runtime_env_setup")?,
         get_aliased: resolve(m, "night_runtime_get_aliased")?,
         set_aliased: resolve(m, "night_runtime_set_aliased")?,
@@ -1031,6 +1050,7 @@ pub fn resolve_helpers(
         array_class_slot: bases.array_class_slot,
         args_class_base: bases.args_class_base,
         strlit_slot: bases.strlit_slot,
+        private_cells_base: bases.private_cells_base,
         builtin_cells_base: bases.builtin_cells_base,
         math_natives_base: bases.math_natives_base,
         append_cache_base: bases.append_cache_base,
@@ -1128,6 +1148,7 @@ pub struct EnvLayout {
     pub deleg_restamps_tx: HashMap<ScriptId, translate::StampCtorIn>,
     pub arg_restamps_tx: HashMap<ScriptId, (u32, translate::StampCtorIn)>,
     pub local_restamps_tx: HashMap<Site, (u32, translate::StampCtorIn)>,
+    pub restamp_keys_tx: Vec<(u32, u32)>,
     pub construct_sites_tx: HashMap<Site, translate::StampCtorIn>,
     pub this_layouts_tx: HashMap<ScriptId, translate::ThisLayoutIn>,
     pub prop_sites_tx: HashMap<Site, translate::PropSiteIn>,
@@ -1154,6 +1175,7 @@ pub struct EnvLayout {
     pub ta_class_base: u32,
     pub args_class_base: u32,
     pub strlit_slot: u32,
+    pub private_cells_base: u32,
     pub this_cells_base: u32,
     pub this_slots_base: u32,
     pub gname_fuse_base: u32,
@@ -1187,6 +1209,7 @@ impl EnvLayout {
             array_class_slot: self.array_class_slot,
             args_class_base: self.args_class_base,
             strlit_slot: self.strlit_slot,
+            private_cells_base: self.private_cells_base,
             builtin_cells_base: self.builtin_cells_base,
             math_natives_base: self.math_natives_base,
             append_cache_base: self.append_cache_base,
@@ -1374,7 +1397,10 @@ pub fn layout_env(
     // helper-filled by the reactor, which mirrors this offset
     // (prop_ic_gen_base + 64 + 8*BC_COUNT + 40 + 16).
     let strlit_slot = args_class_base + shape::ARGS_CLASS_BLOCK_BYTES;
-    let this_cells_base = strlit_slot + translate::STRLIT_BLOCK_BYTES;
+    // A cell per private name (`PrivateName::index`) with its symbol as a boxed
+    // value, or 0 until the runtime has one.
+    let private_cells_base = strlit_slot + translate::STRLIT_BLOCK_BYTES;
+    let this_cells_base = private_cells_base + 8 * u32::try_from(facts.private_names.len()).unwrap();
     let cell_of = |ctor: LayoutKey| this_cells_base + 8 * ctor_layout_id[&ctor];
     // Observed-slot layout table: one row per layout directly after the
     // guard cells -- u32 published-count (high bit = NONPOS flag) + 16 x
@@ -1579,6 +1605,14 @@ pub fn layout_env(
                 .map(|si| (site, (local, si)))
         })
         .collect();
+    let mut restamp_keys_tx: Vec<(u32, u32)> = deleg_restamps_tx
+        .values()
+        .chain(arg_restamps_tx.values().map(|(_, si)| si))
+        .chain(local_restamps_tx.values().map(|(_, si)| si))
+        .flat_map(|si| si.prefix_keys.iter().map(|&p| (p, si.layout_id)))
+        .collect();
+    restamp_keys_tx.sort_unstable();
+    restamp_keys_tx.dedup();
     // Shared-generated-ctor construct sites: per-site stamp descriptors
     // (the site's snapshot-resolved class), consulted where the
     // script-keyed maps miss.
@@ -1778,6 +1812,7 @@ pub fn layout_env(
         deleg_restamps_tx,
         arg_restamps_tx,
         local_restamps_tx,
+        restamp_keys_tx,
         construct_sites_tx,
         this_layouts_tx,
         prop_sites_tx,
@@ -1804,6 +1839,7 @@ pub fn layout_env(
         ta_class_base,
         args_class_base,
         strlit_slot,
+        private_cells_base,
         this_cells_base,
         this_slots_base,
         gname_fuse_base,
@@ -1981,6 +2017,7 @@ pub fn translate_all(
         deleg_restamps_in: &env.deleg_restamps_tx,
         arg_restamps_in: &env.arg_restamps_tx,
         local_restamps_in: &env.local_restamps_tx,
+        restamp_keys_in: &env.restamp_keys_tx,
         construct_sites_in: &env.construct_sites_tx,
         lit_stamps_in: &env.lit_stamps_tx,
         lit_nslots_in: &env.lit_nslots_tx,

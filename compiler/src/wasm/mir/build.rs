@@ -81,6 +81,8 @@ enum Ty {
     /// inlining at a call passing one (the context-sensitive target: a
     /// call of it has exactly this callee).
     Fn(ScriptId),
+    /// The symbol of this private name (boxed), after `check.private`.
+    PrivateKey(mir::entity::AtomId),
     /// A local, formal or rval that is dead here (never read before it is
     /// next written): no value, no block param. An exit passes it as
     /// `const.val dead`.
@@ -129,6 +131,7 @@ impl Ty {
             Ty::Bool => MType::Bool,
             Ty::Val(t) => MType::val(t),
             Ty::Fn(_) => MType::val(TagSet::OBJECT),
+            Ty::PrivateKey(_) => MType::val(TagSet::prims(crate::opsem::PRIM_SYMBOL)),
             Ty::Obj(keys, types, slots) => MType::Obj(ObjInfo {
                 layout: Some(LayoutClaim {
                     keys,
@@ -163,6 +166,7 @@ impl Ty {
             Ty::Bool => TagSet::BOOLEAN,
             Ty::Val(t) => t,
             Ty::Obj(..) | Ty::ObjHint(_) | Ty::Ctor(..) | Ty::Native | Ty::Ta(_) | Ty::Fn(_) => TagSet::OBJECT,
+            Ty::PrivateKey(_) => TagSet::prims(crate::opsem::PRIM_SYMBOL),
             Ty::Dead => TagSet::NONE,
         }
     }
@@ -404,7 +408,7 @@ impl<'a> Shape<'a> {
         else {
             return None;
         };
-        if !super::inline_eligible(self.ctx, ks) {
+        if !super::inline_eligible(self.ctx, k, ks) {
             return None;
         }
         let nargs = usize::from(ks.nargs);
@@ -414,6 +418,9 @@ impl<'a> Shape<'a> {
             Err(_) => return None,
         };
         mm.script_addrs.insert(k, ks.addr);
+        if ks.is_class_ctor {
+            mm.class_ctors.insert(k);
+        }
         let max_depth = StackDepths::compute(ks).ok()?.max;
         let fenced = super::inline::fenced(&f, &mm);
         Some(super::inline::Callee {
@@ -995,6 +1002,17 @@ struct InlineCtx {
     /// `this.initialize.apply(this, arguments)`), for them; else `None`,
     /// so other callees are built once whatever the site.
     entry: Option<crate::ids::Site>,
+    /// For the constructor of a derived class: what its `super` call allocates.
+    new_target: Option<SuperAlloc>,
+}
+
+/// The object that a `new` of a derived class makes in a `super` call: the script
+/// of `new.target`, and the slots and class word of the allocation.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+struct SuperAlloc {
+    script: ScriptId,
+    nslots: u32,
+    word: u32,
 }
 
 impl InlineCtx {
@@ -1004,6 +1022,7 @@ impl InlineCtx {
         root_in_loop: None,
         outer_nest: 0,
         entry: None,
+        new_target: None,
     };
 }
 
@@ -1056,6 +1075,8 @@ struct Shape<'a> {
     /// no other use (`compute_args_reads`), so it is never made either: a
     /// read is the frame's actual count or one of its actuals.
     args_reads: Option<rustc_hash::FxHashSet<Pc>>,
+    /// Whether the script is the constructor of a derived class.
+    derived: bool,
     /// How deep in inlining this build is (0: a script's own).
     inline_depth: u32,
     /// Where this build is inlined (`InlineCtx::ROOT` for a script's own).
@@ -1137,6 +1158,7 @@ impl<'a> Shape<'a> {
             names: None,
             apply_fwd: None,
             args_reads: None,
+            derived: script.is_derived_class_ctor(),
             inline_depth: 0,
             ictx: InlineCtx::ROOT,
             callees: Default::default(),
@@ -1221,6 +1243,9 @@ struct Run<'s, 'a> {
     /// block joins them into its entry types, then fills each trampoline
     /// with the conversions and the jump.
     pending: BTreeMap<Pc, Vec<(mir::Block, Vec<Ty>, Option<Pc>)>>,
+    /// For each of those edges, the construction state that each slot's object
+    /// was left in, if any (`ctor_hint`).
+    pending_ctors: BTreeMap<Pc, Vec<Vec<Option<(u32, FieldSet, bool)>>>>,
     /// Whether a back edge brought types wider than its loop header's: the
     /// run is not the last.
     widen: bool,
@@ -1253,6 +1278,8 @@ struct Run<'s, 'a> {
     inline_sites: u32,
     /// The context the last admitted site's callees were built in.
     admitted: InlineCtx,
+    /// The `new.target` of the construct that is being built, for `admit`.
+    new_target: Option<SuperAlloc>,
     /// This op's fence renamings of `Obj` values (`fence_params`), for
     /// `repush`.
     renames: Vec<(mir::Value, Slot)>,
@@ -1273,6 +1300,8 @@ struct Run<'s, 'a> {
     intrinsic_vals: BTreeMap<mir::Value, mir::entity::AtomId>,
     /// The element op being built is at an `elem_poly_sites` site.
     ta_poly_site: bool,
+    /// The `ThrowMsgKind` of the `CheckPrivateField` being built.
+    private_check_kind: u32,
     /// The predicted type of the field the property store being built
     /// writes, for its TYPES maintenance (`field_mask` attachments).
     store_mask: Option<(Vec<(u32, TagSet)>, bool)>,
@@ -1335,6 +1364,7 @@ impl<'s, 'a> Run<'s, 'a> {
             preheaders: BTreeMap::new(),
             entry_types: BTreeMap::new(),
             pending: BTreeMap::new(),
+            pending_ctors: BTreeMap::new(),
             widen: false,
             cur,
             live: true,
@@ -1353,6 +1383,7 @@ impl<'s, 'a> Run<'s, 'a> {
             path_vals: BTreeMap::new(),
             math_fns: BTreeMap::new(),
             ta_poly_site: false,
+            private_check_kind: 0,
             store_mask: None,
             val_cls: BTreeMap::new(),
             prop_vals: BTreeMap::new(),
@@ -1367,6 +1398,7 @@ impl<'s, 'a> Run<'s, 'a> {
             this_slots: Default::default(),
             inline_sites: 0,
             admitted: InlineCtx::ROOT,
+            new_target: None,
         }
     }
 
@@ -1679,8 +1711,8 @@ impl<'s, 'a> Run<'s, 'a> {
                 let Some(ks) = bytes(k) else { return false };
                 !ks.bytecode.is_empty()
                     && ks.bytecode.len() <= cap
-                    && !(construct && ks.is_class_ctor)
-                    && !(!construct && ks.is_class_ctor)
+                    // A call of a class constructor throws.
+                    && (construct || !ks.is_class_ctor)
                     && crate::wasm::regexp_builtin_kind(s.ctx.source, k).is_none()
                     && (allow_callee_loops || !ks.try_notes.iter().any(|t| t.kind == TryNoteKind::Loop))
             })
@@ -1714,9 +1746,11 @@ impl<'s, 'a> Run<'s, 'a> {
                 root_in_loop: Some(root_in_loop),
                 outer_nest: nest,
                 entry: per_entry.then_some(site),
+                new_target: self.new_target.filter(|_| construct && bytes(k).is_some_and(|ks| ks.is_derived_class_ctor())),
             };
             if let Some(c) = build(s, k, at) {
-                used += 1 + c.sites;
+                // A class has an initializer call per field, each small.
+                used += u32::from(!s.ctx.facts.init_calls.contains_key(&site)) + c.sites;
                 admitted.get_or_insert(at);
                 out.push((k, c));
             }
@@ -1815,13 +1849,15 @@ impl<'s, 'a> Run<'s, 'a> {
 
     /// At a layout constructor's return, the first stamp of its completed
     /// `this` (a no-op unless `this` is still under construction, so a
-    /// call without `new` stamps nothing); an inlined copy stamps too.
-    fn ctor_stamp(&mut self) {
+    /// call without `new` stamps nothing); an inlined copy stamps too. The
+    /// `this` of a derived constructor is its `result`.
+    fn ctor_stamp(&mut self, result: Slot) {
         let Some(si) = self.s.ctx.stamp_ctors_in.get(&self.s.sid) else {
             return;
         };
+        let this = if self.s.derived { result } else { self.st[0] };
         // Published on this path (`publish_layout`): nothing to stamp.
-        if matches!(self.st[0].ty, Ty::Obj(r, _, true) if r == KeyRange::one(crate::ids::LayoutKey::new(si.layout_id))) {
+        if matches!(this.ty, Ty::Obj(r, _, true) if r == KeyRange::one(crate::ids::LayoutKey::new(si.layout_id))) {
             return;
         }
         let op = Opcode::CtorStamp(
@@ -1829,7 +1865,7 @@ impl<'s, 'a> Run<'s, 'a> {
             u32::try_from(si.fields.len()).unwrap(),
             crate::wasm::mir::stamp::typed_keep_bits(self.s.ctx, si),
         );
-        let t = self.boxed(self.st[0]);
+        let t = self.boxed(this);
         self.inst(op, vec![t], None);
     }
 
@@ -1842,7 +1878,7 @@ impl<'s, 'a> Run<'s, 'a> {
     /// leave the object published without TYPES for good.
     fn publish_this(&mut self) {
         let ctx = self.s.ctx;
-        let Some(ctors) = ctx.facts.ctor_publish.get(&self.s.sid) else {
+        let Some(ctors) = ctx.facts.ctor_publish.get(&self.s.sid).filter(|_| !self.s.derived) else {
             return;
         };
         let Some(&x) = self.st.first() else { return };
@@ -1852,12 +1888,27 @@ impl<'s, 'a> Run<'s, 'a> {
         let t = self.boxed(x);
         for c in ctors {
             let Some(si) = ctx.stamp_ctors_in.get(c) else { continue };
+            self.forget_complete(si.layout_id, u32::try_from(si.fields.len()).unwrap());
             let op = Opcode::CtorPublish(
                 si.layout_id,
                 u32::try_from(si.fields.len()).unwrap(),
                 crate::wasm::mir::stamp::typed_keep_bits(self.s.ctx, si),
             );
             self.inst(op, vec![t], None);
+        }
+    }
+
+    /// Before a stamp of `this`: what is known of objects under construction for
+    /// layout `key` that have all its `n` fields no longer holds after it. Another
+    /// slot, such as a local with a copy of `this`, can hold the same object as a
+    /// value with such a type.
+    fn forget_complete(&mut self, key: u32, n: u32) {
+        let complete = FieldSet::prefix(n);
+        self.demote_slots(|_, x| matches!(x.ty, Ty::Ctor(k, fields, _) if k == key && fields == complete));
+        let stamped = self.ctor_hint.iter().filter(|(_, h)| h.0 == key && h.1 == complete);
+        for v in stamped.map(|(&v, _)| v).collect::<Vec<_>>() {
+            self.ctor_hint.remove(&v);
+            self.val_cls.insert(v, key);
         }
     }
 
@@ -1886,6 +1937,7 @@ impl<'s, 'a> Run<'s, 'a> {
         let Some((local, si)) = self.s.ctx.local_restamps_in.get(&self.site(pc)) else {
             return;
         };
+        self.demote_slots(|b, x| b.may_outgrow(x.ty));
         let v = if local & crate::facts::RESTAMP_FORMAL != 0 {
             self.formal_now(local & !crate::facts::RESTAMP_FORMAL)
         } else {
@@ -2003,11 +2055,11 @@ impl<'s, 'a> Run<'s, 'a> {
     /// would demote on its own arm, demoted here for every arm, so the arms
     /// meet with one state (a fence on one arm alone renames its slots
     /// there, and a use after the join is then not dominated by the new
-    /// name). These are the `Ctor` slots, and the `Obj` slots if the arm can't
-    /// keep them (no dirty exit).
+    /// name). These are the slots of `demote_unstable`, and all `Obj` slots if the
+    /// arm can't keep them (no dirty exit).
     fn demote_for_generic_arm(&mut self, results: usize) {
         if self.keepable(results) {
-            self.demote_ctors();
+            self.demote_unstable();
         } else {
             self.demote_objs();
         }
@@ -2028,13 +2080,32 @@ impl<'s, 'a> Run<'s, 'a> {
     /// object, in the state and in this op's pre-state
     /// (`demote_for_generic_arm`).
     fn demote_ctors(&mut self) {
+        self.demote_slots(|_, x| matches!(x.ty, Ty::Ctor(..)));
+    }
+
+    /// Before an op that can run a script: `demote_ctors`, and each object that
+    /// the script may restamp to a layout its claim excludes, as a boxed object.
+    fn demote_unstable(&mut self) {
+        self.demote_slots(|b, x| matches!(x.ty, Ty::Ctor(..)) || b.may_outgrow(x.ty));
+    }
+
+    fn may_outgrow(&self, ty: Ty) -> bool {
+        let Ty::Obj(keys, ..) = ty else { return false };
+        let admits = |k: u32| keys.contains(&KeyRange::one(crate::ids::LayoutKey::new(k)));
+        self.s.ctx.restamp_keys_in.iter().any(|&(from, to)| admits(from) && !admits(to))
+    }
+
+    fn demote_slots(&mut self, stale: impl Fn(&Self, Slot) -> bool) {
         let mut done: Vec<(mir::Value, Slot)> = vec![];
         let olds: Vec<Slot> = self.st.iter().chain(&self.pre).copied().collect();
         for x in olds {
-            if !matches!(x.ty, Ty::Ctor(..)) || done.iter().any(|&(v, _)| v == x.v) {
+            if !stale(self, x) || done.iter().any(|&(v, _)| v == x.v) {
                 continue;
             }
-            let y = self.demote(x);
+            let y = match x.ty {
+                Ty::Obj(..) => Slot { v: self.boxed(x), ty: Ty::Val(TagSet::OBJECT) },
+                _ => self.demote(x),
+            };
             done.push((x.v, y));
         }
         if done.is_empty() {
@@ -2126,7 +2197,7 @@ impl<'s, 'a> Run<'s, 'a> {
             return b;
         }
         let v = match x.ty {
-            Ty::Val(_) | Ty::Fn(_) => return x.v,
+            Ty::Val(_) | Ty::Fn(_) | Ty::PrivateKey(_) => return x.v,
             _ => {
                 let t = mir::ops::box_type(&self.f.ty(x.v)).expect("raw values box");
                 self.inst(Opcode::Box, vec![x.v], Some(t))
@@ -2646,6 +2717,24 @@ impl<'s, 'a> Run<'s, 'a> {
         true
     }
 
+    /// The definition of property `a` of `recv` as `v` (`InitProp`): `ctor_set`
+    /// if that adds a field. `false` for a field that `recv` already has.
+    fn ctor_add(&mut self, next: Pc, a: mir::entity::AtomId, recv: Slot, v: Slot) -> bool {
+        let (key, n) = match recv.ty {
+            Ty::Ctor(key, n, _) => (key, n),
+            Ty::Val(_) => match self.ctor_hint.get(&recv.v) {
+                Some(&(key, n, _)) => (key, n),
+                None => return false,
+            },
+            _ => return false,
+        };
+        let has = |i: usize| n.contains(u32::try_from(i).unwrap());
+        self.ctor_layout(key)
+            .and_then(|fields| fields.iter().position(|&(f, _)| f == a))
+            .is_some_and(|i| !has(i))
+            && self.ctor_set(next, a, recv, v)
+    }
+
     /// Every field of layout `key` is on object `o`: the stamp. It ends
     /// construction, so it kills the claims on the object under
     /// construction, as its prediction witness says (§4.5); every copy of
@@ -2661,7 +2750,7 @@ impl<'s, 'a> Run<'s, 'a> {
         // the frame's `this` is now this published object (a standalone
         // constructor's raw `this` slot never saw the guard that refined
         // its boxed copy): `ctor_stamp` then has nothing left to do.
-        if self.s.ctx.stamp_ctors_in.get(&self.s.sid).is_some_and(|si| si.layout_id == key) {
+        if !self.s.derived && self.s.ctx.stamp_ctors_in.get(&self.s.sid).is_some_and(|si| si.layout_id == key) {
             self.st[0] = Slot { v: rs[0], ty: pty };
         }
     }
@@ -2684,14 +2773,27 @@ impl<'s, 'a> Run<'s, 'a> {
         x.v
     }
 
-    /// At a return, the construction state `this` is left in
-    /// (`this_out`), or was in before an op that can add properties to it.
-    fn note_this_out(&mut self) {
-        let now = self.st.first().and_then(|x| match x.ty {
+    /// The construction state that the object in `x` is in, or that it was left in
+    /// (`ctor_hint`).
+    fn ctor_state(&self, x: Slot) -> Option<(u32, FieldSet, bool)> {
+        match x.ty {
             Ty::Ctor(k, n, t) => Some((k, n, t)),
             Ty::Val(_) => self.ctor_hint.get(&x.v).copied(),
+            // Published: every field.
+            Ty::Obj(keys, t, _) if keys.lo == keys.hi => {
+                let n = self.ctor_layouts.get(&keys.lo.get())?.as_ref()?.len();
+                Some((keys.lo.get(), FieldSet::prefix(u32::try_from(n).ok()?), t))
+            }
             _ => None,
-        });
+        }
+    }
+
+    /// At a return, the construction state `this` is left in
+    /// (`this_out`), or was in before an op that can add properties to it.
+    fn note_this_out(&mut self, result: Slot) {
+        // A derived constructor's object is what it returns.
+        let this = if self.s.derived { Some(&result) } else { self.st.first() };
+        let now = this.and_then(|&x| self.ctor_state(x));
         self.this_out = Some(match self.this_out {
             None => now,
             Some(prev) if prev == now => now,
@@ -2701,17 +2803,45 @@ impl<'s, 'a> Run<'s, 'a> {
 
     /// The state of an object under construction `boxed`, passed to
     /// inlined `targets` as `this`, after them: every callee's `this_out`,
-    /// where they agree, is its next use's guard (`ctor_hint`).
+    /// where they agree, is its next use's guard (`ctor_hint`), or its class if
+    /// they published it.
     fn ctor_after(&mut self, targets: &[(ScriptId, std::rc::Rc<super::inline::Callee>)], boxed: mir::Value) {
         let outs: Vec<Option<(u32, FieldSet, bool)>> = targets.iter().map(|(_, c)| c.this_out).collect();
         match outs.first() {
             Some(&Some(o)) if outs.iter().all(|&x| x == Some(o)) => {
-                self.ctor_hint.insert(boxed, o);
+                let fields = self.ctor_layout(o.0).map_or(0, |fields| fields.len());
+                if o.1 == FieldSet::prefix(u32::try_from(fields).unwrap()) {
+                    self.ctor_hint.remove(&boxed);
+                    self.val_cls.insert(boxed, o.0);
+                } else {
+                    self.ctor_hint.insert(boxed, o);
+                }
             }
             _ => {
                 self.ctor_hint.remove(&boxed);
             }
         }
+    }
+
+    /// The index in layout `key` of the field that the field initializer called
+    /// at `self.pc` defines.
+    fn initializer_field(&mut self, key: u32) -> Option<u32> {
+        use crate::likelier::initializers::FieldName;
+        use crate::source::{SourceObject, SourceObjectId};
+        let ctx = self.s.ctx;
+        let k = ctx.facts.init_calls.get(&self.site(self.pc))?;
+        let SourceObject::Script(script) = ctx.source.object(SourceObjectId::new(k.get())) else {
+            return None;
+        };
+        let a = match crate::likelier::initializers::field_name(ctx.source, &ctx.facts.private_names, script)? {
+            FieldName::Atom(name) => match ctx.source.object(name) {
+                SourceObject::String(name) => self.mm.intern_atom(name.chars()),
+                _ => return None,
+            },
+            FieldName::Private(name) => self.private_atom(name)?,
+        };
+        let i = self.ctor_layout(key)?.iter().position(|&(f, _)| f == a)?;
+        u32::try_from(i).ok()
     }
 
     /// A boxed receiver `x` a fence demoted from under construction
@@ -2749,6 +2879,16 @@ impl<'s, 'a> Run<'s, 'a> {
             _ => None,
         };
         let mut olds = vec![old];
+        // A join gives each slot a separate param, so copies of an object under
+        // construction can be other values. They change state together.
+        for x in self.st.iter().filter(|x| x.v != old && matches!(x.ty, Ty::Val(_))) {
+            if self.ctor_hint.get(&x.v).is_some_and(|h| Some(h.0) == key) {
+                match new.ty {
+                    Ty::Ctor(k, n, t) => self.ctor_hint.insert(x.v, (k, n, t)),
+                    _ => self.ctor_hint.remove(&x.v),
+                };
+            }
+        }
         for x in self.st.iter_mut() {
             let same = x.v == old || matches!(x.ty, Ty::Ctor(k, ..) if Some(k) == key);
             if same && x.v != new.v {
@@ -2822,7 +2962,8 @@ impl<'s, 'a> Run<'s, 'a> {
         // so its first add guards that state (`guard.ctor K, 0`, exiting on
         // a miss: a call without `new`, an object made elsewhere) and its
         // adds are `init_field`s, as in an inlined construct.
-        if CTOR_TYPES && matches!(self.top().ty, Ty::Val(_)) {
+        // A derived constructor has no object until its `super` call.
+        if CTOR_TYPES && !self.s.derived && matches!(self.top().ty, Ty::Val(_)) {
             if let Some(si) = ctx.stamp_ctors_in.get(&sid) {
                 let key = si.layout_id;
                 if self.ctor_layout(key).is_some() {
@@ -3077,6 +3218,86 @@ impl<'s, 'a> Run<'s, 'a> {
         e
     }
 
+    /// The atom that stands for private name `name`, declared in the module.
+    fn private_atom(&mut self, name: crate::ids::NameId) -> Option<mir::entity::AtomId> {
+        let names = self.s.names?;
+        let p = *self.s.ctx.facts.private_names.get(name)?;
+        let a = self.mm.intern_atom(names.get(name).chars());
+        let leader = self.mm.intern_atom(names.get(p.leader).chars());
+        self.mm.privates.insert(a, mir::module::PrivateDef { leader, index: p.index, symbol: p.symbol });
+        Some(a)
+    }
+
+    /// The symbol of private name `name`, the variable `hops` environments up,
+    /// after a check that it is the one that the name stands for. Exits
+    /// otherwise.
+    fn private_key(&mut self, hops: u16, name: crate::ids::NameId) -> Option<Slot> {
+        let leader = self.s.ctx.facts.private_names.get(name)?.leader;
+        let slot = self.s.ctx.facts.private_names.get(leader)?.slot;
+        let a = self.private_atom(name)?;
+        let first = self.private_atom(leader)?;
+        let e = self.env_at(hops);
+        self.guard(
+            Opcode::CheckPrivate(first, crate::ids::EnvSlot::new(slot)),
+            vec![e],
+            MType::Fact(mir::types::FactKind::Private(first)),
+        );
+        let ty = Ty::PrivateKey(a);
+        let v = self.inst(Opcode::PrivateKey(a), vec![], Some(ty.mir()));
+        Some(Slot { v, ty })
+    }
+
+    /// Returns whether `recv` has name `a`, for a `CheckPrivateField` whose
+    /// result follows from the known layout of `recv` or from a guard of its
+    /// predicted one. `None` if the check throws or has no prediction.
+    fn private_check(&mut self, pc: Pc, recv: Slot, a: mir::entity::AtomId, cond: u32) -> Option<mir::Value> {
+        const THROW_HAS: u32 = 0;
+        const THROW_HAS_NOT: u32 = 1;
+        let hint = self.ctor_hint.get(&recv.v).map(|&(key, ..)| key);
+        let recv = match hint.and_then(|key| self.ctor_layout(key)) {
+            Some(fields) if fields.iter().any(|&(f, _)| f == a) => self.ctor_reguard(recv).unwrap_or(recv),
+            _ => recv,
+        };
+        // Both declare the fields of the layout in the module.
+        if let Ty::Ctor(key, ..) = recv.ty {
+            self.ctor_layout(key);
+        }
+        let site = self.typed_site(pc, a).or_else(|| self.hinted_site(recv.v, a));
+        let held = match self.f.ty(recv.v) {
+            MType::Obj(o) => o.layout.and_then(|c| mir::ops::private_held(&self.mm, &c, a)),
+            _ => None,
+        };
+        if let Some(has) = held {
+            let throws = if has { cond == THROW_HAS } else { cond == THROW_HAS_NOT };
+            return (!throws).then(|| self.inst(Opcode::PrivateHas(a, has), vec![recv.v], Some(MType::Bool)));
+        }
+        if cond == THROW_HAS {
+            return None;
+        }
+        let site = site.filter(|site| site.slotted)?;
+        if let Some((o, _)) = self.proven_recv(recv, &site) {
+            return Some(self.inst(Opcode::PrivateHas(a, true), vec![o], Some(MType::Bool)));
+        }
+        let kind = self.private_check_kind;
+        let (x, k) = (self.boxed(recv), self.top().v);
+        let (join, generic) = (self.new_block(), self.new_block());
+        let r = self.f.add_param(join, MType::Bool);
+        let o = self.guard_layout_or(x, &site, generic);
+        let has = self.inst(Opcode::PrivateHas(a, true), vec![o], Some(MType::Bool));
+        self.jump_with(join, has);
+        self.at(generic);
+        let has = self.js_static(Opcode::PrivateCheck(cond, kind), vec![x, k], MType::val(TagSet::BOOLEAN));
+        let has = self.inst(Opcode::Unbox(UnboxKind::Bool), vec![has], Some(MType::Bool));
+        self.jump_with(join, has);
+        self.at(join);
+        Some(r)
+    }
+
+    fn jump_with(&mut self, block: mir::Block, v: mir::Value) {
+        let args = vec![EdgeArg::Value(v)];
+        self.term(Opcode::Jump, vec![], vec![Edge { block, args }]);
+    }
+
     /// The atom for gcthing `index` (a name), in the module's table.
     fn atom(&mut self, index: u32) -> R<mir::entity::AtomId> {
         let gc = *self
@@ -3196,6 +3417,9 @@ impl<'s, 'a> Run<'s, 'a> {
     /// be right too, the engine canonicalizing its key; it is left to the
     /// element paths, which are faster for it.)
     fn const_key_atom(&self, key: Slot) -> Option<mir::entity::AtomId> {
+        if let Ty::PrivateKey(a) = key.ty {
+            return Some(a);
+        }
         // Through the boxing a local's store adds.
         let mut v = key.v;
         let a = loop {
@@ -4150,6 +4374,8 @@ impl<'s, 'a> Run<'s, 'a> {
     /// the read on a receiver of another layout (one the method's guard
     /// would refuse): its copies (the call's `this`) are then of that type,
     /// and the method, inlined, is built for it, with no guard of its own.
+    /// This isn't done in a script that constructors call on their `this`
+    /// (`unfinished_receivers`), since it would exit on each of those calls.
     fn method_get(&mut self, next: Pc, a: mir::entity::AtomId, recv: Slot) -> bool {
         let Some(&ms) = self.s.ctx.method_sites_in.get(&self.site(self.pc)).filter(|_| METHOD_LOADS) else {
             return false;
@@ -4175,7 +4401,8 @@ impl<'s, 'a> Run<'s, 'a> {
                 .facts
                 .this_layouts
                 .get(&k)
-                .is_some_and(|&(lo, hi)| KeyRange { lo, hi }.contains(&keys));
+                .is_some_and(|&(lo, hi)| KeyRange { lo, hi }.contains(&keys))
+            && !self.s.ctx.facts.unfinished_receivers.contains(&self.s.sid);
         let data = self.data_get_ok(a);
         if !data {
             self.demote_for_generic_arm(1);
@@ -4482,7 +4709,7 @@ impl<'s, 'a> Run<'s, 'a> {
         if op.kill_site(&fx) != KillSite::DirtyEdge {
             return None;
         }
-        self.demote_ctors();
+        self.demote_unstable();
         let post = post.map(|x| self.renamed(x));
         let dirty = self.dirty_exit(out, post)?;
         let ok = self.new_block();
@@ -4602,11 +4829,7 @@ impl<'s, 'a> Run<'s, 'a> {
     /// The type of a boxed function of script `k` (`direct_ok`) that is known to
     /// be compiled: a call of it needs no guard. Records the script's address.
     fn checked_fn(&mut self, k: ScriptId) -> MType {
-        if let crate::source::SourceObject::Script(ks) =
-            self.s.ctx.source.object(crate::source::SourceObjectId::new(k.get()))
-        {
-            self.mm.script_addrs.insert(k, ks.addr);
-        }
+        self.record_script(k);
         let f = MType::Obj(ObjInfo::kind(ObjKind::Function(Some(k))));
         mir::ops::box_type(&f).expect("an object boxes")
     }
@@ -4669,7 +4892,7 @@ impl<'s, 'a> Run<'s, 'a> {
         // callee can add properties to the object.
         let keep = !targets.iter().any(|(_, c)| c.fenced) && self.keepable(1);
         if keep {
-            self.demote_ctors();
+            self.demote_unstable();
         } else {
             self.demote_objs();
         }
@@ -4736,7 +4959,7 @@ impl<'s, 'a> Run<'s, 'a> {
                     // Not this one after all: the hit takes the ordinary call
                     // (the guard stays, so its script's address does too).
                     self.mm = saved_mm;
-                    self.mm.script_addrs.insert(*k, callee.mm.script_addrs[k]);
+                    self.record_script(*k);
                     self.f.inline_frames.truncate(saved_frames);
                     self.term(Opcode::Jump, vec![], vec![Self::goto(generic)]);
                 }
@@ -4828,6 +5051,10 @@ impl<'s, 'a> Run<'s, 'a> {
         let ctor = self.new_block();
         self.term(Opcode::Br, vec![is_ctor], vec![Self::goto(ctor), Self::goto(generic)]);
         self.at(ctor);
+        if self.is_derived(k) {
+            let this = self.const_val(ConstVal::Uninitialized);
+            return self.splice_construct(k, callee, vals, nt, kobj, None, this, join, result, err, generic, nslots, word);
+        }
         // A layout constructor that is its own new.target (`new F()`):
         // `this` from its `prototype`, read by name (its fail exits before
         // the `new`), an allocation (MIR-MEMORY.md §6). Else a fence: the
@@ -4876,11 +5103,20 @@ impl<'s, 'a> Run<'s, 'a> {
             self.at(ok);
             let this = self.inst(Opcode::Box, vec![this_n], Some(mir::ops::box_type(&self.f.ty(this_n)).expect("objects box")));
             let this = self.weaken(this, MType::val(TagSet::OBJECT));
-            return self.splice_construct(k, &callee, vals, nt, kobj, this, this_n, join, result, err, generic, nslots, word);
+            return self.splice_construct(k, &callee, vals, nt, kobj, Some(this), this_n, join, result, err, generic, nslots, word);
         }
         let this = if new_this {
             let proto = self.data_get(proto_atom, vals[0]);
-            self.js_static(Opcode::NewThis(nslots, word), vec![kobj, proto], MType::val(TagSet::OBJECT))
+            let ok = self.new_block();
+            let o = self.f.add_param(ok, MType::val(TagSet::OBJECT));
+            let (fail, err) = (self.exit_block(false), self.exit_block(true));
+            let made = Edge {
+                block: ok,
+                args: vec![EdgeArg::Out(0)],
+            };
+            self.term(Opcode::NewThis(nslots, word), vec![kobj, proto], vec![made, Self::goto(fail), Self::goto(err)]);
+            self.at(ok);
+            o
         } else {
             self.js_fence(Opcode::CreateThis(nslots, word), vec![vals[0], nt], MType::val(TagSet::OBJECT))
         };
@@ -4902,7 +5138,217 @@ impl<'s, 'a> Run<'s, 'a> {
                 callee = c;
             }
         }
-        self.splice_construct(k, &callee, vals, nt, kobj, this, this_op, join, result, err, generic, nslots, word)
+        self.splice_construct(k, &callee, vals, nt, kobj, Some(this), this_op, join, result, err, generic, nslots, word)
+    }
+
+    /// Whether `k` is the constructor of a derived class.
+    fn is_derived(&self, k: ScriptId) -> bool {
+        matches!(self.s.ctx.source.object(crate::source::SourceObjectId::new(k.get())),
+            crate::source::SourceObject::Script(ks) if ks.is_derived_class_ctor())
+    }
+
+    /// What a `super` call in this script allocates: from the inlined `new`, or
+    /// for a `new` of this script.
+    fn super_new_target(&self) -> Option<SuperAlloc> {
+        self.s.ictx.new_target.or_else(|| {
+            (self.s.derived && self.s.inline_depth == 0).then(|| {
+                let (script, site) = (self.s.sid, self.site(self.pc));
+                SuperAlloc {
+                    script,
+                    nslots: crate::wasm::mir::stamp::construct_nslots(self.s.ctx, Some(script), site),
+                    word: self.s.alloc_word(Some(script), site),
+                }
+            })
+        })
+    }
+
+    /// `super(args…)`: the construct of the parent on `[callee, IS_CONSTRUCTING,
+    /// args…, new.target]`, which makes `this`.
+    fn super_call(&mut self, argc: usize) {
+        self.publish_this();
+        let n = self.st.len();
+        let operands: Vec<Slot> = self.st.drain(n - argc - 3..).collect();
+        let vals: Vec<mir::Value> = operands.into_iter().map(|x| self.boxed(x)).collect();
+        let target = self.s.ctx.facts.apply_targets.get(&self.site(self.pc)).copied().filter(|_| INLINE_CONSTRUCT);
+        let t = self.super_new_target();
+        let inlined = target.zip(t).and_then(|(k, t)| self.inline_super(k, t, &vals));
+        let r = inlined.unwrap_or_else(|| self.construct_super(t, vals));
+        self.push(r, Ty::Val(TagSet::OBJECT));
+    }
+
+    /// The generic construct of a `super` call. The object is allocated for the
+    /// class `t` if that is what `new.target` is.
+    /// Returns what a `super` call in this script allocates for each known subclass.
+    /// Only a constructor compiled by itself can have another `new.target`.
+    fn subclass_allocs(&mut self) -> Vec<SuperAlloc> {
+        /// Each class adds a guard and a call.
+        const MAX_SUBCLASSES: usize = 4;
+        if self.s.ictx.new_target.is_some() || !self.s.derived || self.s.inline_depth != 0 {
+            return vec![];
+        }
+        let ctx = self.s.ctx;
+        let Some(ks) = ctx.facts.subclass_ctors.get(&self.s.sid) else {
+            return vec![];
+        };
+        let site = self.site(self.pc);
+        let mut out = vec![];
+        for &script in ks.iter().take(MAX_SUBCLASSES) {
+            let nslots = crate::wasm::mir::stamp::construct_nslots(ctx, Some(script), site);
+            let word = self.s.alloc_word(Some(script), site);
+            if self.ctor_of_word(script, word).is_some() {
+                out.push(SuperAlloc { script, nslots, word });
+            }
+        }
+        out
+    }
+
+    /// The generic constructs of a `super` call for each class of `allocs`, to
+    /// `join`. Continues in a new block if `new.target` is none of them.
+    fn construct_each(&mut self, allocs: &[SuperAlloc], vals: &[mir::Value], join: mir::Block) {
+        for t in allocs {
+            let miss = self.new_block();
+            self.guard_fn_or(vals[vals.len() - 1], t.script, miss);
+            let v = self.js(Opcode::Construct(t.nslots, t.word), vals.to_vec(), MType::val(TagSet::OBJECT));
+            let e = Edge {
+                block: join,
+                args: vec![EdgeArg::Value(v)],
+            };
+            self.term(Opcode::Jump, vec![], vec![e]);
+            self.at(miss);
+        }
+    }
+
+    /// The generic construct of a `super` call. If `new.target` is the class `t` or
+    /// a known subclass, the object is allocated for it.
+    fn construct_super(&mut self, t: Option<SuperAlloc>, vals: Vec<mir::Value>) -> mir::Value {
+        let ty = MType::val(TagSet::OBJECT);
+        let other = Opcode::Construct(crate::wasm::mir::abi::NO_NSLOTS, 0);
+        let t = t.filter(|t| self.ctor_of_word(t.script, t.word).is_some());
+        if let Some(t) = t.filter(|_| self.s.ictx.new_target.is_some()) {
+            return self.js(Opcode::Construct(t.nslots, t.word), vals, ty);
+        }
+        let allocs: Vec<SuperAlloc> = t.into_iter().chain(self.subclass_allocs()).collect();
+        if allocs.is_empty() {
+            return self.js(other, vals, ty);
+        }
+        self.demote_for_generic_arm(1);
+        let join = self.new_block();
+        let r = self.f.add_param(join, ty);
+        self.construct_each(&allocs, &vals, join);
+        let v = self.js(other, vals, ty);
+        let e = Edge {
+            block: join,
+            args: vec![EdgeArg::Value(v)],
+        };
+        self.term(Opcode::Jump, vec![], vec![e]);
+        self.at(join);
+        r
+    }
+
+    /// `super(args…)` with the parent constructor `k` inlined, operands `callee,
+    /// is_constructing, args…, new.target`. If the parent isn't derived itself,
+    /// the object is made here with the prototype of `new.target`, for the layout
+    /// of the class `t` that is constructed, and the parent's body adds its fields.
+    /// Another parent or `new.target` takes a generic construct.
+    fn inline_super(&mut self, k: ScriptId, t: SuperAlloc, vals: &[mir::Value]) -> Option<mir::Value> {
+        let derived = self.is_derived(k);
+        let layout = self.ctor_of_word(t.script, t.word);
+        let proto_atom = self.mm.intern_atom(&"prototype".encode_utf16().collect::<Vec<u16>>());
+        if !derived && (layout.is_none() || !self.data_get_ok(proto_atom)) {
+            return None;
+        }
+        self.new_target = Some(t);
+        let this_ctor = layout.filter(|_| !derived).map(|(key, types)| (key, FieldSet::EMPTY, types));
+        let (_, callee) = self
+            .admit(&[k], true, false, &|s, k, ictx| s.callee_ctx(k, &[], this_ctor, None, ictx))?
+            .remove(0);
+        self.demote_objs();
+        let nt = vals[vals.len() - 1];
+        let join = self.new_block();
+        let result = self.f.add_param(join, MType::val(TagSet::OBJECT));
+        let err = self.exit_block(true);
+        let generic = self.new_block();
+        let kobj = self.guard_fn_or(vals[0], k, generic);
+        let is_ctor = self.inst(Opcode::FnIsCtor, vec![kobj], Some(MType::Bool));
+        let ctor = self.new_block();
+        self.term(Opcode::Br, vec![is_ctor], vec![Self::goto(ctor), Self::goto(generic)]);
+        self.at(ctor);
+        let subclasses = self.subclass_allocs();
+        let others = if subclasses.is_empty() { generic } else { self.new_block() };
+        let nt_obj = self.guard_fn_or(nt, t.script, others);
+        if others != generic {
+            let here = (self.cur, self.live);
+            self.at(others);
+            self.construct_each(&subclasses, vals, join);
+            self.term(Opcode::Jump, vec![], vec![Self::goto(generic)]);
+            (self.cur, self.live) = here;
+        }
+        let (this, this_op) = match this_ctor {
+            None => (None, self.const_val(ConstVal::Uninitialized)),
+            Some((key, n, types)) => {
+                let proto = self.data_get(proto_atom, nt);
+                let ok = self.new_block();
+                let this = self.f.add_param(ok, MType::val(TagSet::OBJECT));
+                let (fail, err) = (self.exit_block(false), self.exit_block(true));
+                let made = Edge {
+                    block: ok,
+                    args: vec![EdgeArg::Out(0)],
+                };
+                self.term(
+                    Opcode::NewThis(t.nslots, t.word),
+                    vec![nt_obj, proto],
+                    vec![made, Self::goto(fail), Self::goto(err)],
+                );
+                self.at(ok);
+                let o = self.assert_guard(Opcode::GuardUnbox(UnboxKind::Obj), vec![this], MType::OBJ_TOP);
+                let g = Opcode::GuardCtor {
+                    key: crate::ids::LayoutKey::new(key),
+                    n,
+                    types,
+                };
+                (Some(this), self.assert_guard(g, vec![o], Ty::Ctor(key, n, types).mir()))
+            }
+        };
+        // The generic construct allocates the same object if `new.target` is known.
+        let (nslots, word) = if self.s.ictx.new_target.is_some() {
+            (t.nslots, t.word)
+        } else {
+            (crate::wasm::mir::abi::NO_NSLOTS, 0)
+        };
+        let r = self.splice_construct(k, &callee, vals, nt, kobj, this, this_op, join, result, err, generic, nslots, word);
+        if let Some(out) = callee.this_out {
+            self.ctor_hint.insert(r, out);
+        }
+        Some(r)
+    }
+
+    /// Record what the lowering needs to know of script `k` for a `guard.script`.
+    fn record_script(&mut self, k: ScriptId) {
+        if let crate::source::SourceObject::Script(ks) =
+            self.s.ctx.source.object(crate::source::SourceObjectId::new(k.get()))
+        {
+            self.mm.script_addrs.insert(k, ks.addr);
+            if ks.is_class_ctor {
+                self.mm.class_ctors.insert(k);
+            }
+        }
+    }
+
+    /// Boxed `v` as a function of script `k`; anything else goes to `miss`.
+    fn guard_fn_or(&mut self, v: mir::Value, k: ScriptId, miss: mir::Block) -> mir::Value {
+        self.record_script(k);
+        let (obj_b, hit) = (self.new_block(), self.new_block());
+        let obj = self.f.add_param(obj_b, MType::OBJ_TOP);
+        let kobj = self.f.add_param(hit, MType::Obj(ObjInfo::kind(ObjKind::Function(Some(k)))));
+        let out = |block| Edge {
+            block,
+            args: vec![EdgeArg::Out(0)],
+        };
+        self.term(Opcode::GuardUnbox(UnboxKind::Obj), vec![v], vec![out(obj_b), Self::goto(miss)]);
+        self.at(obj_b);
+        self.term(Opcode::GuardScript(k), vec![obj], vec![out(hit), Self::goto(miss)]);
+        self.at(hit);
+        kobj
     }
 
     /// For an inlined `new` of constructor `k` (allocation word `word`)
@@ -4979,7 +5425,7 @@ impl<'s, 'a> Run<'s, 'a> {
         vals: &[mir::Value],
         nt: mir::Value,
         kobj: mir::Value,
-        this: mir::Value,
+        this: Option<mir::Value>,
         this_op: mir::Value,
         join: mir::Block,
         result: mir::Value,
@@ -5022,18 +5468,23 @@ impl<'s, 'a> Run<'s, 'a> {
                     ],
                 );
                 self.at(t);
-                self.term(
-                    Opcode::Jump,
-                    vec![],
-                    vec![Edge {
-                        block: join,
-                        args: vec![EdgeArg::Value(this)],
-                    }],
-                );
+                match this {
+                    Some(this) => self.term(
+                        Opcode::Jump,
+                        vec![],
+                        vec![Edge {
+                            block: join,
+                            args: vec![EdgeArg::Value(this)],
+                        }],
+                    ),
+                    // A derived constructor only returns objects.
+                    None => self.term(Opcode::Unreachable, vec![], vec![]),
+                }
             }
             Err(_) => {
                 self.mm = saved_mm;
                 self.mm.script_addrs.insert(k, callee.mm.script_addrs[&k]);
+                self.mm.class_ctors.extend(&callee.mm.class_ctors);
                 self.f.inline_frames.truncate(saved_frames);
                 self.term(Opcode::Jump, vec![], vec![Self::goto(generic)]);
             }
@@ -5349,6 +5800,11 @@ impl<'s, 'a> Run<'s, 'a> {
                 }
             }
         }
+        // The values of a root come from the frame, so which symbol a private
+        // name has is not known there.
+        if self.s.loops.contains_key(&to) {
+            self.widen_private_keys();
+        }
         let tys: Vec<Ty> = self.st.iter().map(|x| x.ty).collect();
         match self.out.get_mut(&to) {
             Some(o) => {
@@ -5373,6 +5829,8 @@ impl<'s, 'a> Run<'s, 'a> {
                 })
                 .collect();
             self.pending.entry(to).or_default().push((t, tys, from));
+            let ctors = self.st.iter().map(|&x| self.ctor_state(x)).collect();
+            self.pending_ctors.entry(to).or_default().push(ctors);
             return Some(Edge { block: t, args });
         };
         if want.len() != tys.len() || !tys.iter().zip(&want).all(|(a, b)| a.fits(*b)) {
@@ -5401,6 +5859,14 @@ impl<'s, 'a> Run<'s, 'a> {
             .map(|(_, (&x, &t))| EdgeArg::Value(self.convert(x, t)))
             .collect();
         Some(Edge { block, args })
+    }
+
+    fn widen_private_keys(&mut self) {
+        for x in &mut self.st {
+            if matches!(x.ty, Ty::PrivateKey(_)) {
+                x.ty = Ty::Val(x.ty.tags());
+            }
+        }
     }
 
     fn jump_to(&mut self, to: Pc, from: Option<Pc>) {
@@ -5608,7 +6074,7 @@ impl<'s, 'a> Run<'s, 'a> {
             Ty::Bool => x.v,
             // A closure, a typed array or an object with a known layout never
             // emulates `undefined`. Another native object may (`document.all`).
-            Ty::Obj(..) | Ty::ObjHint(_) | Ty::Ctor(..) | Ty::Ta(_) | Ty::Fn(_) => {
+            Ty::Obj(..) | Ty::ObjHint(_) | Ty::Ctor(..) | Ty::Ta(_) | Ty::Fn(_) | Ty::PrivateKey(_) => {
                 self.inst(Opcode::ConstBool(true), vec![], Some(MType::Bool))
             }
             Ty::Native => {
@@ -5964,7 +6430,13 @@ impl<'s, 'a> Run<'s, 'a> {
             return Err(format!("BUG: resume landing {pc} at depth {depth}, not {}", saved + 3));
         }
         let live = self.s.live.get(&pc).cloned();
-        let mut tys: Vec<Ty> = before[..fl + saved].iter().map(|x| x.ty).collect();
+        let mut tys: Vec<Ty> = before[..fl + saved]
+            .iter()
+            .map(|x| match x.ty {
+                Ty::PrivateKey(_) => Ty::Val(x.ty.tags()),
+                t => t,
+            })
+            .collect();
         for (i, t) in tys.iter_mut().enumerate().take(fl) {
             if live.as_ref().is_some_and(|l| i < l.len() && !l[i]) {
                 *t = Ty::Dead;
@@ -6006,6 +6478,7 @@ impl<'s, 'a> Run<'s, 'a> {
         for (&v, &t) in params.iter().zip(tys) {
             let op = match t {
                 Ty::Dead => continue,
+                Ty::PrivateKey(_) => unreachable!("a root's slots are widened (`edge_to`)"),
                 Ty::I32 => Some(Opcode::GuardUnbox(UnboxKind::I32)),
                 Ty::F64 => Some(Opcode::GuardUnbox(UnboxKind::F64Num)),
                 Ty::Bool => Some(Opcode::GuardUnbox(UnboxKind::Bool)),
@@ -6043,12 +6516,7 @@ impl<'s, 'a> Run<'s, 'a> {
                     );
                     self.at(b2);
                     self.f.add_param(b3, MType::Obj(ObjInfo::kind(ObjKind::Function(Some(k)))));
-                    // The guard compares against the script's address.
-                    if let crate::source::SourceObject::Script(ks) =
-                        self.s.ctx.source.object(crate::source::SourceObjectId::new(k.get()))
-                    {
-                        self.mm.script_addrs.insert(k, ks.addr);
-                    }
+                    self.record_script(k);
                     self.term(
                         Opcode::GuardScript(k),
                         vec![o],
@@ -6266,6 +6734,19 @@ impl<'s, 'a> Run<'s, 'a> {
             }
         }
         self.entry_types.insert(pc, tys.clone());
+        let ctors = self.pending_ctors.remove(&pc).unwrap_or_default();
+        // An object that every edge left in the same state is still in it. Not at a
+        // loop, where the edges back to it aren't known yet.
+        if !self.s.loops.contains_key(&pc) && !ctors.is_empty() {
+            let block = self.block_for(pc, None)?;
+            let mut params = self.f.blocks[block].params.clone().into_iter();
+            for (i, _) in tys.iter().enumerate().filter(|(_, &t)| t != Ty::Dead) {
+                let v = params.next().unwrap();
+                if let Some(c) = ctors[0][i].filter(|_| ctors.iter().all(|c| c[i] == ctors[0][i])) {
+                    self.ctor_hint.insert(v, c);
+                }
+            }
+        }
         let saved = (self.cur, self.live);
         for (t, ttys, from) in pending {
             let target = self.block_for(pc, from).unwrap();
@@ -6580,6 +7061,25 @@ impl<'s, 'a> Run<'s, 'a> {
             GetAliasedVar | GetAliasedDebugVar => {
                 let hops = p.next_uint16().unwrap();
                 let slot = p.next_uint24().unwrap();
+                // The function's own `this`, which its closures use: the
+                // frame has it, with what is known about it.
+                let (source, script) = (self.s.ctx.source, self.s.script);
+                let scope = crate::source::aliased_scope_at(source, script, pc, hops);
+                if script.strict
+                    && !script.is_generator_or_async
+                    && scope.is_some_and(|s| crate::source::this_binding(source, script) == Some((s, slot)))
+                {
+                    let x = self.st[0];
+                    self.this_vals.insert(x.v);
+                    self.st.push(x);
+                    return Ok(());
+                }
+                if let Some(name) = scope.and_then(|s| self.s.ctx.facts.private_names.of_binding(s, slot)) {
+                    if let Some(key) = self.private_key(hops, name) {
+                        self.st.push(key);
+                        return Ok(());
+                    }
+                }
                 let e = self.env_at(hops);
                 let v = self.inst(
                     Opcode::EnvLoad(crate::ids::EnvSlot::new(slot)),
@@ -6616,7 +7116,7 @@ impl<'s, 'a> Run<'s, 'a> {
                 };
                 self.push(r, ty);
             }
-            CheckLexical | CheckAliasedLexical => {
+            CheckLexical | CheckAliasedLexical | CheckThis => {
                 // The top may be the TDZ sentinel only if its type admits
                 // magic; then guard it away (baseline throws on failure).
                 let x = self.top();
@@ -7010,21 +7510,32 @@ impl<'s, 'a> Run<'s, 'a> {
             Return => {
                 let x = self.pop();
                 let v = self.boxed(x);
-                self.note_this_out();
-                self.ctor_stamp();
+                self.note_this_out(x);
+                self.ctor_stamp(x);
                 self.return_restamps();
                 self.term(Opcode::Return, vec![v], vec![]);
             }
             RetRval => {
                 let x = self.st[self.rval_ix()];
                 let v = self.boxed(x);
-                self.note_this_out();
-                self.ctor_stamp();
+                self.note_this_out(x);
+                self.ctor_stamp(x);
                 self.return_restamps();
                 self.term(Opcode::Return, vec![v], vec![]);
             }
 
             FunctionThis => {
+                // An inlined field initializer whose closures use `this`: its
+                // environment (`inline_eligible`). A function that isn't
+                // inlined makes it on entry.
+                let script = self.s.script;
+                if self.s.ictx.depth > 0
+                    && crate::wasm::baseline::needs_env(script)
+                    && crate::wasm::baseline::env_is_call_object(self.s.ctx.source, script)
+                {
+                    let e = self.js_static(Opcode::CallEnv, vec![], MType::val(TagSet::OBJECT));
+                    self.inst(Opcode::EnvSet, vec![e], None);
+                }
                 let x = self.st[0];
                 if self.s.script.strict || x.ty.tags().is_nonempty_subset_of(TagSet::OBJECT) {
                     self.st.push(x);
@@ -7213,7 +7724,7 @@ impl<'s, 'a> Run<'s, 'a> {
                         self.at(d);
                         o
                     }
-                    Ty::Bool | Ty::Obj(..) | Ty::ObjHint(_) | Ty::Ctor(..) | Ty::Native | Ty::Ta(_) => {
+                    Ty::Bool | Ty::Obj(..) | Ty::ObjHint(_) | Ty::Ctor(..) | Ty::Native | Ty::Ta(_) | Ty::PrivateKey(_) => {
                         self.jump_to(default, Some(pc));
                         return Ok(());
                     }
@@ -7798,6 +8309,13 @@ impl<'s, 'a> Run<'s, 'a> {
                 };
                 let v = self.pop();
                 let o = self.top();
+                // A field of the object that a constructor makes. An
+                // assignment adds the same property, unless the prototype
+                // chain has a setter or a read-only property of the name,
+                // in which case `init_field` fails.
+                if attrs == INIT_ATTR_ENUMERATE && self.ctor_add(pc + op.len(), a, o, v) {
+                    return Ok(());
+                }
                 let (x, y) = (self.boxed(o), self.boxed(v));
                 match self.lit_rows.get(&x) {
                     Some(&lid) if attrs == INIT_ATTR_ENUMERATE => {
@@ -7821,6 +8339,13 @@ impl<'s, 'a> Run<'s, 'a> {
                 let v = self.pop();
                 let k = self.pop();
                 let o = self.top();
+                if let (Ty::PrivateKey(a), INIT_ATTR_HIDDEN) = (k.ty, attrs) {
+                    if !self.ctor_add(pc + op.len(), a, o, v) {
+                        let (x, y) = (self.boxed(o), self.boxed(v));
+                        self.js_void(Opcode::JsRt(RtOp::InitProp(a, attrs)), vec![x, y]);
+                    }
+                    return Ok(());
+                }
                 let (x, y, z) = (self.boxed(o), self.boxed(k), self.boxed(v));
                 self.js_void(Opcode::JsRt(RtOp::InitElem(attrs)), vec![x, y, z]);
             }
@@ -7942,12 +8467,11 @@ impl<'s, 'a> Run<'s, 'a> {
                 let v = self.inst(Opcode::FrameCallee, vec![], Some(MType::val(TagSet::OBJECT)));
                 self.push(v, Ty::Val(TagSet::OBJECT));
             }
-            CheckObjCoercible | CheckClassHeritage | CheckThis => {
+            CheckObjCoercible | CheckClassHeritage => {
                 // The runtime's check of the value, which stays.
                 let k = match op {
                     CheckObjCoercible => mir::ops::CHECK_OBJ_COERCIBLE,
-                    CheckClassHeritage => mir::ops::CHECK_CLASS_HERITAGE,
-                    _ => mir::ops::CHECK_THIS,
+                    _ => mir::ops::CHECK_CLASS_HERITAGE,
                 };
                 let x = self.top();
                 let v = self.boxed(x);
@@ -7980,12 +8504,16 @@ impl<'s, 'a> Run<'s, 'a> {
                 let kind = u32::from(p.next_uint8().unwrap());
                 let n = self.st.len();
                 let (obj, key) = (self.st[n - 2], self.st[n - 1]);
+                if let Ty::PrivateKey(a) = key.ty {
+                    self.private_check_kind = kind;
+                    if let Some(r) = self.private_check(pc, obj, a, cond) {
+                        self.push(r, Ty::Bool);
+                        return Ok(());
+                    }
+                }
+                let obj = self.st[n - 2];
                 let (o, k) = (self.boxed(obj), self.boxed(key));
-                let r = self.js(
-                    Opcode::JsRt(RtOp::CheckPrivateField(cond, kind)),
-                    vec![o, k],
-                    MType::val(TagSet::BOOLEAN),
-                );
+                let r = self.js_static(Opcode::PrivateCheck(cond, kind), vec![o, k], MType::val(TagSet::BOOLEAN));
                 self.push(r, Ty::Val(TagSet::BOOLEAN));
             }
             Hole => {
@@ -8020,6 +8548,7 @@ impl<'s, 'a> Run<'s, 'a> {
                 };
                 let nslots = crate::wasm::mir::stamp::construct_nslots(self.s.ctx, mono, site);
                 let word = self.s.alloc_word(mono, site);
+                self.new_target = mono.map(|script| SuperAlloc { script, nslots, word });
                 let callee = match mono {
                     Some(k) if INLINE_CONSTRUCT => {
                         self.admit(&[k], true, false, &|s, k, ictx| s.callee(k, ictx)).map(|mut t| t.remove(0))
@@ -8144,32 +8673,31 @@ impl<'s, 'a> Run<'s, 'a> {
                 self.js_void(Opcode::JsRt(RtOp::InitElemGetSet(kind)), vec![x, y, z]);
             }
             SuperCall => {
-                // `super(args)`: the runtime's construct of the parent
-                // (`[callee, IS_CONSTRUCTING, args…, new.target]`), which
-                // makes `this`; no site sizing, as in baseline.
-                self.publish_this();
                 let argc = usize::from(p.next_uint16().unwrap());
-                let n = self.st.len();
-                let operands: Vec<Slot> = self.st.drain(n - argc - 3..).collect();
-                let vals: Vec<mir::Value> = operands.into_iter().map(|x| self.boxed(x)).collect();
-                let nslots = crate::wasm::mir::abi::NO_NSLOTS;
-                let r = self.js(Opcode::Construct(nslots, 0), vals, MType::val(TagSet::OBJECT));
-                self.push(r, Ty::Val(TagSet::OBJECT));
+                self.super_call(argc);
             }
             SuperBase | SuperFun => {
                 let x = self.pop();
                 let v = self.boxed(x);
-                let r = if op == SuperBase { RtOp::SuperBase } else { RtOp::SuperFun };
-                let r = self.js(Opcode::JsRt(r), vec![v], MType::VAL_TOP);
-                self.push(r, Ty::Val(TagSet::ALL));
+                let r = if op == SuperBase { Opcode::SuperBase } else { Opcode::SuperFun };
+                let tags = TagSet::OBJECT.union(TagSet::prims(PRIM_NULL));
+                let r = self.inst(r, vec![v], Some(MType::val(tags)));
+                self.push(r, Ty::Val(tags));
             }
             GetPropSuper => {
                 let a = self.atom(p.next_uint32().unwrap())?;
                 let base = self.pop();
                 let recv = self.pop();
                 let (x, y) = (self.boxed(recv), self.boxed(base));
-                let r = self.js(Opcode::JsRt(RtOp::GetPropSuper(a)), vec![x, y], MType::VAL_TOP);
+                // Only a getter uses the receiver, and `data_get` exits for one.
+                let r = if self.data_get_ok(a) {
+                    self.data_get(a, y)
+                } else {
+                    self.js(Opcode::JsRt(RtOp::GetPropSuper(a)), vec![x, y], MType::VAL_TOP)
+                };
                 self.push(r, Ty::Val(TagSet::ALL));
+                let claim = self.s.ctx.facts.field_sites.get(&self.site(pc)).copied();
+                self.guard_result(claim.unwrap_or_default(), pc + op.len(), false);
             }
             GetElemSuper => {
                 let base = self.pop();
@@ -8211,14 +8739,23 @@ impl<'s, 'a> Run<'s, 'a> {
                 self.push(r, Ty::Val(TagSet::OBJECT));
             }
             CheckThisReinit => {
+                // `this` must still be the TDZ sentinel: baseline throws if
+                // `super` was called before.
                 let x = self.top();
-                let v = self.boxed(x);
-                self.js_void(Opcode::JsRt(RtOp::Check(mir::ops::CHECK_THIS_REINIT)), vec![v]);
+                if x.ty.tags() != TagSet::MAGIC {
+                    let v = self.boxed(x);
+                    self.guard(Opcode::GuardTags(TagSet::MAGIC), vec![v], MType::val(TagSet::MAGIC));
+                }
             }
             CheckReturn => {
                 // [this] -> [result], with the frame's rval.
                 let t = self.pop();
                 let rv = self.st[self.rval_ix()];
+                // Without a `return`, the result is an initialized `this`.
+                if rv.ty.tags() == TagSet::prims(PRIM_UNDEFINED) && !t.ty.tags().magic {
+                    self.repush(t);
+                    return Ok(());
+                }
                 let (x, y) = (self.boxed(t), self.boxed(rv));
                 let r = self.js(Opcode::JsRt(RtOp::CheckReturn), vec![x, y], MType::VAL_TOP);
                 self.push(r, Ty::Val(TagSet::ALL));
@@ -8504,8 +9041,13 @@ impl<'s, 'a> Run<'s, 'a> {
                         r.jump_to(end, Some(pc));
                     });
                 }
-                self.publish_this();
+                // After a field initializer, the object has the fields
+                // before this one: guarded, so there is nothing to publish.
+                let init = self.s.ctx.facts.init_calls.contains_key(&self.site(pc));
                 let n = self.st.len();
+                if !init || self.ctor_reguard(self.st[n - argc - 1]).is_none() {
+                    self.publish_this();
+                }
                 let mut operands: Vec<Slot> = self.st.drain(n - argc - 2..).collect();
                 // A receiver (or a `.call`'s `this`) a fence demoted from
                 // under construction, for callees to inline: back to its
@@ -8606,6 +9148,12 @@ impl<'s, 'a> Run<'s, 'a> {
                     };
                     let r = self.js(Opcode::Call, vals, MType::VAL_TOP);
                     self.likely_targets.clear();
+                    if let Some(((key, n, t), x)) = recv_ctor {
+                        if let Some(i) = self.initializer_field(key) {
+                            let v = self.renamed(x).v;
+                            self.ctor_hint.insert(v, (key, n.with(i), t));
+                        }
+                    }
                     r
                 };
                 self.push(r, Ty::Val(TagSet::ALL));

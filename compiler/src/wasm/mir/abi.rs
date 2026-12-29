@@ -248,11 +248,15 @@ pub(crate) const GOLDEN_RATIO_U32: u32 = 0x9E37_79B9;
 pub(crate) const FUNC_FLAGS_SLOT_OFFSET: u32 = 16;
 pub(crate) const FUNC_ENV_SLOT_OFFSET: u32 = 24;
 pub(crate) const FUNC_SCRIPT_SLOT_OFFSET: u32 = 32;
+/// `FunctionExtended::offsetOfMethodHomeObjectSlot()`.
+pub(crate) const FUNC_HOME_OBJECT_SLOT_OFFSET: u32 = 48;
 pub(super) const FUNCTION_FLAGS_BASESCRIPT: u32 = 1 << 5;
 pub(super) const FUNCTION_FLAGS_SELF_HOSTED: u32 = 1 << 4;
 pub(crate) const FUNCTION_FLAGS_CONSTRUCTOR: u32 = 1 << 8;
 pub(super) const FUNCTION_KIND_MASK: u32 = 0x0007;
 pub(super) const FUNCTION_KIND_CLASS_CTOR: u32 = 3;
+pub(crate) const BASESCRIPT_IMMUTABLE_FLAGS_OFFSET: u32 = 40;
+pub(crate) const SCRIPT_FLAG_DERIVED_CLASS_CTOR: u32 = 1 << 19;
 pub(crate) const BASESCRIPT_NIGHTFUNCINDEX_OFFSET: u32 = 56;
 
 // --- JSContext and the GC ------------------------------------------------
@@ -313,6 +317,11 @@ pub(crate) const CALL_CELL_FUNCIDX: u32 = 8;
 pub(crate) const CALL_CELL_SCRIPT: u32 = 12;
 pub(crate) const CALL_CELL_ADDR_PLACEHOLDER: u32 = 0xDEAD_BEE0;
 
+/// A `CheckPrivateField` site's use of its call cell:
+/// `[private name bits i64][shape i32][whether the shape has it i32]`.
+pub(crate) const PRIVATE_CELL_SHAPE: u32 = 8;
+pub(crate) const PRIVATE_CELL_HAS: u32 = 12;
+
 /// Per-site construct cell: the first 20 bytes mirror the call cell, then
 /// `[ctorShape u32][gen u32][protoPtr u32][protoSlotEnc u32]`.
 pub(crate) const CONSTRUCT_CELL_CTORSHAPE: u32 = 20;
@@ -321,8 +330,9 @@ pub(crate) const CONSTRUCT_CELL_PROTOPTR: u32 = 28;
 pub(crate) const CONSTRUCT_CELL_PROTOSLOTENC: u32 = 32;
 pub(crate) const CONSTRUCT_CELL_FINALSHAPE: u32 = 36;
 pub(crate) const CONSTRUCT_CELL_PROTOSHAPE: u32 = 40;
-pub(crate) const CONSTRUCT_CELL_PROTO2PTR: u32 = 44;
-pub(crate) const CONSTRUCT_CELL_PROTO2SHAPE: u32 = 48;
+/// The rest of the prototype chain: an address and a shape for each of
+/// `CONSTRUCT_CELL_MORE_PROTOS` objects.
+pub(crate) const CONSTRUCT_CELL_PROTO2: u32 = 44;
 pub(crate) const CONSTRUCT_CELL_ADDR_PLACEHOLDER: u32 = 0xDEAD_C000;
 // A `Lambda` site's row (`NightLambdaCell`) and a prologue's CallObject row
 // (`NightEnvCell`), in the construct-cell region: an alloc row, then the

@@ -10,7 +10,7 @@
 //! the interpreter call one another freely.
 
 mod codegen;
-pub(crate) use codegen::{env_is_plain, needs_env};
+pub(crate) use codegen::{env_is_call_object, env_is_plain, needs_env};
 pub mod layout;
 use codegen::FastPathLimits;
 
@@ -135,7 +135,7 @@ pub fn build_body(
     // A script MIR callers may inline resumes at any op: an exit inside
     // an inlined copy finishes the call in this body (docs/MIR.md §5.5).
     let mut all_resumes;
-    let resumes = if crate::wasm::mir::inline_eligible(ctx, script) {
+    let resumes = if crate::wasm::mir::inline_eligible(ctx, source_id, script) {
         all_resumes = resumes.to_vec();
         for (pc, _) in depths.iter() {
             for mode in [layout::ResumeMode::Continue, layout::ResumeMode::Throw] {

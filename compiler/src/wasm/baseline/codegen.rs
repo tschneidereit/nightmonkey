@@ -1683,7 +1683,12 @@ impl<'a> Gen<'a> {
 
     fn ret(&mut self, v: Value) {
         if let Some([layout, nfields, keep]) = self.ctor_stamp {
-            let thisv = self.load_i64(self.sp, FrameLayout::THIS);
+            // A derived constructor returns its `this`.
+            let thisv = if self.script.is_derived_class_ctor() {
+                v
+            } else {
+                self.load_i64(self.sp, FrameLayout::THIS)
+            };
             let (l, n, k) = (self.i32c(layout), self.i32c(nfields), self.i32c(keep));
             self.call(self.h.ctor_stamp, &[thisv, l, n, k], None);
         }
@@ -2503,16 +2508,18 @@ impl<'a> Gen<'a> {
                     [s] => Some(*s),
                     _ => None,
                 };
-                let (n, w) = if op == SuperCall {
-                    (NO_NSLOTS, 0)
-                } else {
-                    (
-                        construct_nslots(self.ctx, mono, site),
-                        typed_alloc_word(self.ctx, mono, site),
-                    )
-                };
-                let nslots = self.i32c(n);
-                let stamp = self.i32c(w);
+                // A `super` call allocates the object of the class whose `new`
+                // this is, which is known if it is this one.
+                let mono = if op == SuperCall { Some(self.sid) } else { mono };
+                let mut nslots = self.i32c(construct_nslots(self.ctx, mono, site));
+                let mut stamp = self.i32c(typed_alloc_word(self.ctx, mono, site));
+                if op == SuperCall {
+                    let (own, nt) = (self.load_i64(self.sp, 0), self.slot(d - 1));
+                    let same = self.binop(Operator::I64Eq, own, nt, Type::I32);
+                    let (none, zero) = (self.i32c(NO_NSLOTS), self.i32c(0));
+                    nslots = self.select(Type::I32, nslots, none, same);
+                    stamp = self.select(Type::I32, stamp, zero, same);
+                }
                 self.call_op(h.construct, argc, argc + 3, &[nslots, stamp]);
             }
             SpreadCall | SpreadNew | SpreadSuperCall => {
@@ -2769,7 +2776,8 @@ impl<'a> Gen<'a> {
                 let obj = self.slot(d - 2);
                 let key = self.slot(d - 1);
                 let (cv, kv) = (self.i32c(u32::from(cond)), self.i32c(u32::from(kind)));
-                let r = self.rt_value(h.check_private_field, &[obj, key, cv, kv]);
+                let no_cell = self.i32c(0);
+                let r = self.rt_value(h.check_private_field, &[obj, key, cv, kv, no_cell]);
                 self.set_slot(d, r);
             }
 
@@ -3739,20 +3747,29 @@ impl<'a> Gen<'a> {
 /// (no call object, no named-lambda scope). The prologue then just loads
 /// it from the callee.
 pub(crate) fn env_is_plain(source: &crate::source::Source, script: &Script) -> bool {
-    let Some(bs) = script.body_scope else {
-        return false;
-    };
+    function_env(source, script) == Some(false)
+}
+
+/// Whether `script` is a function whose activation environment is a
+/// `CallObject` over its callee's own environment.
+pub(crate) fn env_is_call_object(source: &crate::source::Source, script: &Script) -> bool {
+    function_env(source, script) == Some(true)
+}
+
+/// Whether `script`'s function body scope has an environment. `None` for a
+/// script that isn't a function's, or one with a named lambda's environment,
+/// which the setup builds.
+fn function_env(source: &crate::source::Source, script: &Script) -> Option<bool> {
     let SourceObject::Scope(ScopeData {
         kind: 0,
-        has_environment: false,
+        has_environment,
         enclosing,
         ..
-    }) = source.object(bs)
+    }) = source.object(script.body_scope?)
     else {
-        return false;
+        return None;
     };
-    // A named lambda's own-name environment is built by the setup.
-    !enclosing.is_some_and(|e| {
+    let named_lambda = enclosing.is_some_and(|e| {
         matches!(
             source.object(e),
             SourceObject::Scope(ScopeData {
@@ -3761,7 +3778,8 @@ pub(crate) fn env_is_plain(source: &crate::source::Source, script: &Script) -> b
                 ..
             })
         )
-    })
+    });
+    (!named_lambda).then_some(*has_environment)
 }
 
 pub(crate) fn needs_env(script: &Script) -> bool {

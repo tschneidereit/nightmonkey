@@ -229,6 +229,8 @@ pub struct LikelyFacts {
     /// `NameId` in the tables below resolves through it, and the emitted
     /// atom table is built on top of it rather than as a second copy.
     pub names: Names,
+    /// The private names among them.
+    pub private_names: crate::likelier::privates::PrivateNames,
     /// Per-property-site resolved accessor: (target
     /// getter/setter script, kind 0 = get / 1 = set). Produced from the
     /// modeled `Object.defineProperty` class accessor table at sites
@@ -250,6 +252,11 @@ pub struct LikelyFacts {
     /// How each call site resolved (see [`CallResolution`]). Absent = the
     /// site did not resolve and takes the generic dispatch.
     pub call_sites: HashMap<Site, CallResolution>,
+    /// The callee of each field initializer call in a class constructor
+    /// (`likelier::initializers`), also in `call_sites`.
+    pub init_calls: HashMap<Site, ScriptId>,
+    /// The field initializers: every callee in `init_calls`.
+    pub init_fns: HashSet<ScriptId>,
     /// Every syntactic apply/call-shaped call site (the callee node is an
     /// `.apply`/`.call` property read), resolved or not, with the form it
     /// spells. The apply-forward flow check keys on this -- the forward
@@ -263,6 +270,9 @@ pub struct LikelyFacts {
     /// is what would give an apply-forward site a truthful effect word
     /// instead of the opaque helper's saturation.
     pub apply_targets: HashMap<Site, ScriptId>,
+    /// The constructors with a layout (`ctor_stamps`) whose `super` calls reach a
+    /// derived constructor, directly or through others.
+    pub subclass_ctors: HashMap<ScriptId, Vec<ScriptId>>,
     /// `apply_targets` resolved per entry: (the call/construct site that
     /// entered the apply site's body, the apply site) -> the single target
     /// under that entry. A shared wrapper's `this.initialize.apply` is
@@ -409,6 +419,10 @@ pub struct LikelyFacts {
     /// so the layout-set slow tail carries the add-transition arm there
     /// (and only there -- it is pure bloat on method overwrite tails).
     pub deleg_inits: HashSet<ScriptId>,
+    /// Scripts whose `this` may still be under construction: a constructor
+    /// calls them, or calls a script that does. A guard for the finished
+    /// object's layout fails there.
+    pub unfinished_receivers: HashSet<ScriptId>,
     /// Ctor-return stamp sites: constructor script -> its own ctor-class
     /// key (contiguous within the predictor group).
     pub ctor_stamps: HashMap<ScriptId, LayoutKey>,

@@ -698,6 +698,9 @@ pub enum FactKind {
     /// (`BindingDef::pred`): a `Binding` fact whose read is typed.
     BindingFn(BindingId),
     NativeIntact(NativeId),
+    /// The private names of a class scope, given by its first one, have the
+    /// symbols that the runtime has for them. Nothing ends this.
+    Private(AtomId),
 }
 
 /// A MIR type.

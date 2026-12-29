@@ -216,6 +216,12 @@ layout being built. Its type is `Obj{K constructing(S)}`, where `S`
   `this` in (`this_out`, `ctor_hint`), and guards that state back at its
   next use. A wrapper constructor's forward exits where the target is
   not the resolved one (`CTOR_FWD_EXITS`).
+- *Field initializers.* The constructor's call of an initializer is
+  inlined in the same way. The initializer defines the field
+  (`InitProp`), which is an `init_field` as an assignment is. If the
+  prototype chain has a setter or a read-only property of the name, an
+  assignment differs from the definition. The add isn't plain then, so
+  `init_field` fails, and baseline defines the field.
 
 A builder run's only constructing object is its own `this`. A fence
 demotes it to a boxed, hinted object; a published-layout hint would be
@@ -367,8 +373,13 @@ sentinel in, because a set may equal an identity.
 The row of a constructor starts with the rows of its `.call`/`.apply`
 delegates (its superclass constructors), wherever the calls sit
 (`SUPER_FIRST`), so that subclasses share the base's fields at the same
-slots and one range guard covers them all. Its own writes and init
-delegates (`this.m(...)`) follow in order.
+slots and one range guard covers them all. The fields that a class
+declares come next: the constructor calls a function per field, and the
+analysis finds each from the class's bytecode
+(`likelier/initializers.rs`). Its own writes and init delegates
+(`this.m(...)`) follow in order. A constructor that adds a computed name or
+a private accessor has no row, because the analysis doesn't know which name
+takes the slot. Private fields have names (below).
 
 Construction order need not match the row. The engine hook
 `shapeForAdd` (`docs/INTEGRATION.md`) lets the runtime choose the slot
@@ -394,11 +405,41 @@ An object literal of a predicted layout is allocated with a fixed slot
 per row field (`lit_nslots_in`): a field in a dynamic slot would clear
 SLOTS on every allocation.
 
+**Private names.** Evaluating a class makes a symbol for each private field and
+one for the brand of its private methods, in environment slots of the class's
+scope that nothing else writes. The analysis gives each such slot a name
+(`likelier/privates.rs`), which has a place in rows and claims like any other.
+- A name stands for one symbol. If the snapshot has one environment of the
+  scope, that is its symbol. If it has several, the scope has no names, and its
+  accesses are generic. If it has none, the names stand for the symbols of the
+  first environment that compiled code checks
+  (`night_runtime_adopt_private_names`). They never change after that, and the
+  runtime keeps the symbols alive.
+- A read of the slot (`GetAliasedVar`) is `check.private`: the environment has
+  the symbol of the scope's first name. The symbols of a scope are made
+  together, so this proves the other names too. Another evaluation of the class
+  exits. No fence ends the fact.
+- After the check, an access with the symbol as its key is built as an access of
+  the name. The verifier requires the check on every path to an op that uses such
+  a name as a key.
+- `CheckPrivateField` is a constant (`private.has`, `private.lacks`) if the
+  receiver's layout has the name in its slot, or if the receiver is under
+  construction, since its fields are then known exactly. Otherwise it is
+  `private.check`, which runs no user code. A name that isn't in the row of
+  a published object may still be there, because a derived class can add its
+  private fields to any object that its base class returns.
+- The property of a private field isn't enumerable, and it is defined rather
+  than assigned. It can be added to an object that isn't extensible, and freezing
+  doesn't change it.
+
 **Restamps.** A `restamp` at the return of an init delegate or fill
 script advances an object from a prefix layout to its full one. Slots
 stay put, so facts about the prefix stay true. The stores to the other fields
 were only checked against the prefix's class, so TYPES needs a check of their
 values. A published object with a value of another type isn't advanced.
+The object's key does change, so the builder drops a claim that admits
+only the prefix before each op that can run a script
+(`demote_unstable`).
 
 **CLOSED and predicted methods.** A predicted method read
 (`method_sites`) is one whose receivers' rows all lack the name and
@@ -727,9 +768,14 @@ number of copies can be exponential in the number of loops.
   state is lost, and no multi-frame deopt is needed.
 - **Eligibility is a property of the script alone** (`inline_eligible`):
   at most `INLINE_MAX_BYTECODE` bytes, no generator or async body, no
-  class constructor, no mapped formals, no handler or close, and no
-  environment of its own. So no compile of `K` needs to know who inlines
-  it, and its baseline body accepts a resume at every op.
+  constructor of a derived class, no mapped formals, no handler or close,
+  and no environment of its own. A class's field initializer may have one,
+  for a closure that uses `this`: it makes the environment as its first op
+  (`call.env`). So no compile of `K` needs to know who
+  inlines it, and its baseline body accepts a resume at every op. The
+  constructor of a class without a heritage clause is only inlined at a
+  `new`. A call of it throws, so a call never goes directly to its body
+  (`Module::class_ctors`).
 - **Guards.** The callee is compared by script (`guard.script`): a
   function class, the script slot, and a compiled script, with a cell
   that records a callee and its shape once they passed the whole test.
@@ -856,7 +902,8 @@ anything observable; those that can throw have `err`.
   `guard.layout`, `guard.ctor`, `guard.singleton`, `guard.script`,
   `guard.range`, `int.to_i32`, `f64.to_int_exact`, `check.fuse`,
   `check.binding`, `check.binding.write`, `check.binding.fn`,
-  `check.native`, `method.load`, `path.load`, `accessor.probe`.
+  `check.native`, `check.private`, `method.load`, `path.load`,
+  `accessor.probe`.
 - **Control (T):** `jump`, `br`, `switch`, `switch.str`, `return`, `exit`,
   `exit.throw`, `exit.inline`, `gen.suspend`, `unreachable`.
 - **Numeric:** `i32.{add,sub,mul,rem}.ovf` (T; `mul` fails on -0, `rem` on
@@ -877,9 +924,12 @@ anything observable; those that can throw have `err`.
   `object.lit`.
 - **Globals and environments:** `load_gname`, `store_gname`,
   `global.object`, `global.lexical`, `env.current`, `env.parent`,
-  `env.load`, `env.store`, `env.set`, `env.pop`, `env.callee`.
+  `env.load`, `env.store`, `env.set`, `env.pop`, `env.callee`,
+  `call.env` (T).
 - **Frames, arguments, iteration:** `frame.store`, `frame.callee`,
   `frame.new_target`, `inline.enter`, `args.*`, `iter.*`, `table.next`.
+- **Private names:** `private.key`, `private.has`, `private.lacks`,
+  `private.check` (T).
 - **Calls (T):** `call`, `call.iter`, `call.intrinsic`, `call.eval`, `construct`,
   `js.apply_fwd`. A call of a proven script goes to its body with no
   classify (`js_call_proven`); others classify the callee, with direct

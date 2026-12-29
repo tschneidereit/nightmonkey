@@ -142,9 +142,9 @@ pub enum SourceObject {
     String(JsString),
     Primitive(Primitive),
     Scope(ScopeData),
-    /// A symbol value; one node per distinct symbol (the walker dedups by
-    /// address), so the id is its identity.
-    Symbol,
+    /// A symbol value and its address. There is one node per distinct symbol (the
+    /// walker dedups by address), so the id is its identity.
+    Symbol(u32),
 }
 
 /// A native JS object gcthing: a plain object, an array, or a function.
@@ -153,7 +153,7 @@ pub struct ObjectData {
     pub non_native: bool,
     pub kind: ObjectKind,
     /// Heap-oracle certification (kind bit 8 on the wire): the object's
-    /// own properties are exactly data-atom properties at slots 0..n-1,
+    /// own properties are exactly data properties (with keys as in `properties`) at slots 0..n-1,
     /// all fixed, non-dictionary -- the precondition for stamping the
     /// image object with a SLOTS-carrying layout word.
     pub slots_exact: bool,
@@ -173,6 +173,8 @@ pub struct ObjectData {
     /// fresh one, and does not transcribe its fields (the description provides
     /// them).
     pub builtin_id: Option<u8>,
+    /// The key and value of each own data property. A key is a string, or the
+    /// symbol of a private name.
     pub properties: Vec<(SourceObjectId, SourceObjectId)>,
     pub elements: Vec<(u32, SourceObjectId)>,
 }
@@ -196,6 +198,9 @@ pub struct ScopeData {
     /// environment abstraction with the concrete values a setup-created
     /// closure holds, so steady-state `GetAliasedVar` resolves to them.
     pub env_slot_values: Vec<(u32, SourceObjectId)>,
+    /// Whether the snapshot has an environment object of this scope. If it has
+    /// several, `env_slot_values` lacks the slots in which they differ.
+    pub has_live_env: bool,
     /// Whether this is a (Strict)NamedLambda scope: the scope holding a named
     /// function expression's self-name binding, which the VM initializes to
     /// the closure at creation.
@@ -241,6 +246,24 @@ pub fn aliased_scope_at(
         }
         cur = (*enclosing)?;
     }
+}
+
+/// The scope and environment slot that hold `script`'s own `this` for the
+/// closures that use it. The prologue sets the slot, and nothing else does.
+/// `None` for the constructor of a derived class, which sets it when `super`
+/// returns.
+pub fn this_binding(source: &Source, script: &bytecode::Script) -> Option<(SourceObjectId, u32)> {
+    let scope = script.body_scope?;
+    let SourceObject::Scope(s) = source.object(scope) else {
+        return None;
+    };
+    let is_this = |name: SourceObjectId| {
+        !name.is_other()
+            && matches!(source.object(name), SourceObject::String(n)
+                if n.chars().iter().copied().eq(".this".encode_utf16()))
+    };
+    let slot = s.bindings.iter().find(|b| b.2.is_some() && is_this(b.0))?.2?;
+    (!script.is_derived_class_ctor()).then_some((scope, slot))
 }
 
 impl SourceObject {

@@ -44,8 +44,9 @@ pub struct HeapObject {
     /// [[Prototype]], 0 for null or a primordial (which the reader models
     /// from `kind` instead).
     pub proto: u32,
-    /// Own named data properties in definition order: (atom address, raw
-    /// `JS::Value` bits).
+    /// Own named data properties in definition order: (key address, raw
+    /// `JS::Value` bits). The key is an atom, or the symbol of a private name if
+    /// the low bit is set.
     pub props: Vec<(u32, u64)>,
     /// Dense elements: (index, raw `JS::Value` bits).
     pub elems: Vec<(u32, u64)>,

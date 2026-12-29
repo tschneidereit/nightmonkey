@@ -2,7 +2,7 @@
 //! (MIR.md §1). The builder fills these from `LikelyFacts` and the
 //! snapshot; after that, nothing downstream of the MIR reads the facts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ids::{EnvSlot, JsString, LayoutKey, RegionRoot, ScriptId};
 use crate::mir::entity::{AtomId, BindingId, EntityVec, FuseId, NativeId, RegionId, SnapObj};
@@ -131,10 +131,24 @@ impl Region {
     }
 }
 
+/// An atom that stands for a private name (`likelier::privates`): as a property
+/// key, it is the symbol that the runtime has for it. An op may only name it
+/// after `check.private` of the first name of its scope has passed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PrivateDef {
+    /// The first name of the scope.
+    pub leader: AtomId,
+    /// The position among all private names of the compilation.
+    pub index: u32,
+    /// The address of the symbol, if it is known at compile time.
+    pub symbol: Option<u32>,
+}
+
 /// The tables, plus the functions that reference them.
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Module {
     pub atoms: EntityVec<AtomId, JsString>,
+    pub privates: BTreeMap<AtomId, PrivateDef>,
     pub layouts: BTreeMap<LayoutKey, Layout>,
     pub snap_objs: EntityVec<SnapObj, SnapObjDef>,
     pub fuses: EntityVec<FuseId, FuseDef>,
@@ -145,6 +159,9 @@ pub struct Module {
     /// The runtime `JSScript*` of each script a `guard.script` names
     /// (§5.5). Not printed: a module parsed from text has none.
     pub script_addrs: BTreeMap<crate::ids::ScriptId, u32>,
+    /// The scripts in `script_addrs` that are class constructors, whose
+    /// calls throw. Not printed.
+    pub class_ctors: BTreeSet<crate::ids::ScriptId>,
     /// Restamp descriptors `restamp` ops index: the runtime helper's
     /// arguments (`stamp::restamp_args`: layout, field count, kept bits,
     /// prefix keys + 1). Not printed.

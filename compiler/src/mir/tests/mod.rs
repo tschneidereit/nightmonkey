@@ -1229,6 +1229,39 @@ b5(v21: val):\n  v10 = const.i32 1\n  i32.add.ovf v6, v10 -> ok b4(v11: i32), fa
     );
 }
 
+/// A loop that reads and writes private field `#x` of `v21` under a condition, with
+/// `before` ahead of the loop (continuing at b13) and `inside` ahead of the read
+/// (continuing at b6).
+fn private_field_loop(before: &str, inside: &str) -> String {
+    format!(
+        "module {{\n  atom \"#x\"\n  private \"#x\" = 0 of \"#x\"\n  layout L6 = {{ \"#x\": val }}\n}}\n\
+func @s1 (formals=1, locals=0, depths={{0:0}}) {{\n  root entry b0\n  loop b2 preheader=b1\n\n\
+b0(v0: obj{{Function(s1)}}, v1: val, v2: val):\n  v3 = env.current\n  guard.unbox.obj v2 -> ok b11(v20: obj), fail b9\n\n\
+b11(v20: obj):\n  guard.layout v20 L6 types slots -> ok b12(v21: obj{{L6 types slots}}), fail b9\n\n\
+b12(v21: obj{{L6 types slots}}):\n  {before}\n\n\
+b13:\n  jump b1\n\n\
+b1:\n  v5 = const.i32 0\n  jump b2(v5)\n\n\
+b2(v6: i32):\n  v7 = const.i32 50\n  v8 = i32.cmp.lt v6, v7\n  br v8 -> then b3, else b8\n\n\
+b3:\n  {inside}\n\n\
+b6:\n  v9 = load_slot v21 \"#x\"\n  env.store v3, v9 5\n  v10 = box v6\n  store_slot v21, v10 \"#x\"\n  jump b8\n\n\
+b8:\n  v12 = const.i32 1\n  i32.add.ovf v6, v12 -> ok b4(v13: i32), fail b9\n\n\
+b4(v13: i32):\n  v14 = const.i32 100\n  v15 = i32.cmp.lt v13, v14\n  br v15 -> then b2(v13), else b5\n\n\
+b5:\n  return v1\n\n\
+b9:\n  exit pc=0 this=v1 args=[v2] locals=[] rval=v1 stack=[]\n}}\n"
+    )
+}
+
+#[test]
+fn private_field_is_carried_if_checked_before_the_loop() {
+    let check = |to: &str| format!("check.private v3 \"#x\", 3 -> ok {to}, fail b9");
+    let text = optimized(&private_field_loop(&check("b13"), "jump b6"));
+    let write_backs = |text: &str| text.split("\n\n").filter(|b| b.contains("store_slot") && !b.contains("env.store")).count();
+    assert!(write_backs(&text) > 0, "not carried:\n{text}");
+    // Not every iteration passes the check, so it stays in the loop.
+    let text = optimized(&private_field_loop("jump b13", &check("b6")));
+    assert_eq!(write_backs(&text), 0, "written back without a check:\n{text}");
+}
+
 /// Reads `v2.x` and `v2.y`, each with an inline-cache arm for a receiver
 /// that isn't an `L3`, with `between` from b14 to b20.
 fn two_reads(between: &str) -> String {
@@ -1325,6 +1358,129 @@ fn boxed_copy_is_guarded_after_a_call() {
     assert_eq!(text.matches("guard.layout").count(), 2, "{text}");
 }
 
+/// `new P(a, b)` inlined: `this` allocated, two fields added (the second a
+/// guarded value), then the stamp. `between` runs before the second add.
+fn inlined_ctor(between: &str) -> String {
+    format!(
+        "module {{\n  layout L6 = {{ a: val, b: val{{double}} }}\n}}\n\
+func @s7 (formals=2, locals=0, depths={{0:0, 9:2}}) {{\n  root entry b0\n\n\
+b0(v0: obj{{Function(s7)}}, v1: val, v2: val, v3: val):\n  \
+guard.unbox.obj v1 -> ok b10(v20: obj), fail b8\n\n\
+b10(v20: obj):\n  guard.script v20 s8 -> ok b11(v4: obj{{Function(s8)}}), fail b8\n\n\
+b11(v4: obj{{Function(s8)}}):\n  v5 = const.val null\n  \
+new_this v4, v5 2, 0 -> ok b1(v6: val{{object}}), fail b8, err b9\n\n\
+b1(v6: val{{object}}):\n  v7 = unbox.obj v6\n  \
+guard.ctor v7 L6, 0 types -> ok b2(v8: obj{{L6 types constructing(0)}}), fail b7\n\n\
+b2(v8: obj{{L6 types constructing(0)}}):\n  \
+init_field v8, v2 a -> ok b3(v9: obj{{L6 types constructing(1)}}), fail b8\n\n\
+b3(v9: obj{{L6 types constructing(1)}}):\n{between}  \
+guard.tags v3 {{double}} -> ok b4(v10: val{{double}}), fail b8\n\n\
+b4(v10: val{{double}}):\n  \
+init_field v9, v10 b -> ok b5(v11: obj{{L6 types constructing(2)}}), fail b8\n\n\
+b5(v11: obj{{L6 types constructing(2)}}):\n  v12 = publish_layout v11 !pred{{constructing}}\n  return v6\n\n\
+b7:\n  unreachable\n\n\
+b8:\n  v13 = const.val undefined\n  exit pc=0 this=v1 args=[v2, v3] locals=[] rval=v13 stack=[]\n\n\
+b9:\n  v14 = const.val undefined\n  exit.throw pc=0 this=v1 args=[v2, v3] locals=[] rval=v14 stack=[]\n}}\n"
+    )
+}
+
+#[test]
+fn constructed_object_is_made_at_its_stamp() {
+    let text = optimized(&inlined_ctor(""));
+    assert!(text.contains("new_this.init") && !text.contains("init_field"), "not sunk:\n{text}");
+    let first = text.find("guard.tags").unwrap();
+    assert!(first < text.find("new_this.init").unwrap(), "made before the guard:\n{text}");
+}
+
+#[test]
+fn constructed_object_keeps_its_field_order() {
+    // The layout's fields the other way around.
+    let src = inlined_ctor("").replace("{ a: val, b: val{double} }", "{ b: val{double}, a: val }");
+    let src = src.replace("constructing(1)", "constructing({1})");
+    let text = optimized(&src);
+    assert!(!text.contains("new_this.init"), "fields added in another order:\n{text}");
+}
+
+#[test]
+fn constructed_object_is_not_sunk_past_a_store() {
+    let text = optimized(&inlined_ctor("  v30 = env.current\n  env.store v30, v2 2\n"));
+    assert!(!text.contains("new_this.init"), "sunk past a store:\n{text}");
+}
+
+/// A read of private field `#x` of an environment's class through a receiver whose
+/// layout has it. `body` follows the check, in b1.
+fn private_read(check: &str, body: &str) -> String {
+    with_module(
+        "  atom \"#x\"\n  atom \"#y\"\n  private \"#x\" = 0 of \"#x\"\n  private \"#y\" = 1 of \"#x\" symbol=64\n  \
+         layout L6 = { \"#x\": val, \"#y\": val }",
+        &format!(
+            "b0(v0: obj{{Function(s1)}}, v1: val):\n  v2 = env.current\n  {check}\n\
+             b1:\n{body}{EXIT0}b98:\n  exit.throw pc=0 this=v1 args=[] locals=[] rval=v1 stack=[]\n"
+        ),
+    )
+}
+
+/// An op can use a private name as a key only after a check of the environment.
+#[test]
+fn private_names_need_a_check() {
+    let read = "  getprop.data v1 \"#y\" -> ok b2(v3: val), fail b99\nb2(v3: val):\n  return v3\n";
+    let check = "check.private v2 \"#x\", 3 -> ok b1, fail b99";
+    verify_ok(&private_read(check, read));
+    verify_err(&private_read("jump b1", read), Check::OperandType, "names a private name that isn't checked");
+    // One path to b1 has no check.
+    let fails = check.replace("fail b99", "fail b1");
+    verify_err(&private_read(&fails, read), Check::OperandType, "names a private name that isn't checked");
+    let key = "  v3 = private.key \"#y\"\n  v4: val = weaken v3\n  return v4\n";
+    verify_ok(&private_read(check, key));
+    verify_err(&private_read("jump b1", key), Check::OperandType, "names a private name that isn't checked");
+    let other = check.replace("\"#x\", 3", "\"#y\", 4");
+    verify_err(&private_read(&other, key), Check::OperandType, "not the first private name of a scope");
+}
+
+/// Only a layout that has the name, or the exact fields of an object under
+/// construction, answer whether an object has it.
+#[test]
+fn private_has_needs_a_proof() {
+    let src = |guard: &str, ty: &str, op: &str| {
+        private_read(
+            "check.private v2 \"#x\", 3 -> ok b1, fail b99",
+            &format!(
+                "  guard.unbox.obj v1 -> ok b2(v3: obj), fail b99\nb2(v3: obj):\n  {guard} -> ok b3(v4: {ty}), fail b99\n\
+                 b3(v4: {ty}):\n  v5: bool = {op}\n  return v1\n"
+            ),
+        )
+    };
+    let slots = |op| src("guard.layout v3 L6 slots", "obj{L6 slots}", op);
+    verify_ok(&slots("private.has v4 \"#y\""));
+    verify_err(&slots("private.lacks v4 \"#y\""), Check::OperandType, "doesn't prove false");
+    verify_err(&src("guard.layout v3 L6", "obj{L6}", "private.has v4 \"#y\""), Check::OperandType, "doesn't prove true");
+    let one = |op| src("guard.ctor v3 L6, 1", "obj{L6 constructing(1)}", op);
+    verify_ok(&one("private.has v4 \"#x\""));
+    verify_ok(&one("private.lacks v4 \"#y\""));
+    verify_err(&one("private.has v4 \"#y\""), Check::OperandType, "doesn't prove true");
+}
+
+/// A second check of the same environment folds, also after a call: a class scope
+/// never changes.
+#[test]
+fn private_check_folds_across_a_call() {
+    let check = "check.private v2 \"#x\", 3 -> ok b1, fail b99";
+    let body = "  call v1, v1 -> ok_clean b2(v3: val), ok_dirty b2(v3: val), err b98\nb2(v3: val):\n  \
+                check.private v2 \"#x\", 3 -> ok b3, fail b99\nb3:\n  v4 = private.key \"#y\"\n  \
+                v5: val = weaken v4\n  return v5\n";
+    // Folding passes the fact on.
+    let fact = |b: &str, v: &str| (format!("{b}({v}: fact.private(\"#x\"))"), b.to_string());
+    let mut src = private_read(check, body);
+    for (with, block) in [fact("b1", "v9"), fact("b3", "v10")] {
+        src = src.replace(&format!("ok {block},"), &format!("ok {with},")).replace(&format!("\n{block}:"), &format!("\n{with}:"));
+    }
+    let text = optimized(&src);
+    assert_eq!(text.matches("check.private").count(), 1, "{text}");
+}
+
+/// Only `v5` uses `v4`, and nothing uses `v5`. The others are kept: `v3` is in the
+/// state at the entry of the loop, `v6` in that of the exit, `v7` is passed along
+/// an edge, and `iter.more` advances its iterator.
 #[test]
 fn unused_ops_are_removed() {
     let mut m = parse_ok(

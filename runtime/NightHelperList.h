@@ -117,6 +117,7 @@
   NIGHT_RUNTIME_HELPER(night_runtime_init_elem_getset)            \
   NIGHT_RUNTIME_HELPER(night_runtime_check_private_field)         \
   NIGHT_RUNTIME_HELPER(night_runtime_new_private_name)            \
+  NIGHT_RUNTIME_HELPER(night_runtime_adopt_private_names)         \
   NIGHT_RUNTIME_HELPER(night_runtime_env_setup)                   \
   NIGHT_RUNTIME_HELPER(night_runtime_get_aliased)                 \
   NIGHT_RUNTIME_HELPER(night_runtime_set_aliased)                 \

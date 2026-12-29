@@ -36,7 +36,8 @@ use super::stats::CapDrops;
 use super::types::{observe, Agreed, AgreedSet};
 use super::types::{ClassId, NameId, ObjType, TypeSet};
 use super::{SharedCtorSite, Solver};
-use crate::constants::{LAY_CAP, MAX_DELEG_DEPTH, MAX_SITE_TARGETS, MAX_TRACKED_FORMALS};
+use crate::bytecode::JSOp;
+use crate::constants::{CHAIN_DEPTH, LAY_CAP, MAX_DELEG_DEPTH, MAX_SITE_TARGETS, MAX_TRACKED_FORMALS};
 use crate::facts::LikelyFacts;
 use crate::facts::{CallResolution, Claim, ClassFacts, ClassFieldFacts};
 use crate::ids::{
@@ -236,6 +237,9 @@ struct CtorRowExpander<'a> {
     /// while exactly one does. A target spliced by one constructor can be
     /// attributed to that constructor's layout; one spliced by two cannot.
     participants: HashMap<ScriptId, Agreed<ScriptId>>,
+    /// The scripts that add a property whose name isn't known, or call one
+    /// that does. They have no row: it would misplace the other fields.
+    opaque: HashSet<ScriptId>,
     /// What the row and depth caps refused while expanding (see
     /// [`stats::CapDrops`]).
     caps: CapDrops,
@@ -255,6 +259,7 @@ impl<'a> CtorRowExpander<'a> {
             follow_this_method_delegates,
             memo: HashMap::default(),
             participants: HashMap::default(),
+            opaque: HashSet::default(),
             caps: CapDrops::default(),
         }
     }
@@ -277,7 +282,10 @@ impl<'a> CtorRowExpander<'a> {
             return Vec::new();
         }
         self.memo.insert(f, Vec::new());
-        let row = self.collect(f, top, depth);
+        let mut row = self.collect(f, top, depth);
+        if self.opaque.contains(&f) {
+            row.clear();
+        }
         self.memo.insert(f, row.clone());
         row
     }
@@ -292,8 +300,16 @@ impl<'a> CtorRowExpander<'a> {
             return out.into_names();
         };
         if SUPER_FIRST {
-            for ev in &events {
-                let TEvent::Deleg(pc) = ev else { continue };
+            for (i, ev) in events.iter().enumerate() {
+                let (TEvent::Deleg(pc) | TEvent::Init(pc)) = ev else { continue };
+                if matches!(ev, TEvent::Init(_)) {
+                    // The brand of a class with private methods is added first.
+                    for before in &events[..i] {
+                        if let TEvent::Write(n) = before {
+                            out.push(*n);
+                        }
+                    }
+                }
                 let Some(t) = self.apply_targets.get(&Site::new(f, *pc)).copied() else {
                     continue;
                 };
@@ -304,6 +320,9 @@ impl<'a> CtorRowExpander<'a> {
                 for n in &self.expand_under(t, top, depth + 1) {
                     out.push(*n);
                 }
+                if self.opaque.contains(&t) {
+                    self.opaque.insert(f);
+                }
             }
         }
         for ev in &events {
@@ -312,8 +331,12 @@ impl<'a> CtorRowExpander<'a> {
                     out.push(*n);
                     None
                 }
-                TEvent::Deleg(_) if SUPER_FIRST => None,
-                TEvent::Deleg(pc) => self.apply_targets.get(&Site::new(f, *pc)).copied(),
+                TEvent::Opaque => {
+                    self.opaque.insert(f);
+                    None
+                }
+                TEvent::Deleg(_) | TEvent::Init(_) if SUPER_FIRST => None,
+                TEvent::Deleg(pc) | TEvent::Init(pc) => self.apply_targets.get(&Site::new(f, *pc)).copied(),
                 TEvent::DelegM(pc) => self
                     .follow_this_method_delegates
                     .then(|| self.single_call_target.get(&Site::new(f, *pc)).copied())
@@ -704,8 +727,8 @@ impl LayoutPlan {
                 }
                 for ev in sv.tables.this_events.get(&s).into_iter().flatten() {
                     let t = match ev {
-                        TEvent::Write(_) => None,
-                        TEvent::Deleg(pc) => deleg.apply_targets.get(&Site::new(s, *pc)),
+                        TEvent::Write(_) | TEvent::Opaque => None,
+                        TEvent::Deleg(pc) | TEvent::Init(pc) => deleg.apply_targets.get(&Site::new(s, *pc)),
                         TEvent::DelegM(pc) => deleg.single_call_target.get(&Site::new(s, *pc)),
                     };
                     if let Some(&t) = t {
@@ -799,6 +822,9 @@ impl LayoutPlan {
         let mut constructed: Vec<ScriptId> = sv.constructed.iter().copied().collect();
         constructed.sort_unstable();
         for &f in &constructed {
+            if sv.tables.supers.native.contains(&f) {
+                continue;
+            }
             let prefix = prefix_rows.expand(f);
             if prefix.is_empty() {
                 // Empty-prefix two-phase ctor -- an empty `function(){}`
@@ -1739,7 +1765,8 @@ struct PendingTypedWrite {
 struct Delegation {
     /// The single resolved `.call`/`.apply` target per site. The form it
     /// spells is not carried: codegen reads that off `apply_sites`, and
-    /// the layout walk only needs to know where the delegation goes.
+    /// the layout walk only needs to know where the delegation goes. Also
+    /// has the field initializer calls (`LikelyFacts::init_calls`).
     apply_targets: HashMap<Site, ScriptId>,
     /// The single scripted callee per ordinary call site: what a
     /// `this.m(...)` init delegate resolves through.
@@ -1795,6 +1822,36 @@ impl Solver<'_> {
         }
     }
 
+    /// `LikelyFacts::subclass_ctors`.
+    fn subclass_ctors(&self, facts: &LikelyFacts) -> HashMap<ScriptId, Vec<ScriptId>> {
+        let derived = |k: ScriptId| match self.source.objects.get(k.get() as usize) {
+            Some(crate::source::SourceObject::Script(s)) if s.is_derived_class_ctor() => Some(s),
+            _ => None,
+        };
+        let mut parents: HashMap<ScriptId, Agreed<ScriptId>> = HashMap::default();
+        for (site, &target) in &facts.apply_targets {
+            let script = derived(site.script);
+            let op = script.and_then(|s| JSOp::from_byte(s.bytecode[site.pc.get() as usize]));
+            if matches!(op, Some(JSOp::SuperCall | JSOp::SpreadSuperCall)) {
+                parents.entry(site.script).or_default().observe(target);
+            }
+        }
+        let mut out: HashMap<ScriptId, Vec<ScriptId>> = HashMap::default();
+        for k in super::sorted_keys(&facts.ctor_stamps) {
+            let mut at = k;
+            // A script can be its own ancestor: a mixin's class.
+            for _ in 0..CHAIN_DEPTH {
+                let Some(&p) = parents.get(&at).and_then(Agreed::get) else { break };
+                if p == k || derived(p).is_none() {
+                    break;
+                }
+                out.entry(p).or_default().push(k);
+                at = p;
+            }
+        }
+        out
+    }
+
     pub(super) fn emit(&mut self) -> LikelyFacts {
         let mut facts = LikelyFacts::default();
         let mut caps = CapDrops::default();
@@ -1806,9 +1863,11 @@ impl Solver<'_> {
         let plan = LayoutPlan::build(self, &mut facts, &deleg);
         caps.add(&plan.caps);
         facts.closed_layouts = self.closed_layouts(&plan);
+        facts.subclass_ctors = self.subclass_ctors(&facts);
         let totals = self.emit_site_facts(&mut facts, &plan);
         self.emit_arg_cls(&mut facts, &plan);
         self.emit_class_rows(&mut facts, &plan, &totals.typed_read_positions);
+        self.emit_unfinished_receivers(&mut facts);
         facts.concat_sites = self.concat_sites();
         facts.n_classes = self.heap.classes.len();
         facts.n_cons = self.engine.cons.len();
@@ -1864,6 +1923,27 @@ impl Solver<'_> {
                         (sid, ArgIndex::new(i)),
                         (LayoutKey::new(lo), LayoutKey::new(hi)),
                     );
+                }
+            }
+        }
+    }
+
+    /// The scripts that a constructor calls on its own `this`, and those that
+    /// they call on theirs.
+    fn emit_unfinished_receivers(&self, facts: &mut LikelyFacts) {
+        use super::engine::{CKey, Constraint};
+        let mut calls: HashMap<ScriptId, Vec<ScriptId>> = HashMap::default();
+        for (c, &sid) in self.engine.cons.iter().zip(&self.engine.con_script) {
+            let Constraint::Call { this_: Some(CKey::This), pc, .. } = c else { continue };
+            if let Some(CallResolution::Scripted(ks)) = facts.call_sites.get(&Site::new(sid, *pc)) {
+                calls.entry(sid).or_default().extend(ks);
+            }
+        }
+        let mut work: Vec<ScriptId> = facts.ctor_stamps.keys().copied().collect();
+        while let Some(sid) = work.pop() {
+            for &k in calls.get(&sid).into_iter().flatten() {
+                if facts.unfinished_receivers.insert(k) {
+                    work.push(k);
                 }
             }
         }
@@ -2078,6 +2158,15 @@ impl Solver<'_> {
                 CallResolution::Scripted(fns.ids().iter().filter_map(|f| f.as_script()).collect()),
             );
         }
+        facts.init_calls = self.tables.initializers.calls.clone();
+        facts.init_fns = facts.init_calls.values().copied().collect();
+        for (&site, &k) in &facts.init_calls {
+            facts.call_sites.insert(site, CallResolution::Scripted(vec![k]));
+        }
+        // An array that only the engine uses, full of functions.
+        for &site in &self.tables.initializers.reads {
+            facts.elem_sites.insert(site, Claim::OBJECT);
+        }
         // accessor_sites: property sites whose agreeing receiver class
         // carries a modeled defineProperty accessor for the name. The
         // target also resolves the site as a scripted call so the
@@ -2201,6 +2290,8 @@ impl Solver<'_> {
             apply_targets.insert(site, target);
         }
         facts.apply_targets = apply_targets.clone();
+        // The layout walk follows these like a superclass's constructor.
+        apply_targets.extend(&facts.init_calls);
         // The per-context resolution, re-keyed by the site that entered
         // the context: joined over every context minted at that site, and
         // kept only where the join is still one script.
@@ -2947,5 +3038,30 @@ impl Solver<'_> {
             }
         }
         found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The brand of a class with private methods comes before the fields of its
+    /// initializers, and the fields of a parent class come before both.
+    #[test]
+    fn brands_come_before_initializers() {
+        let mut names = crate::ids::Names::default();
+        let [brand, field, own, up] = ["brand", "field", "own", "up"].map(|s| names.intern_str(s));
+        let [ctor, init, parent] = [1, 2, 3].map(ScriptId::new);
+        let [super_pc, init_pc] = [5, 10].map(Pc::new);
+        let ctor_events = vec![TEvent::Deleg(super_pc), TEvent::Write(brand), TEvent::Init(init_pc), TEvent::Write(own)];
+        let events = HashMap::from_iter([
+            (ctor, ctor_events),
+            (init, vec![TEvent::Write(field)]),
+            (parent, vec![TEvent::Write(up)]),
+        ]);
+        let targets = HashMap::from_iter([(Site::new(ctor, super_pc), parent), (Site::new(ctor, init_pc), init)]);
+        let calls = HashMap::default();
+        let row = CtorRowExpander::new(&events, &targets, &calls, false).expand(ctor);
+        assert_eq!(row, [up, brand, field, own]);
     }
 }

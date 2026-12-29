@@ -209,7 +209,7 @@ fn carve_blobs(bytes: &[u8], n_imports: usize) -> Result<Vec<Vec<u8>>, String> {
 /// Defined functions pushed before `translate_all` runs; the funcref table is
 /// pre-padded past them so every table-placed function's index is exactly
 /// `table_base + blob position`.
-const PRE_BODIES: u32 = 11;
+const PRE_BODIES: u32 = 12;
 
 pub fn build_inprocess_batch(
     source: &Source,
@@ -304,17 +304,19 @@ pub fn build_inprocess_batch(
     let (ta_get_poly, ta_set_poly) =
         translate::build_ta_poly_helpers(&mut m, mem, env.ta_class_base);
     let ic_get_poly = translate::build_ic_get_helper(&mut m, mem, env.mega_get_base, env.strlit_slot);
-    let call_classify = super::build_call_classify_helper(&mut m, mem, env.fn_class_slot);
+    let call_classify = super::build_call_classify_helper(&mut m, mem, env.fn_class_slot, false);
     let elem_append_check =
         super::build_elem_append_helper(&mut m, mem, env.append_cache_base, opts.instrument.guards);
     let ic_set_cold = super::build_ic_set_cold_helper(&mut m, mem, env.mega_set_base);
     let (elem_mega_get, elem_mega_set_probe) =
         super::build_elem_mega_helpers(&mut m, mem, env.mega_get_base, env.mega_set_base, env.strlit_slot);
+    let construct_classify = super::build_call_classify_helper(&mut m, mem, env.fn_class_slot, true);
     if direct_call_stub.index() != n_imports
         || elem_append_check.index() != n_imports + 5
         || ic_set_cold.index() != n_imports + 6
         || elem_mega_get.index() != n_imports + 7
         || elem_mega_set_probe.index() != n_imports + 8
+        || construct_classify.index() != n_imports + 9
     {
         return Err("pre-body function indices misaligned".to_string());
     }
@@ -402,6 +404,7 @@ pub fn build_inprocess_batch(
             elem_mega_get,
             elem_mega_set_probe,
             call_classify,
+            construct_classify,
             elem_append_check,
             night_abi_sig,
             indirect_table,
@@ -479,7 +482,7 @@ pub fn build_inprocess_batch(
     for &(name, _) in &env.fused_list {
         atoms.intern(name);
     }
-    let atom_bytes = serialize_atom_table(&atoms);
+    let atom_bytes = serialize_atom_table(&env, &mut atoms);
     let gbind_bytes =
         serialize_global_binding_table(&atoms.names, &env.syn_gname_names, &env.binding_preds);
     let fuse_bytes = serialize_fuse_table(&env, &mut atoms);
@@ -678,6 +681,7 @@ mod tests {
         "night_runtime_init_elem_getset",
         "night_runtime_check_private_field",
         "night_runtime_new_private_name",
+        "night_runtime_adopt_private_names",
         "night_runtime_env_setup",
         "night_runtime_get_aliased",
         "night_runtime_set_aliased",

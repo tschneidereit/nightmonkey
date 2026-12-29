@@ -26,6 +26,7 @@ pub mod pea;
 pub mod print;
 pub mod promote;
 pub mod rejoin;
+pub mod sink_new;
 pub mod types;
 pub mod verify;
 

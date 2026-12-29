@@ -75,7 +75,7 @@ pub fn dump(source: &Source, root: SourceObjectId) -> String {
                 )
                 .unwrap();
             }
-            SourceObject::Symbol => {
+            SourceObject::Symbol(_) => {
                 writeln!(out, "{id} symbol").unwrap();
             }
             SourceObject::Script(s) => {
@@ -140,6 +140,7 @@ pub fn dump(source: &Source, root: SourceObjectId) -> String {
                 env_slot_values,
                 is_named_lambda,
                 env_nfixed: _,
+                has_live_env: _,
             }) => {
                 let binds: Vec<String> = bindings
                     .iter()

@@ -281,6 +281,10 @@ static_assert(uint16_t(js::FunctionFlags::BASESCRIPT) == (1u << 5),
               "FUNCTION_FLAGS_BASESCRIPT");
 static_assert(NativeObject::getFixedSlotOffset(2) == 32,
               "NIGHT_FUNC_SCRIPT_SLOT_OFFSET");
+static_assert(NativeObject::getFixedSlotOffset(
+                  js::FunctionExtended::FirstExtendedSlot +
+                  js::FunctionExtended::METHOD_HOMEOBJECT_SLOT) == 48,
+              "FUNC_HOME_OBJECT_SLOT_OFFSET");
 static_assert(BaseScript::offsetOfExternalTierWord() == 56,
               "BASESCRIPT_NIGHTFUNCINDEX_OFFSET");
 
@@ -360,10 +364,10 @@ static_assert(offsetof(NightConstructCell, finalShape) == 36,
               "construct cell finalShape@36");
 static_assert(offsetof(NightConstructCell, protoShape) == 40,
               "construct cell protoShape@40");
-static_assert(offsetof(NightConstructCell, proto2Ptr) == 44,
-              "construct cell proto2Ptr@44");
-static_assert(offsetof(NightConstructCell, proto2Shape) == 48,
-              "construct cell proto2Shape@48");
+static_assert(offsetof(NightConstructCell, moreProtos) == 44,
+              "construct cell moreProtos@44");
+static_assert(sizeof(NightConstructCell::moreProtos[0]) == 8,
+              "construct cell moreProtos stride 8");
 
 // ==========================================================================
 // Inline nursery allocation

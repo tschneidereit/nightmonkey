@@ -31,14 +31,13 @@ const MAX_MIR_INSTS: usize = 60_000;
 /// without the constructs an inline frame does not model. A property of
 /// the script alone, so a compile of it knows, with no word from its
 /// callers, that its baseline body must resume at any op.
-pub(crate) fn inline_eligible(ctx: &TranslateCtx, script: &Script) -> bool {
+pub(crate) fn inline_eligible(ctx: &TranslateCtx, sid: ScriptId, script: &Script) -> bool {
     use crate::bytecode::TryNoteKind;
     INLINING
         && ctx.opts.pipeline == crate::options::Pipeline::Mir
         && script.addr != 0
         && script.bytecode.len() <= INLINE_MAX_BYTECODE
         && !script.is_generator_or_async
-        && !script.is_class_ctor
         // Mapped formals (write-through, aliasing): none with no formals.
         && !(script.has_mapped_args && script.nargs > 0)
         // No handler or close: `inline::splice` sends every throw straight
@@ -48,7 +47,16 @@ pub(crate) fn inline_eligible(ctx: &TranslateCtx, script: &Script) -> bool {
         // (`InlineFrame::argc`), which its actuals ops read.
         && !(script.parser().opcodes().any(|op| op == crate::bytecode::JSOp::ArgumentsLength)
             && !baseline::layout::reads_actuals(script))
-        && (!baseline::needs_env(script) || baseline::env_is_plain(ctx.source, script))
+        && (!baseline::needs_env(script)
+            || baseline::env_is_plain(ctx.source, script)
+            // A field initializer makes its environment as its first op. A
+            // direct `eval` could reach more of the frame than that.
+            || (ctx.facts.init_fns.contains(&sid)
+                && baseline::env_is_call_object(ctx.source, script)
+                && !script.parser().opcodes().any(|op| {
+                    use crate::bytecode::JSOp::{Eval, SpreadEval, StrictEval, StrictSpreadEval};
+                    matches!(op, Eval | StrictEval | SpreadEval | StrictSpreadEval)
+                })))
 }
 
 /// `--viz`: each MIR-compiled script's MIR text (each instruction marked
@@ -198,7 +206,7 @@ pub fn translate_script(
             typed_arrays: ctx.facts.typed_arrays,
             plain_env: baseline::needs_env(script) && baseline::env_is_plain(ctx.source, script),
             own_env: baseline::needs_env(script) && !baseline::env_is_plain(ctx.source, script),
-            forward_resume: inline_eligible(ctx, script),
+            forward_resume: inline_eligible(ctx, sid, script),
             regexp_builtin: crate::wasm::regexp_builtin_kind(ctx.source, sid),
             is_gen: script.is_generator_or_async,
             mapped_formals: script.has_mapped_args && script.nargs > 0,

@@ -141,6 +141,8 @@ pub struct Helpers {
     /// (funcidx, script, isNative)`: the generic callee classify behind every
     /// call site's inline cell probe. Leaf; writes the cell row only.
     pub call_classify: Func,
+    /// `night_construct_classify`: the same for a `new` site.
+    pub construct_classify: Func,
     /// In-module `night_elem_append_check(objptr, elements, initlen, idx) ->
     /// (row << 32) | elemAddr` (0 = no): proves a dense append or hole store
     /// is legal and returns where to put it. Pure leaf; the stores stay at
@@ -405,12 +407,17 @@ pub struct Helpers {
     /// accessor with a computed key (`InitElemGetter`/`Setter` + Hidden forms;
     /// kind bit0=setter, bit1=hidden). May GC/throw (ToPropertyKey).
     pub init_elem_getset: Func,
-    /// `night_runtime_check_private_field(cx, top, obj, key, cond, kind) -> bool`: private
+    /// `night_runtime_check_private_field(cx, top, obj, key, cond, kind, cell) -> bool`: private
     /// brand/presence check (`CheckPrivateField`); throws per the ThrowCondition.
     pub check_private_field: Func,
     /// `night_runtime_new_private_name(cx, top, atomId) -> symbol`: create a private-name
     /// symbol for a `#x` class member (`NewPrivateName`). May GC.
     pub new_private_name: Func,
+    /// `night_runtime_adopt_private_names(cx, env i32, atom i32) -> i32` (leaf):
+    /// makes the private names of a class scope, the first of which is `atom`,
+    /// stand for the symbols in environment `env`, unless they stand for others.
+    /// Returns whether they stand for those now.
+    pub adopt_private_names: Func,
     /// `night_runtime_env_setup(cx, sp, out) -> ok` (the environment
     /// prologue): build the function's
     /// environment head -- its CallObject (over `callee->environment()`) when the
@@ -617,6 +624,8 @@ pub struct Helpers {
     /// (zeroed on major GC like the alloc cells). The JSOp::String inline
     /// path bump-allocates a fresh nursery inline Latin1 string from them.
     pub strlit_slot: u32,
+    /// The cells of the private names (`EnvLayout::private_cells_base`).
+    pub private_cells_base: u32,
     /// Base of the builtin callee-identity cells (u64 boxed bits of the
     /// pristine builtin each, 0 = unarmed, GC re-armed; BC_* indexes).
     pub builtin_cells_base: u32,
@@ -1927,6 +1936,8 @@ pub struct TranslateCtx<'a> {
     /// Per post-construction fill site: (local index, the stamp the
     /// sequence's last add advances the local's object to).
     pub local_restamps_in: &'a HashMap<Site, (u32, StampCtorIn)>,
+    /// The layouts that some restamp moves an object from and to.
+    pub restamp_keys_in: &'a [(u32, u32)],
     /// Shared-generated-ctor construct sites (`construct_site_keys`):
     /// per-site stamp descriptors, consulted where the script-keyed
     /// stamp/nslots maps miss (one ctor script, many classes).
@@ -2754,6 +2765,7 @@ mod tests {
             deleg_restamps_in: empty_stamp_ctors(),
             arg_restamps_in: empty_arg_restamps(),
             local_restamps_in: empty_local_restamps(),
+            restamp_keys_in: &[],
             construct_sites_in: empty_construct_sites(),
             lit_stamps_in: empty_lit_stamps(),
             lit_nslots_in: empty_lit_stamps(),
@@ -3436,7 +3448,7 @@ mod tests {
             true,
             "night_runtime_init_elem_getset",
         );
-        // check_private_field: (cx, top, obj i64, key i64, cond i32, kind i32) -> ok.
+        // check_private_field: (cx, top, obj i64, key i64, cond i32, kind i32, cell i32) -> ok.
         let cpf_sig = m.signatures.push(SignatureData {
             params: vec![
                 Type::I32,
@@ -3445,12 +3457,15 @@ mod tests {
                 Type::I64,
                 Type::I32,
                 Type::I32,
+                Type::I32,
             ],
             returns: vec![Type::I32],
         });
         let check_private_field = stub(&mut m, cpf_sig, true, "night_runtime_check_private_field");
         // new_private_name: (cx, top, atomId i32) -> ok (= new_obj_sig shape).
         let new_private_name = stub(&mut m, new_obj_sig, true, "night_runtime_new_private_name");
+        // adopt_private_names: (cx, env i32, atom i32) -> i32 (= new_obj_sig shape).
+        let adopt_private_names = stub(&mut m, new_obj_sig, true, "night_runtime_adopt_private_names");
         // env_setup: (cx i32, top i32, sp i32, script i32) -> i32.
         let env_setup_sig = m.signatures.push(SignatureData {
             params: vec![Type::I32, Type::I32, Type::I32, Type::I32],
@@ -3851,7 +3866,8 @@ mod tests {
             mem,
             64 + 8 * BC_COUNT + MEGA_GET_SIZE * MEGA_GET_ENTRY_BYTES,
         );
-        let call_classify = crate::wasm::build_call_classify_helper(&mut m, mem, 64 + 8 * BC_COUNT);
+        let call_classify = crate::wasm::build_call_classify_helper(&mut m, mem, 64 + 8 * BC_COUNT, false);
+        let construct_classify = crate::wasm::build_call_classify_helper(&mut m, mem, 64 + 8 * BC_COUNT, true);
         let elem_append_check =
             crate::wasm::build_elem_append_helper(&mut m, mem, 64 + 8 * BC_COUNT, false);
         let (elem_mega_get, elem_mega_set_probe) = crate::wasm::build_elem_mega_helpers(
@@ -3873,6 +3889,7 @@ mod tests {
                 elem_mega_get,
                 elem_mega_set_probe,
                 call_classify,
+                construct_classify,
                 elem_append_check,
                 night_abi_sig,
                 indirect_table,
@@ -3988,6 +4005,7 @@ mod tests {
                 init_elem_getset,
                 check_private_field,
                 new_private_name,
+                adopt_private_names,
                 env_setup,
                 get_aliased,
                 set_aliased,
@@ -4025,6 +4043,7 @@ mod tests {
                 array_class_slot: 60,
                 args_class_base: 64 + 8 * BC_COUNT + 40,
                 strlit_slot: 64 + 8 * BC_COUNT + 40 + 16,
+                private_cells_base: 0,
                 builtin_cells_base: 64,
                 math_natives_base: 4096,
                 ta_class_base: 64 + 8 * BC_COUNT,
@@ -4503,6 +4522,106 @@ mod tests {
         }
     }
 
+    /// In the constructor `this.value = x || 0; this.next = null`, `this` is in a
+    /// local and on the operand stack where the branches of `||` join, and gets two
+    /// block params. The first store has to advance both, or the second store
+    /// guards a state that has passed and always exits.
+    #[test]
+    fn joined_copies_of_this_advance_together() {
+        use crate::mir::ops::Opcode;
+        use crate::mir::types::FieldSet;
+        let op = op_byte;
+        let mut code = vec![op(JSOp::FunctionThis), op(JSOp::SetLocal), 0, 0, 0, op(JSOp::Pop)];
+        code.extend([op(JSOp::GetLocal), 0, 0, 0, op(JSOp::GetArg), 0, 0]);
+        code.extend([op(JSOp::Or), 12, 0, 0, 0, op(JSOp::JumpTarget), 0, 0, 0, 0]);
+        code.extend([op(JSOp::Pop), op(JSOp::Zero), op(JSOp::JumpTarget), 0, 0, 0, 0]);
+        code.extend([op(JSOp::StrictSetProp), 0, 0, 0, 0, op(JSOp::Pop)]);
+        code.extend([op(JSOp::GetLocal), 0, 0, 0, op(JSOp::Null)]);
+        code.extend([op(JSOp::StrictSetProp), 1, 0, 0, 0, op(JSOp::Pop), op(JSOp::RetRval)]);
+        let gcthings = vec![SourceObjectId::new(0), SourceObjectId::new(1)];
+        let source = source_of(vec![
+            SourceObject::String("value".into()),
+            SourceObject::String("next".into()),
+            SourceObject::Script(Script { gcthings, ..script(code, 1) }),
+        ]);
+        let SourceObject::Script(script) = source.object(SourceObjectId::new(2)) else { unreachable!() };
+        let (mut names, sid) = (Names::default(), ScriptId::new(2));
+        // The layout has one more field, so neither store completes the object.
+        let fields: Vec<NameId> = ["value", "next", "last"].iter().map(|n| names.intern_str(n)).collect();
+        let ctor = StampCtorIn {
+            cell_addr: 0,
+            layout_id: 0,
+            masks: vec![Claim::default(); fields.len()],
+            fields,
+            prefix_keys: Vec::new(),
+            ext_bound: 0,
+            closable: false,
+        };
+        let ctors = HashMap::from_iter([(sid, ctor)]);
+        let (_, helpers) = module_with_helpers();
+        let opts = Options::default();
+        let ctx = TranslateCtx { stamp_ctors_in: &ctors, ..empty_ctx(helpers, &source, &opts) };
+        let (_, f) = crate::wasm::mir::build::build(&ctx, &names, sid, script, false).expect("build");
+        let insts = f.layout.iter().flat_map(|&b| f.blocks[b].insts.iter());
+        let states: Vec<FieldSet> = insts
+            .filter_map(|&i| match f.insts[i].op {
+                Opcode::GuardCtor { n, .. } => Some(n),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(states, [FieldSet::EMPTY, FieldSet::EMPTY.with(0)]);
+    }
+
+    /// The `super` call of a derived constructor allocates for the layout of a known
+    /// subclass if `new.target` is that class. Otherwise its objects have no layout,
+    /// and the guards of its methods fail.
+    #[test]
+    fn super_calls_allocate_for_subclasses() {
+        use crate::mir::ops::Opcode;
+        let op = op_byte;
+        let mut code = [JSOp::Callee, JSOp::SuperFun, JSOp::IsConstructing, JSOp::NewTarget].map(op).to_vec();
+        code.extend([op(JSOp::SuperCall), 0, 0, op(JSOp::CheckReturn), op(JSOp::SetRval), op(JSOp::RetRval)]);
+        let class = |addr| {
+            SourceObject::Script(Script { addr, is_class_ctor: true, ..script(code.clone(), 0) })
+        };
+        let source = source_of(vec![class(0), class(8)]);
+        let SourceObject::Script(script) = source.object(SourceObjectId::new(0)) else { unreachable!() };
+        let (mut names, parent, subclass) = (Names::default(), ScriptId::new(0), ScriptId::new(1));
+        let ctor = StampCtorIn {
+            cell_addr: 0,
+            layout_id: 0,
+            masks: vec![Claim::default()],
+            fields: vec![names.intern_str("value")],
+            prefix_keys: Vec::new(),
+            ext_bound: 0,
+            closable: false,
+        };
+        let ctors = HashMap::from_iter([(subclass, ctor)]);
+        let nslots = HashMap::from_iter([(subclass, 1)]);
+        let facts = LikelyFacts {
+            subclass_ctors: HashMap::from_iter([(parent, vec![subclass])]),
+            ..LikelyFacts::default()
+        };
+        let (_, helpers) = module_with_helpers();
+        let opts = Options::default();
+        let ctx = TranslateCtx {
+            facts: &facts,
+            stamp_ctors_in: &ctors,
+            ctor_nslots_in: &nslots,
+            ..empty_ctx(helpers, &source, &opts)
+        };
+        let (_, f) = crate::wasm::mir::build::build(&ctx, &names, parent, script, false).expect("build");
+        let insts = f.layout.iter().flat_map(|&b| f.blocks[b].insts.iter());
+        let mut sizes: Vec<(u32, bool)> = insts
+            .filter_map(|&i| match f.insts[i].op {
+                Opcode::Construct(nslots, word) => Some((nslots, word != 0)),
+                _ => None,
+            })
+            .collect();
+        sizes.sort_unstable();
+        assert_eq!(sizes, [(1, true), (crate::wasm::mir::abi::NO_NSLOTS, false)]);
+    }
+
     /// Resume words at the function start, a loop header, inside nested
     /// loops and inside a try, in both modes: the `ARGC_RESUME_BIT` entry
     /// routes through the loop headers' dispatch and stays reducible.
@@ -4928,6 +5047,7 @@ mod tests {
             is_named_lambda: false,
             env_nfixed: None,
             env_slot_values: vec![],
+            has_live_env: false,
         }));
         let mut s = script(code, 1);
         s.body_scope = Some(scope_id);
