@@ -68,6 +68,8 @@ use crate::wasm::baseline::layout::{
     ONRAMP_BACKOFF, throw_returns,
 };
 use crate::wasm::mir::abi::{
+    BUILTIN_GET_ARG, BUILTIN_GET_CHECK, BUILTIN_GET_FLAG_SHAPE, BUILTIN_GET_HOLDER, BUILTIN_GET_HOLDER_SHAPE, BUILTIN_GET_OFFSET,
+    BUILTIN_GET_SIZE_SHAPE,
     GEN_ENV_SLOT, GEN_RESUME_INDEX_RUNNING, GEN_RESUME_INDEX_SLOT, GEN_STACK_STORAGE_SLOT, MAX_FIXED_SLOTS, CALLOBJ_CALLEE_OFFSET, CALLOBJ_ENCLOSING_OFFSET, ENV_CELL_ARMED, ENV_CELL_CLASS_WORD, ENV_CELL_GEN,
     LAMBDA_CELL_GEN, LAMBDA_CELL_TEMPLATE,
     BINOP_BITAND, BINOP_BITNOT, BINOP_BITOR, BINOP_BITXOR, BINOP_DEC, BINOP_DIV, BINOP_INC,
@@ -336,6 +338,7 @@ fn gc_only_off_path(op: &Opcode) -> bool {
             | Opcode::IterStep
             | Opcode::SetElemData
             | Opcode::GetPropData(_)
+            | Opcode::GetBaseData(_)
             | Opcode::SetPropData(_)
             | Opcode::Prim(_)
             | Opcode::NewThis(..)
@@ -3218,7 +3221,7 @@ impl<'a> Lower<'a> {
                     | Opcode::JsTypeofEq(..) | Opcode::JsConstantStrictEq(..)
                     | Opcode::ArgsMapped(..) | Opcode::ArgsMappedSet(..) | Opcode::JsToBool
                     | Opcode::JsToNumeric | Opcode::Prim(..) | Opcode::JsGetProp(..)
-                    | Opcode::GetPropData(..) | Opcode::SetPropData(..) | Opcode::JsSetProp(..)
+                    | Opcode::GetPropData(..) | Opcode::GetBaseData(..) | Opcode::SetPropData(..) | Opcode::JsSetProp(..)
                     | Opcode::JsGetElem | Opcode::GetElemData | Opcode::IterStart | Opcode::IterStep | Opcode::SetElemData
                     | Opcode::TableNext(..)
                     | Opcode::JsSetElem(..) | Opcode::JsGetName(..) | Opcode::JsBoxThis
@@ -4447,7 +4450,7 @@ impl<'a> Lower<'a> {
                     self.terminate(Terminator::Br { target: t });
                     self.cur = ic;
                 }
-                if self.mm.atoms[name].chars() == "length".encode_utf16().collect::<Vec<u16>>().as_slice() {
+                if self.atom_is_length(name) {
                     // Not a slot: a string's or an array's own word.
                     let ic = self.body.add_block();
                     self.length_arms(inst, a[0], ic)?;
@@ -4463,6 +4466,16 @@ impl<'a> Lower<'a> {
                 } else {
                     self.get_ic(inst, name, a[0], way_base, cache)?;
                 }
+            }
+            Opcode::GetBaseData(name) => {
+                let cache = self.atoms.next_prop_cache();
+                let way_base = self.ic_addr(cache * INLINE_IC_STRIDE);
+                if self.atom_is_length(name) {
+                    let ic = self.body.add_block();
+                    self.length_arms(inst, a[0], ic)?;
+                    self.cur = ic;
+                }
+                self.get_ic_base(inst, name, a[0], way_base, cache)?;
             }
             Opcode::JsSetProp(name, strict) => self.set_ic(inst, name, a[0], a[1], strict)?,
             Opcode::SetPropData(name) => self.set_ic_pure(inst, name, a[0], a[1])?,
@@ -7782,31 +7795,32 @@ impl<'a> Lower<'a> {
     }
 
     /// The builtin getter that the runtime recorded for a receiver of this shape
-    /// (`BuiltinGetRow`), taking `ok`, else `other`.
+    /// (`BuiltinGetRow`), taking `ok`, else `other`. A row of a size doesn't apply if
+    /// `flag` is set, nor the reverse.
     fn builtin_getter_arm(&mut self, inst: mir::Inst, recv: Value, cache: u32, flag: bool, other: Block) -> R<()> {
         self.check_recv_object(inst, recv, other);
         let obj = self.un(Operator::I32WrapI64, recv, Type::I32);
         let row = self.ic_addr(cache * INLINE_IC_STRIDE + IC_TRANS_ROW_OFF);
         let shape = self.load_i32(obj, SHAPE_OFFSET);
-        let known = self.load_i32(row, 0);
+        let known = self.load_i32(row, if flag { BUILTIN_GET_FLAG_SHAPE } else { BUILTIN_GET_SIZE_SHAPE });
         let same = self.bin(Operator::I32Eq, shape, known, Type::I32);
         self.check(same, other);
-        let holder = self.load_i32(row, 4);
+        let holder = self.load_i32(row, BUILTIN_GET_HOLDER);
         let holder_shape = self.load_i32(holder, SHAPE_OFFSET);
-        let known = self.load_i32(row, 8);
+        let known = self.load_i32(row, BUILTIN_GET_HOLDER_SHAPE);
         let same = self.bin(Operator::I32Eq, holder_shape, known, Type::I32);
         self.check(same, other);
-        let offset = self.load_i32(row, 12);
+        let offset = self.load_i32(row, BUILTIN_GET_OFFSET);
         let at = self.bin(Operator::I32Add, obj, offset, Type::I32);
         let word = self.load_i32(at, 0);
-        let arg = self.load_i32(row, 16);
+        let arg = self.load_i32(row, BUILTIN_GET_ARG);
         let r = if flag {
             let bit = self.bin(Operator::I32And, word, arg, Type::I32);
             let zero = self.i32c(0);
             let set = self.bin(Operator::I32Ne, bit, zero, Type::I32);
             self.box_tagged(TAG_BOOLEAN, set)
         } else {
-            let check = self.load_i32(row, 20);
+            let check = self.load_i32(row, BUILTIN_GET_CHECK);
             let at = self.bin(Operator::I32Add, obj, check, Type::I32);
             let valid = self.load_i32(at, 0);
             self.check(valid, other);
@@ -7843,6 +7857,36 @@ impl<'a> Lower<'a> {
         let f = self.edge(inst, 1, &[])?;
         self.cond_br(fail, f, t);
         Ok(())
+    }
+
+    /// `getbase.data`'s inline cache: like `get_ic_pure`, but with only rows of data
+    /// properties, and another lookup of the runtime.
+    fn get_ic_base(&mut self, inst: mir::Inst, name: mir::entity::AtomId, base: Value, way_base: Value, cache: u32) -> R<()> {
+        let at = self.atom(name);
+        if !self.shares_code(Work::Read) {
+            let probe = self.body.add_block();
+            self.get_ic_ways(inst, base, way_base, cache * INLINE_IC_STRIDE, probe)?;
+            self.cur = probe;
+        }
+        let r = self.call(self.h.ic_get_poly, &[base, at, way_base], &[Type::I64]);
+        let tag = self.tag_of(r);
+        let miss = self.tag_is(tag, TAG_MAGIC as u32);
+        let slow = self.body.add_block();
+        let t = self.edge(inst, 0, &[r])?;
+        self.cond_br(miss, Self::to(slow), t);
+        self.cur = slow;
+        let c = self.i32c(cache);
+        let r = self.call1(self.h.get_base_prop_pure, &[self.cx, base, at, c], Type::I64);
+        let tag = self.tag_of(r);
+        let fail = self.tag_is(tag, TAG_MAGIC as u32);
+        let t = self.edge(inst, 0, &[r])?;
+        let f = self.edge(inst, 1, &[])?;
+        self.cond_br(fail, f, t);
+        Ok(())
+    }
+
+    fn atom_is_length(&self, name: mir::entity::AtomId) -> bool {
+        self.mm.atoms[name].chars().iter().copied().eq("length".encode_utf16())
     }
 
     /// A property store's inline cache: way 0 (an overwrite of the own slot
@@ -7897,7 +7941,7 @@ impl<'a> Lower<'a> {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let name = match self.f.insts[inst].op {
-            Opcode::GetPropData(n) | Opcode::SetPropData(n) => {
+            Opcode::GetPropData(n) | Opcode::GetBaseData(n) | Opcode::SetPropData(n) => {
                 format!(" {}", String::from_utf16_lossy(self.mm.atoms[n].chars()))
             }
             _ => String::new(),
@@ -11167,7 +11211,7 @@ impl<'a> Lower<'a> {
     /// of one name (joined at most `depth` times), or the self-hosted intrinsic.
     fn property_of(&self, v: mir::Value, depth: u32) -> Option<mir::entity::AtomId> {
         let read = |op: &Opcode| match *op {
-            Opcode::JsGetProp(k) | Opcode::GetPropData(k) | Opcode::LoadField(k) | Opcode::LoadSlot(k) => Some(k),
+            Opcode::JsGetProp(k) | Opcode::GetPropData(k) | Opcode::GetBaseData(k) | Opcode::LoadField(k) | Opcode::LoadSlot(k) => Some(k),
             Opcode::MethodLoad { atom, .. } => Some(atom),
             Opcode::PathLoad { names, .. } => names.into_iter().flatten().last(),
             Opcode::JsRt(crate::mir::ops::RtOp::Intrinsic(k)) => Some(k),

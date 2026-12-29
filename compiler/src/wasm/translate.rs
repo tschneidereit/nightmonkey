@@ -729,6 +729,9 @@ pub struct Helpers {
     /// the site's ways; a magic value where it would run code or throw.
     /// No GC, no JS.
     pub get_prop_pure: Func,
+    /// `night_runtime_get_base_prop_pure(cx, base i64, atomId, cacheIdx) -> i64` (leaf):
+    /// the same for `getbase.data`.
+    pub get_base_prop_pure: Func,
     /// `night_runtime_set_prop_pure(cx, top, recv i64, atomId, val i64,
     /// cacheIdx, flags) -> 1 stored | 2 stored, demoting a claim | 0 a set that
     /// would run code | 3 error`: MIR's `setprop.data` miss. May GC; runs
@@ -3902,6 +3905,7 @@ mod tests {
             returns: vec![Type::I64],
         });
         let get_prop_pure = stub_i64(&mut m, gpp_sig, "night_runtime_get_prop_pure");
+        let get_base_prop_pure = stub_i64(&mut m, gpp_sig, "night_runtime_get_base_prop_pure");
         let spp_sig = m.signatures.push(SignatureData {
             params: vec![Type::I32, Type::I32, Type::I64, Type::I32, Type::I64, Type::I32, Type::I32],
             returns: vec![Type::I32],
@@ -4292,6 +4296,7 @@ mod tests {
                 init_field,
                 elem_grow,
                 get_prop_pure,
+                get_base_prop_pure,
                 set_prop_pure,
                 to_primitive_pure,
                 get_elem_pure,

@@ -475,6 +475,7 @@ pub fn mnemonic(op: &Opcode) -> String {
         LoadSlot(_) => "load_slot".into(),
         StoreSlot(_) => "store_slot".into(),
         GetPropData(_) => "getprop.data".into(),
+        GetBaseData(_) => "getbase.data".into(),
         GetElemData => "getelem.data".into(),
         IterStart => "iter.start".into(),
         IterStep => "iter.step".into(),
@@ -570,6 +571,7 @@ fn immediates(m: &Module, op: &Opcode) -> Option<String> {
         | LoadSlot(a)
         | StoreSlot(a)
         | GetPropData(a)
+        | GetBaseData(a)
         | SetPropData(a)
         | StoreField(a)
         | InitField(a) => atom(Some(m), *a),

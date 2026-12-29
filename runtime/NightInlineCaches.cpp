@@ -544,6 +544,11 @@ bool NightPopulateGuardedChainPrim(JSContext* cx, JSObject* proto, jsid id,
                                   protoPtrs, protoShapes, slotEncOut);
 }
 
+bool NightLookupMayEndAt(JSContext* cx, NativeObject* obj, jsid id) {
+  return ClassMayResolveId(cx->names(), obj->getClass(), id, obj) ||
+         (obj->is<TypedArrayObject>() && ToTypedArrayIndex(id).isSome());
+}
+
 // Accessor-call cache populate: resolve `id` on the receiver's proto chain
 // to a SCRIPTED getter/setter, yielding the guard words the compiled
 // accessor arm needs (receiver shape word, holder pointer + shape word,
@@ -598,6 +603,9 @@ bool NightPrimeAccessor(JSContext* cx, JSObject* obj, jsid id, bool wantSetter,
       }
       out->getterSetter = uint32_t(reinterpret_cast<uintptr_t>(gs));
       return true;
+    }
+    if (NightLookupMayEndAt(cx, cur, id)) {
+      return false;
     }
     JSObject* proto = cur->staticPrototype();
     if (!proto || !proto->is<NativeObject>()) {

@@ -145,6 +145,7 @@ impl Maps {
             LoadSlot(a) => LoadSlot(self.atom(a)),
             StoreSlot(a) => StoreSlot(self.atom(a)),
             GetPropData(a) => GetPropData(self.atom(a)),
+            GetBaseData(a) => GetBaseData(self.atom(a)),
             SetPropData(a) => SetPropData(self.atom(a)),
             LitInit(a, k) => LitInit(self.atom(a), k),
             StoreField(a) => StoreField(self.atom(a)),

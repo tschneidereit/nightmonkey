@@ -423,6 +423,15 @@ pub(crate) const IC_TRANS_OLDSHAPE: u32 = 0;
 pub(crate) const IC_TRANS_NEWSHAPE: u32 = 4;
 pub(crate) const IC_TRANS_SLOTOFF: u32 = 8;
 pub(crate) const IC_TRANS_ABSSLOT: u32 = 12;
+/// A get site has a `BuiltinGetRow` (NightRuntime.cpp) in place of the add-transition
+/// row. The shape is in one of two words, by what the getter reads.
+pub(crate) const BUILTIN_GET_SIZE_SHAPE: u32 = 0;
+pub(crate) const BUILTIN_GET_HOLDER: u32 = 4;
+pub(crate) const BUILTIN_GET_HOLDER_SHAPE: u32 = 8;
+pub(crate) const BUILTIN_GET_OFFSET: u32 = 12;
+pub(crate) const BUILTIN_GET_ARG: u32 = 16;
+pub(crate) const BUILTIN_GET_CHECK: u32 = 20;
+pub(crate) const BUILTIN_GET_FLAG_SHAPE: u32 = 24;
 /// First proto row; row `n` is at `IC_TRANS_PROTO0 + 8 * n`, holding the
 /// proto pointer then the shape it was validated against.
 pub(crate) const IC_TRANS_PROTO0: u32 = 16;

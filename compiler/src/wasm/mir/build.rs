@@ -4095,11 +4095,15 @@ impl<'s, 'a> Run<'s, 'a> {
     /// the value; a lookup that would run code or throw exits here, before
     /// the op, for baseline to do it.
     fn data_get(&mut self, a: mir::entity::AtomId, x: mir::Value) -> mir::Value {
+        self.data_get_op(Opcode::GetPropData(a), x)
+    }
+
+    fn data_get_op(&mut self, op: Opcode, x: mir::Value) -> mir::Value {
         let ok = self.new_block();
         let r = self.f.add_param(ok, MType::VAL_TOP);
         let exit = self.exit_block(false);
         self.term(
-            Opcode::GetPropData(a),
+            op,
             vec![x],
             vec![
                 Edge {
@@ -8761,9 +8765,9 @@ impl<'s, 'a> Run<'s, 'a> {
                 let base = self.pop();
                 let recv = self.pop();
                 let (x, y) = (self.boxed(recv), self.boxed(base));
-                // Only a getter uses the receiver, and `data_get` exits for one.
+                // Only a getter uses the receiver, and a data read exits for one.
                 let r = if self.data_get_ok(a) {
-                    self.data_get(a, y)
+                    self.data_get_op(Opcode::GetBaseData(a), y)
                 } else if let Some(target) = self.accessor_site(pc, a, false) {
                     let op = Opcode::JsRt(RtOp::GetPropSuper(a));
                     self.accessor_call(a, None, target, recv, Some(y), vec![x], MType::VAL_TOP, op)

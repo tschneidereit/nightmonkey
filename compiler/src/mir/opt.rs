@@ -2780,7 +2780,7 @@ pub fn hoist_reads(m: &Module, f: &mut Func) -> usize {
             match d.op {
                 Opcode::Jump => {}
                 // A read by a private name needs the check of its scope.
-                Opcode::GetPropData(a) => {
+                Opcode::GetPropData(a) | Opcode::GetBaseData(a) => {
                     let checked = |leader| private.get(&p0).is_some_and(|c| c.contains(&leader));
                     if m.privates.get(&a).is_some_and(|p| !checked(p.leader)) {
                         return false;
@@ -2802,7 +2802,7 @@ pub fn hoist_reads(m: &Module, f: &mut Func) -> usize {
         for &e in cfg.rpo.iter().filter(|b| body.contains(b)) {
             let Some(t) = f.terminator(e) else { continue };
             let d = &f.insts[t];
-            let starts = matches!(d.op, Opcode::GetPropData(_))
+            let starts = matches!(d.op, Opcode::GetPropData(_) | Opcode::GetBaseData(_))
                 || hoistable_guard(&d.op) && !matches!(d.op, Opcode::CheckFuse(_) | Opcode::CheckBinding(..));
             if !starts || !movable(t) {
                 continue;

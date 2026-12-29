@@ -677,6 +677,10 @@ pub enum Opcode {
     /// name and nothing else (MIR-MEMORY.md §9: a property fallback's
     /// common case, which must not write `Unknown`).
     GetPropData(AtomId),
+    /// `getprop.data` on an object or null `base` for another receiver, as in
+    /// `super.name`: it fails for all getters, also for those of the engine, since
+    /// they get the receiver.
+    GetBaseData(AtomId),
     /// `recv.name = v` where the set runs no code: an overwrite of an own
     /// writable data property of a native object (or of an array's
     /// writable length), or an add to an
@@ -1017,6 +1021,7 @@ impl Opcode {
             | StoreTa
             | StrCharCodeAt
             | GetPropData(_)
+            | GetBaseData(_)
             | InitField(_) => OK_FAIL.to_vec(),
             JsAdd | JsBinop(_) | JsUnop(_) | JsCompare(_) | JsToNumeric | JsGetProp(_)
             | JsSetProp(..) | JsGetElem | JsSetElem(..) | JsBindGName(_)
@@ -1072,6 +1077,7 @@ impl Opcode {
                 | GuardUnbox(_)
                 | GuardTags(_)
                 | GetPropData(_)
+                | GetBaseData(_)
                 | JsToBool
                 | JsTypeof
                 | JsTypeofEq(_)
@@ -2059,7 +2065,7 @@ pub fn signature(op: &Opcode, args: &[Type], m: &Module) -> SigResult {
             val(&args[0], "js.tonumeric")?;
             Sig::output(Type::val(number_or_bigint))
         }
-        GetPropData(_) => {
+        GetPropData(_) | GetBaseData(_) => {
             arity(args, 1)?;
             val(&args[0], "getprop.data receiver")?;
             Sig::output(Type::VAL_TOP)
@@ -2850,7 +2856,7 @@ pub fn effects(op: &Opcode, args: &[Type], m: &Module) -> Effects {
             fx.writes = vec![field_region(recv, *name)];
             fx.flags = FlagsEffect::Bits(FlagBits::MUT_THIS.union(FlagBits::MUT_OTHER));
         }
-        GetPropData(name) => fx.reads = prop_regions(*name, m),
+        GetPropData(name) | GetBaseData(name) => fx.reads = prop_regions(*name, m),
         // A field (never the global's), or an array's length (which may
         // drop elements): an add may grow the slots; a demotion takes the
         // dirty edge.
@@ -2984,7 +2990,7 @@ pub fn op_atoms(op: &Opcode) -> Vec<AtomId> {
     use Opcode::*;
     match *op {
         ConstStr(a) | JsGetProp(a) | JsSetProp(a, _) | JsGetName(a) | JsBindGName(a) | JsSetName(a, _)
-        | LoadField(a) | LoadSlot(a) | StoreSlot(a) | GetPropData(a) | SetPropData(a) | LitInit(a, _)
+        | LoadField(a) | LoadSlot(a) | StoreSlot(a) | GetPropData(a) | GetBaseData(a) | SetPropData(a) | LitInit(a, _)
         | StoreField(a) | InitField(a) | AccessorProbe(a, _) | MethodLoad { atom: a, .. } | PrivateKey(a)
         | PrivateHas(a, _) => vec![a],
         PathLoad { names, .. } => names.into_iter().flatten().collect(),

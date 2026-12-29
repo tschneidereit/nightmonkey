@@ -404,6 +404,11 @@ uint32_t night_runtime_elem_grow(JSContext* cx, uint32_t top, uint64_t recv,
 NIGHT_RUNTIME_EXPORT(night_runtime_get_prop_pure)
 uint64_t night_runtime_get_prop_pure(JSContext* cx, uint64_t recv,
                                      uint32_t atomId, uint32_t cacheIdx);
+// MIR's `getbase.data` miss (leaf): the same for a lookup on `base`, an object or
+// null, for another receiver. A magic value also for the engine's getters.
+NIGHT_RUNTIME_EXPORT(night_runtime_get_base_prop_pure)
+uint64_t night_runtime_get_base_prop_pure(JSContext* cx, uint64_t base,
+                                          uint32_t atomId, uint32_t cacheIdx);
 // MIR's `setprop.data` miss: `recv.atomId = val` where the set runs no
 // code (an own writable data property of a native object, or an add with
 // no setter, read-only property or hook on the chain; never the global or

@@ -412,7 +412,11 @@ fn apply(m: &Module, f: &mut Func, nb: Block, t: Inst, p: Plan) -> Inst {
                 f.insts[i].succs = vec![Edge { block: to, args: vec![] }];
             }
             Act::Undef(k) => f.insts[i].args[k] = undef,
-            Act::FromProto => f.insts[i].args[0] = d.args[1],
+            Act::FromProto => {
+                let Opcode::GetPropData(name) = f.insts[i].op else { unreachable!() };
+                f.insts[i].op = Opcode::GetBaseData(name);
+                f.insts[i].args[0] = d.args[1];
+            }
         }
     }
     // The object, made at its stamp.

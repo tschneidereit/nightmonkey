@@ -320,7 +320,8 @@ in the layout's order. Then:
   is not observable because the region only read memory and allocated.
   `new_this` has a `fail` edge for this purpose and never takes it.
 - A `getprop.data` on the object, of a name that its layout lacks (the
-  `initialize` of a forwarding wrapper), reads from the prototype.
+  `initialize` of a forwarding wrapper), reads from the prototype
+  (`getbase.data`).
 - If an edge leaves the region for a path that is not an exit (a
   constructor that returns early), the object is left as it is.
 
@@ -390,6 +391,7 @@ baseline: running user code is baseline's.
 | op | does | `fail` | effects (clean edge) |
 |---|---|---|---|
 | `getprop.data` | own or prototype data property, absence, pure builtin sizes and flags | getter, proxy, resolve hook, null/undefined | reads `Field{name}` of any class, `Global` of that name, for `length`/`byteLength` the array and typed-array lengths |
+| `getbase.data` | `getprop.data` on an object for another receiver: `super.name`, and a read of a new object that is moved to its prototype (§6) | as `getprop.data`, and all getters of the engine | as `getprop.data` |
 | `setprop.data` | overwrite of a writable data property, add with nothing on the chain, writable array length | setter, read-only, non-extensible, the global, an object Watchtower watches | writes `Field{name}` of any class; for `length`, lengths and elements |
 | `getelem.data` | elements (dense, typed arrays, arguments, string chars), names by primitive keys, absence | getter, proxy, resolve hook, object key, null/undefined | reads anything, writes nothing |
 | `setelem.data` | with an int32 key: element overwrite, append, sparse add, a number to a typed array | setter or read-only element, frozen, non-extensible, arguments, a value needing conversion | writes elements, array lengths, typed-array data |

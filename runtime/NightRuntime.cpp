@@ -2307,28 +2307,25 @@ bool night_runtime_install_env(JSContext* cx,
     js::night::NightData(cx).canFillKeyAtoms = true;
   }
 
-  // Capture the defineProperty family for the binding-fuse intercept in
-  // night_runtime_call.
+  // Capture the defineProperty family for the checks in night_runtime_call. A
+  // function that the program put in place of one could store anything.
   {
-    JS::RootedValue objCtor(cx), reflect(cx), dp(cx), dps(cx), rdp(cx);
-    JS::RootedObject globalObj(cx, JS::CurrentGlobalOrNull(cx));
-    if (globalObj && JS_GetProperty(cx, globalObj, "Object", &objCtor) &&
-        objCtor.isObject()) {
-      JS::RootedObject octor(cx, &objCtor.toObject());
-      if (JS_GetProperty(cx, octor, "defineProperty", &dp) && dp.isObject()) {
-        RtFns(cx).defineProperty = new JS::PersistentRootedValue(cx, dp);
+    JS::RootedObject holder(cx);
+    JS::RootedValue v(cx);
+    if (JS_GetClassObject(cx, JSProto_Object, &holder) && holder) {
+      if (GetPristineBuiltin(cx, JSProto_Object, true, holder, "defineProperty",
+                             &v)) {
+        RtFns(cx).defineProperty = new JS::PersistentRootedValue(cx, v);
       }
-      if (JS_GetProperty(cx, octor, "defineProperties", &dps) &&
-          dps.isObject()) {
-        RtFns(cx).defineProperties = new JS::PersistentRootedValue(cx, dps);
+      if (GetPristineBuiltin(cx, JSProto_Object, true, holder,
+                             "defineProperties", &v)) {
+        RtFns(cx).defineProperties = new JS::PersistentRootedValue(cx, v);
       }
     }
-    if (globalObj && JS_GetProperty(cx, globalObj, "Reflect", &reflect) &&
-        reflect.isObject()) {
-      JS::RootedObject robj(cx, &reflect.toObject());
-      if (JS_GetProperty(cx, robj, "defineProperty", &rdp) && rdp.isObject()) {
-        RtFns(cx).reflectDefineProperty = new JS::PersistentRootedValue(cx, rdp);
-      }
+    if (JS_GetClassObject(cx, JSProto_Reflect, &holder) && holder &&
+        GetPristineBuiltin(cx, JSProto_Reflect, true, holder, "defineProperty",
+                           &v)) {
+      RtFns(cx).reflectDefineProperty = new JS::PersistentRootedValue(cx, v);
     }
     if (JS_IsExceptionPending(cx)) {
       JS_ClearPendingException(cx);
@@ -2803,6 +2800,9 @@ static bool PristineGetterIs(JSObject* obj, JS::HandleId id,
              f->jitInfo()->type() == JSJitInfo::InlinableNative &&
              f->jitInfo()->inlinableNative == want;
     }
+    if (js::night::NightLookupMayEndAt(CurrentNightContext(), nh, id)) {
+      return false;
+    }
     if (!holder->hasStaticPrototype()) {
       return false;
     }
@@ -2818,16 +2818,27 @@ static bool PristineGetterIs(JSObject* obj, JS::HandleId id,
 // shape, and what to do with the word. Compiled get sites of such names replay it
 // from the place of the add-transition row, which only set sites use. Zeroed with
 // the inline caches. The low word of the receiver's slot at `offset` is a size, to
-// be shifted by `arg`, or flags, of which `arg` is one. The getter's value may
-// differ, and the row doesn't apply, if the word at `check` is 0.
+// be shifted by `arg`, or flags, of which `arg` is one. The shape is in `sizeShape`
+// or `flagShape` accordingly, and the other one is 0: compiled code expects a size
+// or a flag by the property's name, but a program can give a getter any name. The
+// getter's value may differ, and the row doesn't apply, if the word at `check` is 0.
 struct BuiltinGetRow {
-  uint32_t shape;
+  uint32_t sizeShape;
   uint32_t holder;
   uint32_t holderShape;
   uint32_t offset;
   uint32_t arg;
   uint32_t check;
+  uint32_t flagShape;
 };
+// The offsets that `builtin_getter_arm` in lower.rs has (`BUILTIN_GET_*` in abi.rs).
+static_assert(offsetof(BuiltinGetRow, sizeShape) == 0 &&
+              offsetof(BuiltinGetRow, holder) == 4 &&
+              offsetof(BuiltinGetRow, holderShape) == 8 &&
+              offsetof(BuiltinGetRow, offset) == 12 &&
+              offsetof(BuiltinGetRow, arg) == 16 &&
+              offsetof(BuiltinGetRow, check) == 20 &&
+              offsetof(BuiltinGetRow, flagShape) == 24);
 
 // The accessor property `id` of `obj`, a function of the engine that is known to
 // JIT code, and the object that has it, if a change of what the lookup finds
@@ -2838,6 +2849,9 @@ static mozilla::Maybe<js::jit::InlinableNative> FindBuiltinGetter(
   js::NativeObject* nobj = obj;
   mozilla::Maybe<js::PropertyInfo> prop;
   while ((prop = nobj->lookupPure(id)).isNothing()) {
+    if (js::night::NightLookupMayEndAt(CurrentNightContext(), nobj, id)) {
+      return mozilla::Nothing();
+    }
     JSObject* proto =
         nobj->hasStaticPrototype() ? nobj->staticPrototype() : nullptr;
     if (!proto || !proto->is<js::NativeObject>() ||
@@ -2912,13 +2926,9 @@ static bool BuiltinGetterRead(JSContext* cx, JS::Value v, JS::HandleId id,
   if (native.isNothing()) {
     return false;
   }
-  BuiltinGetRow row{js::night::NightObjectShape(obj),
-                    uint32_t(reinterpret_cast<uintptr_t>(holder)),
-                    js::night::NightObjectShape(holder),
-                    0,
-                    0,
-                    // The shape, which is never 0.
-                    0};
+  // At offset 0 is the shape, which is never 0.
+  BuiltinGetRow row{.holder = uint32_t(reinterpret_cast<uintptr_t>(holder)),
+                    .holderShape = js::night::NightObjectShape(holder)};
   if (isRegExp) {
     row.arg = RegExpFlagOf(*native);
     row.offset = js::RegExpObject::offsetOfFlags();
@@ -2966,11 +2976,10 @@ static bool BuiltinGetterRead(JSContext* cx, JS::Value v, JS::HandleId id,
   if (cacheIdx != kNoCacheIdx) {
     static_assert(sizeof(BuiltinGetRow) <= js::night::Night_inlineIcTransBytes);
     auto* site = reinterpret_cast<BuiltinGetRow*>(InlineTransRow(cx, cacheIdx));
-    // The shape arms the row.
-    site->shape = 0;
-    row.shape = 0;
+    // The shape arms the row for an arm of its kind.
     *site = row;
-    site->shape = js::night::NightObjectShape(obj);
+    (isRegExp ? site->flagShape : site->sizeShape) =
+        js::night::NightObjectShape(obj);
   }
   return true;
 }
@@ -3117,6 +3126,31 @@ static bool PopulatePrimGetCaches(JSContext* cx, JSObject* proto,
   return true;
 }
 
+// Reads data property `id` of `obj`, or returns a magic value if the lookup may run
+// code or finds a getter. Leaf.
+static uint64_t PureDataRead(JSContext* cx, JSObject* obj, JS::HandleId id,
+                             uint32_t atomId, uint32_t cacheIdx) {
+  JS::Value out;
+  if (!TryLeafGetProbesV(obj, atomId, cacheIdx, &out)) {
+    if (!js::GetPropertyPure(cx, obj, id, &out)) {
+      return JS::MagicValue(JS_GENERIC_MAGIC).asRawBits();
+    }
+    PopulateGetCaches(cx, obj, id, atomId, cacheIdx);
+  }
+  return out.asRawBits();
+}
+
+uint64_t night_runtime_get_base_prop_pure(JSContext* cx, uint64_t base,
+                                          uint32_t atomId, uint32_t cacheIdx) {
+  JS::AutoCheckCannotGC nogc;
+  JS::HandleId id = AtomIdChecked(cx, atomId);
+  JS::Value bv = JS::Value::fromRawBits(base);
+  if ((!id.isAtom() && !id.isPrivateName()) || !bv.isObject()) {
+    return JS::MagicValue(JS_GENERIC_MAGIC).asRawBits();
+  }
+  return PureDataRead(cx, &bv.toObject(), id, atomId, cacheIdx);
+}
+
 uint64_t night_runtime_get_prop_pure(JSContext* cx, uint64_t recv,
                                      uint32_t atomId, uint32_t cacheIdx) {
   JS::AutoCheckCannotGC nogc;
@@ -3132,15 +3166,7 @@ uint64_t night_runtime_get_prop_pure(JSContext* cx, uint64_t recv,
     return out.asRawBits();
   }
   if (rv.isObject()) {
-    JSObject* obj = &rv.toObject();
-    if (TryLeafGetProbesV(obj, atomId, cacheIdx, &out)) {
-      return out.asRawBits();
-    }
-    if (!js::GetPropertyPure(cx, obj, id, &out)) {
-      return fail;
-    }
-    PopulateGetCaches(cx, obj, id, atomId, cacheIdx);
-    return out.asRawBits();
+    return PureDataRead(cx, &rv.toObject(), id, atomId, cacheIdx);
   }
   // A primitive's own properties are its length and indices (a string
   // wrapper's), which the arms above and the atom check rule out: the
@@ -4284,7 +4310,7 @@ int32_t night_runtime_method_arm(uint64_t recvBits, uint32_t cellAddr,
       return 0;
     }
     js::NativeObject* n = &o->as<js::NativeObject>();
-    if (js::ClassMayResolveId(cx->names(), n->getClass(), id, n)) {
+    if (js::night::NightLookupMayEndAt(cx, n, id)) {
       return 0;
     }
     prop = n->lookupPure(id);

@@ -33,6 +33,7 @@ fn vn_read(op: &Opcode) -> bool {
         Opcode::LoadSlot(_)
             | Opcode::LoadField(_)
             | Opcode::GetPropData(_)
+            | Opcode::GetBaseData(_)
             | Opcode::LoadElem
             | Opcode::LengthArray
             | Opcode::LengthTa

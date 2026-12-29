@@ -21,6 +21,7 @@
 #  include "js/TypeDecls.h"
 
 namespace js {
+class NativeObject;
 namespace night {
 
 // The slot coordinate every cache row hands compiled code: the slot's BYTE
@@ -99,6 +100,11 @@ bool NightPopulateGuardedChainPrim(JSContext* cx, JSObject* proto, jsid id,
                                    uint32_t maxHops, uint32_t* nHopsOut,
                                    uint32_t* protoPtrs, uint32_t* protoShapes,
                                    uint32_t* slotEncOut);
+// Whether a lookup of `id` can end at `obj` although its shape has no such property:
+// a class can define a property when it is looked up, such as the `prototype` of a
+// function, and a typed array never passes a name such as `Infinity` on to its
+// prototype. A cache that checks shapes can't go past such an object. Leaf.
+bool NightLookupMayEndAt(JSContext* cx, NativeObject* obj, jsid id);
 // What the compiled accessor arm needs to call the scripted getter or setter that a
 // receiver of shape `recvShape` has, and to check that it still has it.
 struct NightAccessor {
