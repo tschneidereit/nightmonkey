@@ -21,6 +21,8 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 pub mod baseline;
+mod coalesce;
+mod compact;
 pub mod encode;
 pub mod mir;
 pub mod tier;
@@ -55,6 +57,7 @@ pub use mir::helpers::{
 };
 pub mod inprocess;
 mod reducible;
+mod simplify;
 pub mod regex;
 pub mod translate;
 pub mod viz;

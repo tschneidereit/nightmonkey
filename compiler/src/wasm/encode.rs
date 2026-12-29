@@ -8,14 +8,16 @@
 use rustc_hash::FxHashMap as HashMap;
 use waffle::wasmparser::{BinaryReader, FunctionBody as BodyReader, Operator as Op};
 use waffle::entity::EntityRef;
+use super::compact::{compact, Calls};
+use super::simplify::simplify;
 use waffle::{Func, FuncDecl, FunctionBody, Module, Operator, Value, ValueDef};
 
 /// An immediate to patch: the bytes `start..end`, for the constant or call
 /// `value` of the IR.
-struct Site {
-    start: usize,
-    end: usize,
-    value: Value,
+pub(super) struct Site {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) value: Value,
 }
 
 /// An encoded body, with its patchable immediates in order.
@@ -37,6 +39,8 @@ const CALL_BASE: u32 = 0x0800_0000;
 /// Encode `body`. The `patched` values are its `i32.const`s and calls whose
 /// immediates can be set later. Until then they keep the ones they have.
 pub fn encode(mut body: FunctionBody, patched: &[Value]) -> Result<EncodedBody, String> {
+    simplify(&mut body, patched);
+    let params = body.blocks[body.entry].params.len() as u32;
     let mut imms: HashMap<Value, Imm> = HashMap::default();
     let mut order: Vec<Value> = vec![];
     for &v in patched {
@@ -70,6 +74,19 @@ pub fn encode(mut body: FunctionBody, patched: &[Value]) -> Result<EncodedBody, 
             _ => unreachable!(),
         }
     }
+    let mut calls = Calls::default();
+    for def in body.values.values() {
+        let ValueDef::Operator(op, args, tys) = def else { continue };
+        match op {
+            Operator::Call { function_index } => {
+                calls.functions.insert(function_index.index() as u32, (args.len() as u32, tys.len() as u32));
+            }
+            Operator::CallIndirect { sig_index, .. } => {
+                calls.signatures.insert(sig_index.index() as u32, (args.len() as u32, tys.len() as u32));
+            }
+            _ => {}
+        }
+    }
     let bytes = body.compile().map_err(|e| format!("encoding a body: {e}"))?.into_raw_body();
     let mut sites = vec![];
     let mut ops = BodyReader::new(BinaryReader::new(&bytes, 0)).get_operators_reader().map_err(|e| e.to_string())?;
@@ -84,7 +101,8 @@ pub fn encode(mut body: FunctionBody, patched: &[Value]) -> Result<EncodedBody, 
             sites.push(Site { start: at + 1, end: ops.original_position(), value: order[i as usize] });
         }
     }
-    Ok(EncodedBody { bytes, sites, imms })
+    let compacted = compact(&bytes, params, &calls, &mut sites);
+    Ok(EncodedBody { bytes: compacted.unwrap_or(bytes), sites, imms })
 }
 
 impl EncodedBody {
@@ -105,7 +123,7 @@ impl EncodedBody {
     }
 }
 
-fn leb128(out: &mut Vec<u8>, mut v: u32) {
+pub(super) fn leb128(out: &mut Vec<u8>, mut v: u32) {
     while v >= 0x80 {
         out.push(v as u8 | 0x80);
         v >>= 7;
@@ -204,8 +222,8 @@ mod tests {
         let (mut m, sig) = module();
         m.funcs.push(FuncDecl::Compiled(sig, "f".into(), vec![]));
         encoded.finish(&mut m);
-        let (want, ..) = build([64, 0x8000_0000, 0x4000_0000, 7], [1, 20_000]);
+        let (want, vs, cs) = build([64, 0x8000_0000, 0x4000_0000, 7], [1, 20_000]);
         let FuncDecl::Compiled(_, _, got) = &m.funcs[f] else { unreachable!() };
-        assert_eq!(*got, want.compile().unwrap().into_raw_body());
+        assert_eq!(*got, encode(want, &[vs[0], vs[1], vs[3], cs[0], cs[1]]).unwrap().into_code());
     }
 }
