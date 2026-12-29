@@ -464,6 +464,8 @@ pub fn mnemonic(op: &Opcode) -> String {
             RtOp::SetName(_, false) => "js.rt.setname",
             RtOp::SetName(_, true) => "js.rt.setname.strict",
             RtOp::ToString => "js.rt.tostring",
+            RtOp::ToInteger => "js.rt.tointeger",
+            RtOp::Substring => "js.rt.substring",
             RtOp::Symbol(_) => "js.rt.symbol",
             RtOp::BuiltinObject(_) => "js.rt.builtinobject",
         }

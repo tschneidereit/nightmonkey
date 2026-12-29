@@ -138,6 +138,9 @@ pub struct Helpers {
     pub shared_new_object: Func,
     pub shared_new_array: Func,
     pub shared_new_lambda: Func,
+    /// In-module `night_push_block_env`, `night_freshen_block_env` and
+    /// `night_recreate_block_env` (`mir::outline::build_block_env`).
+    pub shared_block_env: [Func; 3],
     pub lit_init: Func,
     /// In-module `night_elem_mega_get(objptr, keyBoxed) -> boxed` (magic
     /// bits = miss): by-value string-keyed element read through the mega-get
@@ -223,6 +226,10 @@ pub struct Helpers {
     /// `night_runtime_tostring(cx, top, v i64) -> ok`: `JSOp::ToString` (template-literal
     /// coercion); writes `ToString(v)` to the out-slot. May GC/throw.
     pub tostring: Func,
+    /// `night_runtime_tointeger(cx, top, v i64) -> ok`: ToIntegerOrInfinity.
+    pub tointeger: Func,
+    /// `night_runtime_substring(cx, top, str i64, from i64, length i64) -> ok`.
+    pub substring: Func,
     /// `night_runtime_pow(cx, top, a i64, b i64) -> ok`: `JSOp::Pow` (`**`); generic
     /// numeric/bigint exponentiation to the out-slot. May GC/throw.
     pub pow: Func,
@@ -292,17 +299,17 @@ pub struct Helpers {
     /// `night_runtime_throw_set_const(cx, top, script i32, pc i32)`: `JSOp::ThrowSetConst`
     /// -- unconditionally throws the const-reassignment TypeError.
     pub throw_set_const: Func,
-    /// `night_runtime_push_lexical_env(cx, top, env i64, script i32, pc i32) -> ok`:
+    /// `night_runtime_push_lexical_env(cx, top, env i64, script i32, pc i32, cell i32) -> ok`:
     /// `JSOp::PushLexicalEnv` -- creates a block lexical env for the scope at
     /// `pc` over `env`, writing the new env to the out-slot.
     pub push_lexical_env: Func,
     /// `night_runtime_push_class_body_env(cx, top, env i64, script i32, pc i32) -> ok`:
     /// `JSOp::PushClassBodyEnv` -- like `push_lexical_env` but a class-body env.
     pub push_class_body_env: Func,
-    /// `night_runtime_freshen_lexical_env(cx, top, env i64) -> ok`:
+    /// `night_runtime_freshen_lexical_env(cx, top, env i64, cell i32) -> ok`:
     /// `JSOp::FreshenLexicalEnv` -- clones the current block lexical env.
     pub freshen_lexical_env: Func,
-    /// `night_runtime_recreate_lexical_env(cx, top, env i64) -> ok`:
+    /// `night_runtime_recreate_lexical_env(cx, top, env i64, cell i32) -> ok`:
     /// `JSOp::RecreateLexicalEnv` -- recreates the current block lexical env.
     pub recreate_lexical_env: Func,
     /// `night_runtime_init_glexical(cx, top, val i64, script i32, pc i32) -> ok`:
@@ -3348,6 +3355,12 @@ mod tests {
         let set_elem_super = stub(&mut m, ses_sig, true, "night_runtime_set_elem_super");
         // tostring: (cx, top, v i64) -> ok (= tonum_sig shape).
         let tostring = stub(&mut m, tonum_sig, true, "night_runtime_tostring");
+        let tointeger = stub(&mut m, tonum_sig, true, "night_runtime_tointeger");
+        let substring_sig = m.signatures.push(SignatureData {
+            params: vec![Type::I32, Type::I32, Type::I64, Type::I64, Type::I64],
+            returns: vec![Type::I32],
+        });
+        let substring = stub(&mut m, substring_sig, true, "night_runtime_substring");
         // pow: (cx, top, a i64, b i64) -> ok (= gete_sig shape).
         let pow = stub(&mut m, gete_sig, true, "night_runtime_pow");
         // check_obj_coercible / check_this: (cx, top, v i64) -> ok (= tonum_sig).
@@ -3463,17 +3476,21 @@ mod tests {
             returns: vec![],
         });
         let throw_set_const = stub(&mut m, tsc_sig, false, "night_runtime_throw_set_const");
-        // push_lexical_env / push_class_body_env: (cx, top, env i64, script i32,
-        // pc i32) -> ok (= delp_sig shape).
-        let push_lexical_env = stub(&mut m, delp_sig, true, "night_runtime_push_lexical_env");
+        // push_lexical_env: (cx, top, env i64, script i32, pc i32, cell i32) -> ok.
+        // push_class_body_env: the same without the cell (= delp_sig shape).
+        let push_lexical_env_sig = m.signatures.push(SignatureData {
+            params: vec![Type::I32, Type::I32, Type::I64, Type::I32, Type::I32, Type::I32],
+            returns: vec![Type::I32],
+        });
+        let push_lexical_env = stub(&mut m, push_lexical_env_sig, true, "night_runtime_push_lexical_env");
         let push_class_body_env = stub(&mut m, delp_sig, true, "night_runtime_push_class_body_env");
-        // freshen_lexical_env / recreate_lexical_env: (cx, top, env i64) -> ok
-        // (= tonum_sig shape).
+        // freshen_lexical_env / recreate_lexical_env: (cx, top, env i64, cell i32)
+        // -> ok (= check_is_obj_sig shape).
         let freshen_lexical_env =
-            stub(&mut m, tonum_sig, true, "night_runtime_freshen_lexical_env");
+            stub(&mut m, check_is_obj_sig, true, "night_runtime_freshen_lexical_env");
         let recreate_lexical_env = stub(
             &mut m,
-            tonum_sig,
+            check_is_obj_sig,
             true,
             "night_runtime_recreate_lexical_env",
         );
@@ -4095,6 +4112,7 @@ mod tests {
                 shared_new_object: ic_set_cold,
                 shared_new_array: ic_set_cold,
                 shared_new_lambda: ic_set_cold,
+                shared_block_env: [ic_set_cold; 3],
                 lit_init: ic_set_cold,
                 elem_mega_get,
                 elem_mega_set_probe,
@@ -4160,6 +4178,8 @@ mod tests {
                 set_prop_super,
                 set_elem_super,
                 tostring,
+                tointeger,
+                substring,
                 pow,
                 check_obj_coercible,
                 check_class_heritage,

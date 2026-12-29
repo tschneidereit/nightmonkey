@@ -830,8 +830,9 @@ number of copies can be exponential in the number of loops.
   analysis may have seen a map or a set (`coll_callback_sites`). The
   script guard covers a wrong prediction. In self-hosted code,
   `intrinsic_call` folds `ToObject`, `ToLength` and `IsCallable` for the
-  usual operands, and calls native intrinsics without classifying them
-  (`call.intrinsic`).
+  usual operands, makes `ToInteger`, `SubstringKernel` and `Math.min` and
+  `Math.max` of numbers separate operations, and calls native intrinsics
+  without classifying them (`call.intrinsic`).
 - **Elements read early.** `if (k in O)` before a read of `O[k]` loads the
   element (`in_elem`), and the read uses it (`elem_or_get`). In
   `Map.prototype.forEach`, `table.next` returns the key and value of an
@@ -1097,7 +1098,8 @@ the helper. Those whose correctness rests on an invariant:
   `night_new_object`, `night_new_array` and `night_new_lambda`, which allocate from the
   site's cell or call the runtime. They may collect, so the site roots what is live first
   and reloads it afterwards. A literal's properties are defined by `night_lit_init`, which
-  doesn't collect. After a miss, the site calls the runtime. Constructors of hot scripts
+  doesn't collect. After a miss, the site calls the runtime. The environments of blocks and
+  loop iterations always come from such functions (`build_block_env`). Constructors of hot scripts
   (`policy::Heat::Loop`) allocate inline, and so do all constructors for their `this`.
 - *Stores* run the incremental pre-barrier and generational
   post-barrier inline and call the runtime only when they fire. The

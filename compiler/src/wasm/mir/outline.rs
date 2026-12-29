@@ -11,6 +11,7 @@ use crate::region_shape::{
 use crate::source::HostAddrs;
 use crate::wasm::baseline::layout::SiteWord;
 use crate::wasm::translate::*;
+use crate::wasm::translate::FIXED_SLOTS_BASE;
 use waffle::{Block, BlockTarget, Func, Module, Operator, Terminator, Type, Value};
 
 /// The words of a property's store descriptor (`store_desc`), before its types and adds.
@@ -618,6 +619,16 @@ impl RawEmit {
         pos
     }
 
+    fn ld64(&mut self, addr: Value, offset: u32) -> Value {
+        let memory = self.marg(3, offset);
+        self.load(Operator::I64Load { memory }, addr, Type::I64)
+    }
+
+    fn st64(&mut self, addr: Value, offset: u32, value: Value) {
+        let memory = self.marg(3, offset);
+        self.store(Operator::I64Store { memory }, addr, value);
+    }
+
     fn return_object(&mut self, obj: Value) {
         let payload = self.un(Operator::I64ExtendI32U, obj, Type::I64);
         let tag = self.i64c(TAG_OBJECT << 32);
@@ -758,6 +769,94 @@ pub fn build_new_lambda(m: &mut Module, h: &Helpers, host: Option<HostAddrs>) ->
     e.cur = fail;
     e.return_slow(h.lambda, &params);
     m.funcs.push(waffle::FuncDecl::Body(sig, "night_new_lambda".to_string(), emit.body))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum BlockEnv {
+    Push,
+    Freshen,
+    Recreate,
+}
+
+/// `night_push_block_env(cx, top, env, script, pc, cell) -> obj`,
+/// `night_freshen_block_env(cx, top, env, cell) -> obj` and
+/// `night_recreate_block_env(cx, top, env, cell) -> obj`: the environment of a block
+/// around `env`, or in place of it with its bindings copied or uninitialized. The
+/// functions allocate it from the site's cell (`NightBlockEnvCell`), or call the runtime
+/// if they can't. Like `night_new_object`, they may collect and return 0 for an exception.
+pub fn build_block_env(m: &mut Module, h: &Helpers, host: Option<HostAddrs>, kind: BlockEnv) -> Func {
+    let reserved = crate::region_shape::BLOCK_ENV_RESERVED_SLOTS;
+    let mut types = vec![Type::I32, Type::I32, Type::I64, Type::I32];
+    if kind == BlockEnv::Push {
+        types.extend([Type::I32; 2]);
+    }
+    let sig = m.signatures.push(waffle::SignatureData { params: types.clone(), returns: vec![Type::I64] });
+    let mut emit = RawEmit::new(m, sig, h.mem);
+    let e = &mut emit;
+    let params: Vec<Value> = (0..types.len()).map(|i| e.param(i)).collect();
+    let (env, cell) = (params[2], params[types.len() - 1]);
+    let fail = e.body.add_block();
+    let span = e.ld32(cell, ENV_CELL_ARMED);
+    e.check(span, fail);
+    let generation = e.ld32(cell, ENV_CELL_GEN);
+    let live = e.i32c(h.prop_ic_gen_base);
+    let live = e.ld32(live, 0);
+    let same = e.eq(generation, live);
+    e.check(same, fail);
+    let shape = e.ld32(cell, 0);
+    let old = e.un(Operator::I32WrapI64, env, Type::I32);
+    if kind != BlockEnv::Push {
+        let old_shape = e.ld32(old, SHAPE_OFFSET);
+        let same = e.eq(old_shape, shape);
+        e.check(same, fail);
+    }
+    let total = e.ld32(cell, 4);
+    let pos = e.nursery_bump(h, host, total, fail);
+    let header = e.ld32(cell, 16);
+    e.st32(pos, 0, header);
+    let obj = e.add_k(pos, NURSERY_HEADER_BYTES);
+    e.st32(obj, SHAPE_OFFSET, shape);
+    for (from, to) in [(ENV_CELL_CLASS_WORD, OBJ_CLASS_IDX_OFFSET), (8, NATIVE_SLOTS_OFFSET), (12, OBJ_ELEMENTS_OFFSET)] {
+        let word = e.ld32(cell, from);
+        e.st32(obj, to, word);
+    }
+    let slot = |i: u32| FIXED_SLOTS_BASE + 8 * i;
+    let enclosing = if kind == BlockEnv::Push { env } else { e.ld64(old, slot(0)) };
+    e.st64(obj, slot(0), enclosing);
+    for i in 1..reserved {
+        let value = e.ld64(cell, BLOCK_ENV_CELL_RESERVED + 8 * (i - 1));
+        e.st64(obj, slot(i), value);
+    }
+    let (head, copy, done) = (e.body.add_block(), e.body.add_block(), e.body.add_block());
+    let k = e.body.add_blockparam(head, Type::I32);
+    let first = e.i32c(reserved);
+    e.br(head, vec![first]);
+    e.cur = head;
+    let more = e.bin(Operator::I32LtU, k, span, Type::I32);
+    e.condbr(more, copy, done);
+    e.cur = copy;
+    let three = e.i32c(3);
+    let off = e.bin(Operator::I32Shl, k, three, Type::I32);
+    let value = if kind == BlockEnv::Freshen {
+        let from = e.bin(Operator::I32Add, old, off, Type::I32);
+        e.ld64(from, FIXED_SLOTS_BASE)
+    } else {
+        e.i64c((TAG_MAGIC << 32) | MAGIC_UNINITIALIZED_LEXICAL)
+    };
+    let to = e.bin(Operator::I32Add, obj, off, Type::I32);
+    e.st64(to, FIXED_SLOTS_BASE, value);
+    let next = e.add_k(k, 1);
+    e.br(head, vec![next]);
+    e.cur = done;
+    e.return_object(obj);
+    e.cur = fail;
+    let (name, slow) = match kind {
+        BlockEnv::Push => ("night_push_block_env", h.push_lexical_env),
+        BlockEnv::Freshen => ("night_freshen_block_env", h.freshen_lexical_env),
+        BlockEnv::Recreate => ("night_recreate_block_env", h.recreate_lexical_env),
+    };
+    e.return_slow(slow, &params);
+    m.funcs.push(waffle::FuncDecl::Body(sig, name.to_string(), emit.body))
 }
 
 /// `night_lit_init(obj, val, row) -> miss`: the definition of a property of the literal

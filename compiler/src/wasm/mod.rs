@@ -916,6 +916,7 @@ pub fn resolve_helpers(
         shared_new_object: waffle::entity::EntityRef::invalid(),
         shared_new_array: waffle::entity::EntityRef::invalid(),
         shared_new_lambda: waffle::entity::EntityRef::invalid(),
+        shared_block_env: [waffle::entity::EntityRef::invalid(); 3],
         lit_init: waffle::entity::EntityRef::invalid(),
         elem_mega_get: pre.elem_mega_get,
         elem_mega_set_probe: pre.elem_mega_set_probe,
@@ -971,6 +972,8 @@ pub fn resolve_helpers(
         set_prop_super: resolve(m, "night_runtime_set_prop_super")?,
         set_elem_super: resolve(m, "night_runtime_set_elem_super")?,
         tostring: resolve(m, "night_runtime_tostring")?,
+        tointeger: resolve(m, "night_runtime_tointeger")?,
+        substring: resolve(m, "night_runtime_substring")?,
         pow: resolve(m, "night_runtime_pow")?,
         check_obj_coercible: resolve(m, "night_runtime_check_obj_coercible")?,
         check_class_heritage: resolve(m, "night_runtime_check_class_heritage")?,
@@ -1945,7 +1948,7 @@ pub struct TranslateOut {
 }
 
 /// How many functions `translate_all` adds before those of the scripts.
-pub(crate) const SHARED_FUNCTIONS: u32 = 7;
+pub(crate) const SHARED_FUNCTIONS: u32 = 10;
 
 /// The names of the functions that have one, by script.
 pub fn function_names(source: &Source) -> HashMap<u32, String> {
@@ -2061,6 +2064,8 @@ pub fn translate_all(
     helpers.shared_new_object = mir::outline::build_new_literal(m, &helpers, source.host, false);
     helpers.shared_new_array = mir::outline::build_new_literal(m, &helpers, source.host, true);
     helpers.shared_new_lambda = mir::outline::build_new_lambda(m, &helpers, source.host);
+    helpers.shared_block_env = [mir::outline::BlockEnv::Push, mir::outline::BlockEnv::Freshen, mir::outline::BlockEnv::Recreate]
+        .map(|kind| mir::outline::build_block_env(m, &helpers, source.host, kind));
     helpers.lit_init = mir::outline::build_lit_init(m, &helpers);
     let shared: [Func; SHARED_FUNCTIONS as usize] = [
         helpers.prop_set,
@@ -2069,6 +2074,9 @@ pub fn translate_all(
         helpers.shared_new_object,
         helpers.shared_new_array,
         helpers.shared_new_lambda,
+        helpers.shared_block_env[0],
+        helpers.shared_block_env[1],
+        helpers.shared_block_env[2],
         helpers.lit_init,
     ];
     for f in shared {

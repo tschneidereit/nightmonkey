@@ -5290,6 +5290,19 @@ impl<'a> Lower<'a> {
                         self.cur = miss;
                         (h.tostring, vec![a[0]])
                     }
+                    RtOp::ToInteger => {
+                        // An int32 is the result itself. The helper converts other values.
+                        let tag = self.tag_of(a[0]);
+                        let int = self.tag_is(tag, TAG_INT32 as u32);
+                        let (hit, miss) = (self.body.add_block(), self.body.add_block());
+                        self.cond_br(int, Self::to(hit), Self::to(miss));
+                        self.cur = hit;
+                        let t = self.edge(inst, 0, &[a[0]])?;
+                        self.terminate(Terminator::Br { target: t });
+                        self.cur = miss;
+                        (h.tointeger, vec![a[0]])
+                    }
+                    RtOp::Substring => (h.substring, a.clone()),
                     RtOp::Symbol(code) => {
                         // A well-known symbol: permanent, from a leaf.
                         let cv = self.i32c(code);
@@ -5377,7 +5390,11 @@ impl<'a> Lower<'a> {
                     }
                     RtOp::PushEnv(kind, pc) => {
                         let f = match kind {
-                            mir::ops::ENV_LEXICAL => h.push_lexical_env,
+                            mir::ops::ENV_LEXICAL => {
+                                let (env, script, pc) = (self.frame_env(), self.script_ptr(), self.i32c(pc));
+                                let cell = self.construct_cell();
+                                return self.shared_alloc(inst, h.shared_block_env[0], &[env, script, pc, cell], 2);
+                            }
                             mir::ops::ENV_CLASS_BODY => h.push_class_body_env,
                             _ => h.push_var_env,
                         };
@@ -5393,8 +5410,9 @@ impl<'a> Lower<'a> {
                         (h.enter_with, vec![env, a[0], script, pcv])
                     }
                     RtOp::FreshenEnv(recreate) => {
-                        let f = if recreate != 0 { h.recreate_lexical_env } else { h.freshen_lexical_env };
-                        (f, vec![self.frame_env()])
+                        let f = h.shared_block_env[if recreate != 0 { 2 } else { 1 }];
+                        let (env, cell) = (self.frame_env(), self.construct_cell());
+                        return self.shared_alloc(inst, f, &[env, cell], 2);
                     }
                     RtOp::GetName(name, for_typeof) => {
                         let env = self.frame_env();
@@ -8114,6 +8132,14 @@ impl<'a> Lower<'a> {
         let none = self.un(Operator::I64Eqz, obj, Type::I32);
         self.cond_br(none, threw, ok);
         Ok(())
+    }
+
+    /// The address of a new cell in the construct-cell region.
+    fn construct_cell(&mut self) -> Value {
+        let cell = self.i32c(CONSTRUCT_CELL_ADDR_PLACEHOLDER);
+        let idx = self.atoms.next_construct_cell();
+        self.construct_cell_patches.push((cell, idx + 1));
+        cell
     }
 
     /// The address of a new inline-alloc cell.

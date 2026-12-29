@@ -657,6 +657,8 @@ mod tests {
         "night_runtime_set_prop_super",
         "night_runtime_set_elem_super",
         "night_runtime_tostring",
+        "night_runtime_tointeger",
+        "night_runtime_substring",
         "night_runtime_pow",
         "night_runtime_check_obj_coercible",
         "night_runtime_check_class_heritage",
@@ -813,7 +815,8 @@ mod tests {
             "night_runtime_get_prop_pure" | "night_runtime_get_base_prop_pure" => "j(ijii)",
             "night_runtime_new_object" | "night_runtime_new_array" => "i(iiii)",
             "night_runtime_init_prop" => "i(iijijii)",
-            "night_runtime_lambda" => "i(iijiii)",
+            "night_runtime_lambda" | "night_runtime_push_lexical_env" => "i(iijiii)",
+            "night_runtime_freshen_lexical_env" | "night_runtime_recreate_lexical_env" => "i(iiji)",
             _ => "i(ii)",
         }
     }

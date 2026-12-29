@@ -1702,6 +1702,34 @@ impl<'s, 'a> Run<'s, 'a> {
                 return true;
             }
         }
+        let number = |x: &Slot| x.ty.num().is_some();
+        if argc == 1 && is("ToInteger") {
+            let x = self.st[n - 1];
+            self.st.truncate(n - 3);
+            if x.ty == Ty::I32 {
+                self.st.push(x);
+            } else {
+                let v = self.boxed(x);
+                let r = self.js(Opcode::JsRt(RtOp::ToInteger), vec![v], MType::val(TagSet::NUMBER));
+                self.push(r, Ty::Val(TagSet::NUMBER));
+            }
+            return true;
+        }
+        if argc == 2 && (is("std_Math_min") || is("std_Math_max")) && self.st[n - 2..].iter().all(number) {
+            let m = if is("std_Math_min") { MathFn::Min } else { MathFn::Max };
+            let args = self.st.split_off(n - 2).into_iter().map(|x| self.as_f64(x)).collect();
+            self.st.truncate(n - 4);
+            let r = self.inst(Opcode::Math(m), args, Some(MType::F64_TOP));
+            self.push(r, Ty::F64);
+            return true;
+        }
+        if argc == 3 && is("SubstringKernel") && self.st[n - 2..].iter().all(|x| x.ty == Ty::I32) {
+            let args = self.st.split_off(n - 3).into_iter().map(|x| self.boxed(x)).collect();
+            self.st.truncate(n - 5);
+            let r = self.js(Opcode::JsRt(RtOp::Substring), args, MType::val(TagSet::STRING));
+            self.push(r, Ty::Val(TagSet::STRING));
+            return true;
+        }
         if NATIVE_INTRINSICS.iter().any(|s| is(s)) {
             let vals = self.st.split_off(n - argc - 2);
             let vals = vals.into_iter().map(|x| self.boxed(x)).collect();

@@ -127,6 +127,14 @@ struct NightEnvCell {
   uint32_t classWord;  // the object's word at +4 (the likely-class word)
 };
 
+// The row of a site that makes the environment of a block, in the construct-cell
+// region: like `NightEnvCell`, and the reserved slots after the enclosing
+// environment, one of which has the scope. The bindings follow.
+struct NightBlockEnvCell {
+  NightEnvCell env;
+  uint64_t reserved[js::night::Night_blockEnvReservedSlots - 1];
+};
+
 // The addresses of the nursery bump words (the pair the JIT's
 // bumpPointerAllocate uses). False when nursery object allocation is off --
 // the caller then leaves the linmem slots zero and no cell ever fills.
@@ -181,6 +189,7 @@ uint32_t NightTenuredRopeFreeList(JSContext* cx);
 bool NightFillLambdaCell(NightLambdaCell* cell, JSObject* clone);
 // Fill an environment row from `callobj` (the same split).
 bool NightFillEnvCell(NightEnvCell* cell, JSObject* callobj);
+bool NightFillBlockEnvCell(NightBlockEnvCell* cell, JSObject* env);
 
 // The generational (post-write) barrier behind an inlined store. The
 // compiled code already performed the store and checked inline that the

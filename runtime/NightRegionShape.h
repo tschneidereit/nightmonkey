@@ -235,6 +235,7 @@ namespace night {
   _(allocCellTenuredShapeOff, 40)                                              \
   /* js::gc::AllocSite::nurseryAllocCount                                  */  \
   _(allocSiteCountOff, 16)                                                     \
+  _(blockEnvReservedSlots, 4)                                                  \
   _(constructCellBytes, 72)                                                    \
   /* The objects past the prototype on the chain that a construct row checks */ \
   _(constructCellMoreProtos, 3)                                                \

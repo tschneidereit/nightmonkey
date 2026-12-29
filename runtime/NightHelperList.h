@@ -68,6 +68,8 @@
   NIGHT_RUNTIME_HELPER(night_runtime_set_prop_super)              \
   NIGHT_RUNTIME_HELPER(night_runtime_set_elem_super)              \
   NIGHT_RUNTIME_HELPER(night_runtime_tostring)                    \
+  NIGHT_RUNTIME_HELPER(night_runtime_tointeger)                   \
+  NIGHT_RUNTIME_HELPER(night_runtime_substring)                   \
   NIGHT_RUNTIME_HELPER(night_runtime_pow)                         \
   NIGHT_RUNTIME_HELPER(night_runtime_check_obj_coercible)         \
   NIGHT_RUNTIME_HELPER(night_runtime_check_class_heritage)        \

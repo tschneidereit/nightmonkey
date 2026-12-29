@@ -1807,6 +1807,8 @@ fn template(mn: &str) -> Option<Opcode> {
         JsRt(RtOp::BigInt(0)),
         PrivateCheck(0, 0),
         JsRt(RtOp::ToString),
+        JsRt(RtOp::ToInteger),
+        JsRt(RtOp::Substring),
         JsRt(RtOp::Symbol(0)),
         JsRt(RtOp::BuiltinObject(0)),
         FrameStore(0),

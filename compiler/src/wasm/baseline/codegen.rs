@@ -2101,8 +2101,11 @@ impl<'a> Gen<'a> {
                 };
                 let env = self.env();
                 let script = self.script_ptr();
-                let pcv = self.i32c(self.pc.get());
-                let r = self.rt_value(f, &[env, script, pcv]);
+                let mut args = vec![env, script, self.i32c(self.pc.get())];
+                if op == PushLexicalEnv {
+                    args.push(self.i32c(0));
+                }
+                let r = self.rt_value(f, &args);
                 self.set_env(r);
             }
             EnterWith => {
@@ -2122,7 +2125,8 @@ impl<'a> Gen<'a> {
                     h.recreate_lexical_env
                 };
                 let env = self.env();
-                let r = self.rt_value(f, &[env]);
+                let no_cell = self.i32c(0);
+                let r = self.rt_value(f, &[env, no_cell]);
                 self.set_env(r);
             }
             PopLexicalEnv | LeaveWith => {

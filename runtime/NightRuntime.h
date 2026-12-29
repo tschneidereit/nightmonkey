@@ -574,6 +574,14 @@ bool night_runtime_set_elem_super(JSContext* cx, uint32_t top,
 NIGHT_RUNTIME_EXPORT(night_runtime_tostring)
 bool night_runtime_tostring(JSContext* cx, uint32_t top, uint64_t v);
 
+// The self-hosting intrinsics `ToInteger` and `SubstringKernel`; `from` and
+// `length` are int32 values in the bounds of `str`. May GC.
+NIGHT_RUNTIME_EXPORT(night_runtime_tointeger)
+bool night_runtime_tointeger(JSContext* cx, uint32_t top, uint64_t v);
+NIGHT_RUNTIME_EXPORT(night_runtime_substring)
+bool night_runtime_substring(JSContext* cx, uint32_t top, uint64_t str,
+                             uint64_t from, uint64_t length);
+
 // `Pow` (`**`): generic numeric/bigint exponentiation to the out-slot. May
 // GC/throw (ToNumeric coercion of the operands).
 NIGHT_RUNTIME_EXPORT(night_runtime_pow)
@@ -668,9 +676,11 @@ void night_runtime_throw_set_const(JSContext* cx, uint32_t top, uint32_t script,
 
 // `PushLexicalEnv`: create a BlockLexicalEnvironmentObject for the scope at
 // `pcOffset` over env head `env`; writes the new env to the out-slot. May GC.
+// Fills the site's `NightBlockEnvCell` at `cellAddr`, if that isn't 0.
 NIGHT_RUNTIME_EXPORT(night_runtime_push_lexical_env)
 bool night_runtime_push_lexical_env(JSContext* cx, uint32_t top, uint64_t env,
-                                    uint32_t script, uint32_t pcOffset);
+                                    uint32_t script, uint32_t pcOffset,
+                                    uint32_t cellAddr);
 
 // `PushClassBodyEnv`: like night_runtime_push_lexical_env but a ClassBody
 // lexical env.
@@ -683,13 +693,13 @@ bool night_runtime_push_class_body_env(JSContext* cx, uint32_t top,
 // binding values) to the out-slot. May GC.
 NIGHT_RUNTIME_EXPORT(night_runtime_freshen_lexical_env)
 bool night_runtime_freshen_lexical_env(JSContext* cx, uint32_t top,
-                                       uint64_t env);
+                                       uint64_t env, uint32_t cellAddr);
 
 // `RecreateLexicalEnv`: recreate the current innermost block lexical env
 // (bindings reset to TDZ) to the out-slot. May GC.
 NIGHT_RUNTIME_EXPORT(night_runtime_recreate_lexical_env)
 bool night_runtime_recreate_lexical_env(JSContext* cx, uint32_t top,
-                                        uint64_t env);
+                                        uint64_t env, uint32_t cellAddr);
 
 // `InitGLexical`: initialize the global lexical binding named at `pcOffset`
 // with `val` (clears the TDZ). Leaves `val` on the stack (out-slot untouched).

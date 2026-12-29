@@ -346,6 +346,9 @@ pub(crate) const LAMBDA_CELL_GEN: u32 = 24;
 pub(crate) const ENV_CELL_ARMED: u32 = 20;
 pub(crate) const ENV_CELL_GEN: u32 = 24;
 pub(crate) const ENV_CELL_CLASS_WORD: u32 = 28;
+// The row of a block's environment (`NightBlockEnvCell`) goes on with its reserved
+// slots after the enclosing environment.
+pub(crate) const BLOCK_ENV_CELL_RESERVED: u32 = 32;
 // A CallObject's fixed slots: enclosing environment, then callee.
 pub(crate) const CALLOBJ_ENCLOSING_OFFSET: u32 = 16;
 pub(crate) const CALLOBJ_CALLEE_OFFSET: u32 = 24;

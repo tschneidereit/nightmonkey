@@ -5270,6 +5270,22 @@ bool night_runtime_set_element(JSContext* cx, uint32_t top, uint64_t recv,
       }
     }
   }
+  // An element of an arguments object, as in the read path. Freezing the object
+  // doesn't mark its elements as overridden, so test that it is extensible.
+  {
+    JS::Value rv = JS::Value::fromRawBits(recv);
+    JS::Value kv = JS::Value::fromRawBits(key);
+    if (rv.isObject() && kv.isInt32() && kv.toInt32() >= 0 &&
+        rv.toObject().is<js::ArgumentsObject>()) {
+      js::ArgumentsObject* args = &rv.toObject().as<js::ArgumentsObject>();
+      uint32_t i = uint32_t(kv.toInt32());
+      if (i < args->initialLength() && !args->hasOverriddenElement() &&
+          args->isExtensible()) {
+        args->setElement(i, JS::Value::fromRawBits(val));
+        return true;
+      }
+    }
+  }
   // Dense append/overwrite fast path: a contiguous int32-keyed store to a
   // dense receiver with no shadowing hazards (no own sparse elements, no
   // indexed protos/class hooks). Receivers: Array, or ANY native class with
@@ -6450,6 +6466,31 @@ bool night_runtime_tostring(JSContext* cx, uint32_t top, uint64_t v) {
   return true;
 }
 
+bool night_runtime_tointeger(JSContext* cx, uint32_t top, uint64_t v) {
+  SetNightTop(cx, top);
+  JS::RootedValue val(cx, JS::Value::fromRawBits(v));
+  double result;
+  if (!js::ToInteger(cx, val, &result)) {
+    return false;
+  }
+  WriteNightOut(top, JS::NumberValue(result).asRawBits());
+  return true;
+}
+
+bool night_runtime_substring(JSContext* cx, uint32_t top, uint64_t str,
+                             uint64_t from, uint64_t length) {
+  SetNightTop(cx, top);
+  JS::RootedString s(cx, JS::Value::fromRawBits(str).toString());
+  JSString* result =
+      js::SubstringKernel(cx, s, JS::Value::fromRawBits(from).toInt32(),
+                          JS::Value::fromRawBits(length).toInt32());
+  if (!result) {
+    return false;
+  }
+  WriteNightOut(top, JS::StringValue(result).asRawBits());
+  return true;
+}
+
 // `Pow` (`**`): generic numeric/bigint exponentiation. ToNumeric-coerces both
 // operands (may GC/throw) then computes the result. Writes it to the out-slot.
 bool night_runtime_pow(JSContext* cx, uint32_t top, uint64_t a, uint64_t b) {
@@ -6794,8 +6835,21 @@ void night_runtime_throw_set_const(JSContext* cx, uint32_t top, uint32_t script,
 // `PushLexicalEnv`: create a BlockLexicalEnvironmentObject for the scope named
 // by the JOF_SCOPE gcthing at `pcOffset` over the current env head `env`, and
 // write the new env to the out-slot. May GC. `env` is the enclosing chain head.
+static void FillBlockEnvCell(JSContext* cx, uint32_t cellAddr, JSObject* env) {
+#ifdef ENABLE_JS_NIGHTMONKEY
+  auto* cell = LinMem<js::night::NightBlockEnvCell>(cellAddr);
+  if (cellAddr && RtEnv(cx).propicGenPtr &&
+      js::night::NightFillBlockEnvCell(cell, env)) {
+    cell->env.gen = InlineGen(cx);
+    // The slot span arms the row.
+    cell->env.armed = env->as<js::NativeObject>().slotSpan();
+  }
+#endif
+}
+
 bool night_runtime_push_lexical_env(JSContext* cx, uint32_t top, uint64_t env,
-                                    uint32_t script, uint32_t pcOffset) {
+                                    uint32_t script, uint32_t pcOffset,
+                                    uint32_t cellAddr) {
   SetNightTop(cx, top);
   JSScript* s = reinterpret_cast<JSScript*>(uintptr_t(script));
   JS::Rooted<js::LexicalScope*> scope(
@@ -6807,6 +6861,7 @@ bool night_runtime_push_lexical_env(JSContext* cx, uint32_t top, uint64_t env,
     return false;
   }
   newEnv->initEnclosingEnvironment(enclosing);
+  FillBlockEnvCell(cx, cellAddr, newEnv);
   WriteNightOut(top, JS::ObjectValue(*newEnv).asRawBits());
   return true;
 }
@@ -6836,7 +6891,7 @@ bool night_runtime_push_class_body_env(JSContext* cx, uint32_t top,
 // per-iteration bindings; copies all binding values) and write it to the
 // out-slot. `env` is the current env head. May GC.
 bool night_runtime_freshen_lexical_env(JSContext* cx, uint32_t top,
-                                       uint64_t env) {
+                                       uint64_t env, uint32_t cellAddr) {
   SetNightTop(cx, top);
   JS::Rooted<js::BlockLexicalEnvironmentObject*> cur(
       cx, &JS::Value::fromRawBits(env)
@@ -6847,6 +6902,7 @@ bool night_runtime_freshen_lexical_env(JSContext* cx, uint32_t top,
   if (!fresh) {
     return false;
   }
+  FillBlockEnvCell(cx, cellAddr, fresh);
   WriteNightOut(top, JS::ObjectValue(*fresh).asRawBits());
   return true;
 }
@@ -6854,7 +6910,7 @@ bool night_runtime_freshen_lexical_env(JSContext* cx, uint32_t top,
 // `RecreateLexicalEnv`: recreate the current innermost block lexical env (all
 // bindings reset to the TDZ magic) and write it to the out-slot. May GC.
 bool night_runtime_recreate_lexical_env(JSContext* cx, uint32_t top,
-                                        uint64_t env) {
+                                        uint64_t env, uint32_t cellAddr) {
   SetNightTop(cx, top);
   JS::Rooted<js::BlockLexicalEnvironmentObject*> cur(
       cx, &JS::Value::fromRawBits(env)
@@ -6865,6 +6921,7 @@ bool night_runtime_recreate_lexical_env(JSContext* cx, uint32_t top,
   if (!fresh) {
     return false;
   }
+  FillBlockEnvCell(cx, cellAddr, fresh);
   WriteNightOut(top, JS::ObjectValue(*fresh).asRawBits());
   return true;
 }

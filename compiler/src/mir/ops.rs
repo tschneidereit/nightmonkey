@@ -400,6 +400,11 @@ pub enum RtOp {
     Resume,
     /// `ToString` of v -> string.
     ToString,
+    /// The self-hosting intrinsic `ToInteger` of v -> number.
+    ToInteger,
+    /// The self-hosting intrinsic `SubstringKernel` of `str, from, length`, the
+    /// latter two int32 and in bounds -> string.
+    Substring,
     /// Well-known symbol `code` (`JSOp::Symbol`) -> symbol.
     Symbol(u32),
     /// Builtin object `kind` (`JSOp::BuiltinObject`) -> object.
@@ -433,7 +438,8 @@ impl RtOp {
             | GetElemSuper | SetElemSuper(_) | InitHomeObject | FunWithProto(_)
             | CheckReturn | AddDisposable(_) | TakeDisposeCapability | CreateSuppressedError
             | ObjWithProto | DynamicImport(_) | SpreadEval(_) | CreateGenerator | GenFinal | GenCheckResume
-            | AsyncAwait(_) | AsyncReject | CanSkipAwait | MaybeExtractAwait | Resume | ToString | Symbol(_)
+            | AsyncAwait(_) | AsyncReject | CanSkipAwait | MaybeExtractAwait | Resume | ToString | ToInteger
+            | Substring | Symbol(_)
             | BuiltinObject(_)) => op,
         }
     }
@@ -1978,6 +1984,8 @@ pub fn signature(op: &Opcode, args: &[Type], m: &Module) -> SigResult {
                 RtOp::SpreadCall(0) => (4, Some(Type::VAL_TOP)),
                 RtOp::SpreadCall(_) => (4, Some(Type::val(TagSet::OBJECT))),
                 RtOp::ToString => (1, Some(Type::val(TagSet::STRING))),
+                RtOp::ToInteger => (1, Some(Type::val(TagSet::NUMBER))),
+                RtOp::Substring => (3, Some(Type::val(TagSet::STRING))),
                 RtOp::Symbol(_) => (0, Some(Type::val(TagSet::prims(crate::opsem::PRIM_SYMBOL)))),
                 RtOp::BuiltinObject(_) => (0, Some(Type::val(TagSet::OBJECT))),
             };

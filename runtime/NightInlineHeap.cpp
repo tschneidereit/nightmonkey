@@ -354,6 +354,13 @@ static_assert(offsetof(NightEnvCell, armed) == 20, "env cell armed@20");
 static_assert(offsetof(NightEnvCell, gen) == 24, "env cell gen@24");
 static_assert(offsetof(NightEnvCell, classWord) == 28,
               "env cell classWord@28");
+static_assert(sizeof(NightBlockEnvCell) <= js::night::Night_constructCellBytes,
+              "a block environment row fits a construct row");
+static_assert(offsetof(NightBlockEnvCell, reserved) == 32,
+              "block env cell reserved@32");
+static_assert(LexicalEnvironmentObject::RESERVED_SLOTS ==
+                  js::night::Night_blockEnvReservedSlots,
+              "the reserved slots of a block's environment");
 
 static_assert(offsetof(NightConstructCell, gen) == 24, "construct cell gen@24");
 static_assert(offsetof(NightConstructCell, protoPtr) == 28,
@@ -492,10 +499,30 @@ bool NightFillLambdaCell(NightLambdaCell* cell, JSObject* clone) {
   return true;
 }
 
-// Only a nursery CallObject with only fixed slots qualifies.
+// Only a nursery object with only fixed slots qualifies.
+static bool FillEnvAlloc(NightEnvCell* cell, NativeObject* nobj) {
+  if (!cell || !CanAllocateInline() || !gc::IsInsideNursery(nobj)) {
+    return false;
+  }
+  if (nobj->hasDynamicSlots() ||
+      nobj->slotSpan() > nobj->numFixedSlots()) {
+    return false;
+  }
+  gc::AllocKind kind = gc::GetGCObjectKind(nobj->numFixedSlots());
+  RawObjectWords words(nobj);
+  cell->classWord = *reinterpret_cast<const uint32_t*>(
+      reinterpret_cast<uintptr_t>(nobj) + sizeof(uint32_t));
+  cell->alloc.shape = uint32_t(reinterpret_cast<uintptr_t>(nobj->shape()));
+  cell->alloc.totalSize =
+      uint32_t(gc::Arena::thingSize(kind) + Nursery::nurseryCellHeaderSize());
+  cell->alloc.slotsWord = words.slots;
+  cell->alloc.elementsWord = words.elements;
+  cell->alloc.headerWord = words.header;
+  return true;
+}
+
 bool NightFillEnvCell(NightEnvCell* cell, JSObject* callobj) {
-  if (!cell || !CanAllocateInline() || !gc::IsInsideNursery(callobj) ||
-      !callobj->is<CallObject>()) {
+  if (!callobj->is<CallObject>()) {
     return false;
   }
   // The replay writes the enclosing environment to fixed slot 0 and the
@@ -504,21 +531,24 @@ bool NightFillEnvCell(NightEnvCell* cell, JSObject* callobj) {
       CallObject::calleeSlot() != 1) {
     return false;
   }
-  NativeObject* nobj = &callobj->as<NativeObject>();
-  if (nobj->hasDynamicSlots() ||
-      nobj->slotSpan() > nobj->numFixedSlots()) {
+  return FillEnvAlloc(cell, &callobj->as<NativeObject>());
+}
+
+bool NightFillBlockEnvCell(NightBlockEnvCell* cell, JSObject* env) {
+  if (EnvironmentObject::enclosingEnvironmentSlot() != 0 ||
+      !env->is<BlockLexicalEnvironmentObject>()) {
     return false;
   }
-  gc::AllocKind kind = gc::GetGCObjectKind(nobj->numFixedSlots());
-  RawObjectWords words(callobj);
-  cell->classWord = *reinterpret_cast<const uint32_t*>(
-      reinterpret_cast<uintptr_t>(callobj) + sizeof(uint32_t));
-  cell->alloc.shape = uint32_t(reinterpret_cast<uintptr_t>(nobj->shape()));
-  cell->alloc.totalSize =
-      uint32_t(gc::Arena::thingSize(kind) + Nursery::nurseryCellHeaderSize());
-  cell->alloc.slotsWord = words.slots;
-  cell->alloc.elementsWord = words.elements;
-  cell->alloc.headerWord = words.header;
+  NativeObject* nobj = &env->as<NativeObject>();
+  if (!FillEnvAlloc(&cell->env, nobj)) {
+    return false;
+  }
+  for (uint32_t i = 1; i < LexicalEnvironmentObject::RESERVED_SLOTS; i++) {
+    // The scope, and an undefined disposable resource stack.
+    MOZ_ASSERT(nobj->getSlot(i).isUndefined() ||
+               nobj->getSlot(i).isPrivateGCThing());
+    cell->reserved[i - 1] = nobj->getSlot(i).asRawBits();
+  }
   return true;
 }
 
