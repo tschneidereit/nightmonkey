@@ -151,6 +151,8 @@
   NIGHT_RUNTIME_HELPER(night_runtime_take_dispose_capability)     \
   NIGHT_RUNTIME_HELPER(night_runtime_create_suppressed_error)     \
   NIGHT_RUNTIME_HELPER(night_runtime_resume)                      \
+  NIGHT_RUNTIME_HELPER(night_runtime_gen_next_stage)              \
+  NIGHT_RUNTIME_HELPER(night_runtime_gen_next_finish)             \
   NIGHT_RUNTIME_HELPER(night_runtime_post_write_barrier)          \
   NIGHT_RUNTIME_HELPER(night_runtime_post_write_barrier_elem)     \
   NIGHT_RUNTIME_HELPER(night_runtime_pre_write_barrier)           \

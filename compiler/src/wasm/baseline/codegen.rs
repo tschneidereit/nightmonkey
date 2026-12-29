@@ -2906,7 +2906,7 @@ impl<'a> Gen<'a> {
             }
             CanSkipAwait => {
                 let v = self.slot(d - 1);
-                let r = self.rt_value(h.can_skip_await, &[v]);
+                let r = self.rt_value(h.can_skip_await, &[self.sp, v]);
                 self.set_slot(d, r);
             }
             MaybeExtractAwaitValue => {

@@ -626,6 +626,29 @@ pub fn entry_reads(script: &Script, call: Pc) -> Option<[Vec<Pc>; 2]> {
     out.iter().any(|v| !v.is_empty()).then_some(out)
 }
 
+/// The locals that a generator or async function clears when it leaves their scope:
+/// `Uninitialized; InitLexical ...; Pop; PopLexicalEnv` (or `DebugLeaveLexicalEnv`).
+pub fn cleared_locals(script: &Script) -> std::collections::BTreeSet<u32> {
+    use JSOp::*;
+    let mut out = std::collections::BTreeSet::new();
+    if !script.is_generator_or_async {
+        return out;
+    }
+    let ops = script.parser().visit(Collect { ops: vec![] }).ops;
+    for (i, _) in ops.iter().enumerate().filter(|(_, o)| o.op == Uninitialized) {
+        let end = i + 1 + ops[i + 1..].iter().take_while(|o| o.op == InitLexical).count();
+        let rest: Vec<JSOp> = ops[end..].iter().take(2).map(|o| o.op).collect();
+        if matches!(rest[..], [Pop, PopLexicalEnv | DebugLeaveLexicalEnv]) {
+            out.extend(ops[i + 1..end].iter().map(|o| {
+                let mut p = script.parser();
+                p.advance(usize::try_from(o.pc.get()).unwrap() + 1).expect("op in range");
+                p.next_uint24().unwrap()
+            }));
+        }
+    }
+    out
+}
+
 /// The `GetElem`s with a variable index whose value the ops that follow in the
 /// block first test in a way that tells `undefined` apart: compare it with that,
 /// branch on it or take its type, also after storing it in locals. Such code

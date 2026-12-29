@@ -1,18 +1,33 @@
 /* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
  * vim: set ts=8 sts=2 et sw=2 tw=80: */
 
-#include "builtin/Promise.h"  // js::AsyncFunctionAwait, js::CanSkipAwait, js::ExtractAwaitValue
+#include "builtin/Promise.h"  // js::AsyncFunctionAwait
+#include "runtime/NightContext.h"
+#include "runtime/NightGenerator.h"
 #include "vm/AsyncFunction.h"  // js::AsyncFunctionResolve, js::AsyncFunctionReject
 #include "vm/GeneratorObject.h"
 #include "vm/JSContext.h"
 #include "vm/JSFunction.h"
 #include "vm/JSScript.h"
+#include "vm/PromiseObject.h"
+#include "vm/SelfHosting.h"  // js::IsSelfHostedFunctionWithName
+#include "vm/StringType.h"   // js::StringEqualsAscii
 
+#include "vm/JSObject-inl.h"
 #include "vm/NativeObject-inl.h"
 
 #ifdef ENABLE_JS_NIGHTMONKEY
 namespace js {
 namespace night {
+
+// The slots that compiled code reads and writes (`mir/abi.rs`).
+static_assert(AbstractGeneratorObject::ENV_CHAIN_SLOT == 1, "GEN_ENV_SLOT");
+static_assert(AbstractGeneratorObject::STACK_STORAGE_SLOT == 3,
+              "GEN_STACK_STORAGE_SLOT");
+static_assert(AbstractGeneratorObject::RESUME_INDEX_SLOT == 4,
+              "GEN_RESUME_INDEX_SLOT");
+static_assert(AbstractGeneratorObject::RESUME_INDEX_RUNNING == INT32_MAX,
+              "GEN_RESUME_INDEX_RUNNING");
 
 // ---- Generator engine half for compiled (AOT) generator bodies. The AOT
 // owns both ends of the stack-storage layout ([locals..., operands...],
@@ -170,6 +185,42 @@ void NightGenFinal(JSContext* cx, uint64_t genBits) {
   AbstractGeneratorObject::finalSuspend(cx, gen);
 }
 
+bool CloseIdleGenerator(JSContext* cx, JSObject* iter) {
+  if (!iter->is<GeneratorObject>()) {
+    return false;
+  }
+  auto* gen = &iter->as<GeneratorObject>();
+  JS::Value method;
+  if (!gen->isSuspended() || cx->hasAnyPendingInterrupt() ||
+      !GetPropertyPure(cx, gen, NameToId(cx->names().return_), &method) ||
+      !method.isObject() || !method.toObject().is<JSFunction>()) {
+    return false;
+  }
+  JSFunction* fun = &method.toObject().as<JSFunction>();
+  if (!fun->isSelfHostedBuiltin() ||
+      !StringEqualsAscii(GetClonedSelfHostedFunctionName(fun),
+                         "GeneratorReturn")) {
+    return false;
+  }
+  JSScript* script = gen->callee().nonLazyScript();
+  const jsbytecode* pc =
+      GetNextPc(script->offsetToPC(script->resumeOffsets()[gen->resumeIndex()]));
+  // A `yield*` passes the completion on to its iterator instead.
+  if (JSOp(*pc) != JSOp::CheckResumeKind) {
+    return false;
+  }
+  // `finally` blocks and the loops and patterns that close an iterator run code.
+  uint32_t offset = script->pcToOffset(pc);
+  for (const TryNote& note : script->trynotes()) {
+    if (offset - note.start < note.length &&
+        note.kind() != TryNoteKind::Catch && note.kind() != TryNoteKind::Loop) {
+      return false;
+    }
+  }
+  gen->setClosed(cx);
+  return true;
+}
+
 // `JSOp::AsyncAwait`: register the await continuation on `value`'s promise;
 // result is the promise the initial call returns.
 bool NightAsyncAwait(JSContext* cx, uint64_t genBits, uint64_t valBits,
@@ -220,28 +271,69 @@ bool NightAsyncReject(JSContext* cx, uint64_t genBits, uint64_t reasonBits,
   return true;
 }
 
-// `JSOp::CanSkipAwait`: whether awaiting `value` can skip the suspension.
-bool NightCanSkipAwait(JSContext* cx, uint64_t valBits, uint64_t* out) {
-  RootedValue val(cx, JS::Value::fromRawBits(valBits));
-  bool canSkip = false;
-  if (!CanSkipAwait(cx, val, &canSkip)) {
+// Whether the async function with its frame at `sp` is the only one running, and
+// was resumed from the job queue, by the engine itself or by a self-hosted
+// function: the engine's `IsTopMostAsyncFunctionCall`, for compiled frames.
+static bool IsOnlyResumedFrame(JSContext* cx, const JS::Value* sp) {
+  if (cx->asyncResumeDepth != 1 || !sp[1].isMagic(JS_GENERATOR_CLOSING)) {
     return false;
   }
-  *out = JS::BooleanValue(canSkip).asRawBits();
-  return true;
+  nightrt::AutoEntryFrame* resume = nightrt::NightStateOf(cx)->entryFrame;
+  if (!resume || resume->frame() != sp) {
+    return false;
+  }
+  if (!resume->prev()) {
+    return ScriptFrameIter(cx).done();
+  }
+  if (resume->prev()->prev()) {
+    return false;
+  }
+  const JS::Value& next = resume->prev()->frame()[0];
+  return (IsSelfHostedFunctionWithName(next, cx->names().AsyncFunctionNext) ||
+          IsSelfHostedFunctionWithName(next, cx->names().AsyncGeneratorNext)) &&
+         ScriptFrameIter(cx).done();
+}
+
+// Whether awaiting `promise` only reads its value.
+static bool IsPlainFulfilledPromise(JSContext* cx, PromiseObject* promise) {
+  return promise->state() == JS::PromiseState::Fulfilled &&
+         cx->realm()->realmFuses.optimizePromiseLookupFuse.intact() &&
+         promise->staticPrototype() ==
+             cx->global()->maybeGetPrototype(JSProto_Promise) &&
+         promise->empty();
+}
+
+// `JSOp::CanSkipAwait`: whether awaiting `val` can skip the suspension. Any job
+// that the await enqueued would run next, right after the function suspended.
+// The engine's `CanSkipAwait` doesn't see compiled frames.
+bool NightCanSkipAwait(JSContext* cx, const JS::Value* sp,
+                       const JS::Value& val) {
+  // `EnterNightResume` handles interrupts, after a suspension.
+  if (!cx->canSkipEnqueuingJobs || cx->hasAnyPendingInterrupt() ||
+      !IsOnlyResumedFrame(cx, sp)) {
+    return false;
+  }
+  if (!val.isObject()) {
+    return true;
+  }
+  JSObject* obj = &val.toObject();
+  if (obj->is<PromiseObject>()) {
+    return IsPlainFulfilledPromise(cx, &obj->as<PromiseObject>());
+  }
+  JS::Value then;
+  return GetPropertyPure(cx, obj, NameToId(cx->names().then), &then) &&
+         !IsCallable(then);
 }
 
 // `JSOp::MaybeExtractAwaitValue`: when `canSkip`, replace the awaited value
 // with its resolved value; else pass it through.
 bool NightMaybeExtractAwait(JSContext* cx, uint64_t valBits, uint32_t canSkip,
                             uint64_t* out) {
-  RootedValue val(cx, JS::Value::fromRawBits(valBits));
-  if (canSkip) {
-    if (!ExtractAwaitValue(cx, val, &val)) {
-      return false;
-    }
+  JS::Value val = JS::Value::fromRawBits(valBits);
+  if (canSkip && val.isObject() && val.toObject().is<PromiseObject>()) {
+    val = val.toObject().as<PromiseObject>().value();
   }
-  *out = val.get().asRawBits();
+  *out = val.asRawBits();
   return true;
 }
 

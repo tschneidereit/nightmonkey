@@ -1027,6 +1027,8 @@ struct Shape<'a> {
     in_elems: BTreeMap<Pc, Pc>,
     /// The element reads whose value is tested (`layout::tested_elems`).
     tested_elems: BTreeSet<Pc>,
+    /// The locals that leaving a scope clears (`layout::cleared_locals`).
+    cleared_locals: BTreeSet<u32>,
     /// Loop intervals `[header, end)`.
     loops: BTreeMap<Pc, Pc>,
     /// Per pc, which of the frame's first `frame_len` slots (`this`,
@@ -1125,6 +1127,7 @@ impl<'a> Shape<'a> {
             iter_starts: layout::iter_starts(script),
             in_elems: layout::in_elems(script),
             tested_elems: layout::tested_elems(script),
+            cleared_locals: layout::cleared_locals(script),
             loops,
             live,
             wrap_ok,
@@ -2304,9 +2307,12 @@ impl<'s, 'a> Run<'s, 'a> {
             .insert(pc, u32::try_from(depth).unwrap());
         // A slot dead at the exit's pc goes as `const.val dead`: baseline
         // never reads it before writing it, so the frame keeps whatever
-        // (valid) value it has.
+        // (valid) value it has. A local that a generator clears when it leaves
+        // the scope is cleared here too, so that the frame that it saves when it
+        // yields doesn't keep an object alive.
         let live = self.s.live.get(&pc).cloned();
-        let mut dead = None;
+        let clear: BTreeSet<usize> = self.s.cleared_locals.iter().map(|&n| self.local_ix(n)).collect();
+        let (mut dead, mut cleared) = (None, None);
         let mut ops = vec![];
         for (i, &x) in st.iter().enumerate() {
             // A written-through slot is already in the frame.
@@ -2314,7 +2320,9 @@ impl<'s, 'a> Run<'s, 'a> {
             let is_dead = in_frame
                 || x.ty == Ty::Dead
                 || live.as_ref().is_some_and(|l| i < l.len() && !l[i]);
-            if is_dead {
+            if is_dead && !in_frame && clear.contains(&i) {
+                ops.push(*cleared.get_or_insert_with(|| self.const_val(ConstVal::Undefined)));
+            } else if is_dead {
                 let d = *dead.get_or_insert_with(|| self.const_val(ConstVal::Dead));
                 ops.push(d);
             } else {

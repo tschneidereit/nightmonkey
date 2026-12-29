@@ -1062,6 +1062,8 @@ pub fn resolve_helpers(
         take_dispose_capability: resolve(m, "night_runtime_take_dispose_capability")?,
         create_suppressed_error: resolve(m, "night_runtime_create_suppressed_error")?,
         resume: resolve(m, "night_runtime_resume")?,
+        gen_next_stage: resolve(m, "night_runtime_gen_next_stage")?,
+        gen_next_finish: resolve(m, "night_runtime_gen_next_finish")?,
         gen_is_closing: resolve(m, "night_runtime_gen_is_closing")?,
         mir_stress: resolve(m, "night_runtime_mir_stress")?,
         slots_covered: resolve(m, "night_runtime_slots_covered")?,

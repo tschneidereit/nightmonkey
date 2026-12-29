@@ -664,9 +664,19 @@ binding is not kept alive), saves it into the generator as baseline's
   the frame (`gen_restore`), pushes `[sent value, generator, resume
   kind]` and enters the root. An index with no root (a yield in catch
   code) goes to baseline's dispatch with the descriptor untouched.
+- A call of `Generator.prototype.next` on a suspended generator enters the
+  compiled body directly (`gen_next_arm`). `night_runtime_gen_next_stage`
+  writes the same frame as `EnterNightResume`, one slot above the generator,
+  which stays rooted there. If the body throws,
+  `night_runtime_gen_next_finish` closes the generator, as the self-hosted
+  function would.
 - `EnterNightResume` handles a pending interrupt after the body returns.
   While one is pending, `night_runtime_gen_next_stage` returns 0 and no await
   is skipped, so a loop of yields or awaits gets there.
+- The body saves and restores up to 16 locals and operands inline
+  (`GEN_INLINE_MAX`). It calls the helpers for more, for a restore while the
+  zone needs pre barriers, and for a save of a nursery cell in a tenured
+  array.
 - A resume's path re-enters its loop at the header past the preheader.
   The validator allows that for blocks a `Resume` root reaches, and the
   loop passes leave such loops alone.

@@ -619,7 +619,8 @@ NIGHT_RUNTIME_EXPORT(night_runtime_async_reject)
 bool night_runtime_async_reject(JSContext* cx, uint32_t top, uint64_t gen,
                                 uint64_t reason, uint64_t stack);
 NIGHT_RUNTIME_EXPORT(night_runtime_can_skip_await)
-bool night_runtime_can_skip_await(JSContext* cx, uint32_t top, uint64_t val);
+bool night_runtime_can_skip_await(JSContext* cx, uint32_t top, uint32_t sp,
+                                  uint64_t val);
 NIGHT_RUNTIME_EXPORT(night_runtime_maybe_extract_await)
 bool night_runtime_maybe_extract_await(JSContext* cx, uint32_t top,
                                        uint64_t val, uint32_t canSkip);
@@ -1040,6 +1041,17 @@ bool night_runtime_create_suppressed_error(JSContext* cx, uint32_t top,
 NIGHT_RUNTIME_EXPORT(night_runtime_resume)
 bool night_runtime_resume(JSContext* cx, uint32_t top, uint64_t gen,
                           uint64_t val, uint64_t kind);
+// `frame` holds a call of `Generator.prototype.next`. If its receiver is a
+// suspended generator with a compiled body, write at `frame`:
+//   the generator, then a frame that resumes the body.
+// Returns the body's table index, or 0 without any effect. Leaf.
+NIGHT_RUNTIME_EXPORT(night_runtime_gen_next_stage)
+uint32_t night_runtime_gen_next_stage(JSContext* cx, uint32_t frame,
+                                      uint32_t argc);
+// Close the generator at `frame`, whose body threw or completed a forced
+// `return()`. Leaf.
+NIGHT_RUNTIME_EXPORT(night_runtime_gen_next_finish)
+uint32_t night_runtime_gen_next_finish(JSContext* cx, uint32_t frame);
 
 }  // extern "C"
 

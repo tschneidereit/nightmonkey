@@ -47,6 +47,10 @@ int32_t NightGenClosing(JSContext* cx);
 int32_t NightGenIsClosing(JSContext* cx);
 // `FinalYieldRval`: the generator ran to completion; close it.
 void NightGenFinal(JSContext* cx, uint64_t genBits);
+// Close `iter` as its `return` method would, if it is a suspended generator
+// whose body wouldn't run any code for that. Returns false without any effect
+// otherwise. Leaf.
+bool CloseIdleGenerator(JSContext* cx, JSObject* iter);
 
 // The async-function protocol: `AsyncAwait` registers the await
 // continuation, `AsyncResolve`/`AsyncReject` settle the result promise, and
@@ -57,7 +61,8 @@ bool NightAsyncResolve(JSContext* cx, uint64_t genBits, uint64_t valBits,
                        uint64_t* out);
 bool NightAsyncReject(JSContext* cx, uint64_t genBits, uint64_t reasonBits,
                       uint64_t stackBits, uint64_t* out);
-bool NightCanSkipAwait(JSContext* cx, uint64_t valBits, uint64_t* out);
+bool NightCanSkipAwait(JSContext* cx, const JS::Value* sp,
+                       const JS::Value& val);
 bool NightMaybeExtractAwait(JSContext* cx, uint64_t valBits, uint32_t canSkip,
                             uint64_t* out);
 

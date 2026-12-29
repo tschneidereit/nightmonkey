@@ -38,6 +38,12 @@ pub(crate) const SHAPE_OFFSET: u32 = 0;
 pub(crate) const OBJ_CLASS_IDX_OFFSET: u32 = 4;
 pub(crate) const OBJ_ELEMENTS_OFFSET: u32 = 12;
 pub(crate) const FIXED_SLOTS_BASE: u32 = 16;
+/// The reserved slots of an `AbstractGeneratorObject`, which are fixed slots.
+pub(crate) const GEN_ENV_SLOT: u32 = 1;
+pub(crate) const GEN_STACK_STORAGE_SLOT: u32 = 3;
+pub(crate) const GEN_RESUME_INDEX_SLOT: u32 = 4;
+/// `AbstractGeneratorObject::RESUME_INDEX_RUNNING`.
+pub(crate) const GEN_RESUME_INDEX_RUNNING: u32 = i32::MAX as u32;
 /// `slots_` again, reached from a `NativeObject*` in the slot-address
 /// decoder rather than from the object header walk.
 pub(crate) const NATIVE_SLOTS_OFFSET: u32 = 8;
@@ -243,6 +249,7 @@ pub(crate) const FUNC_FLAGS_SLOT_OFFSET: u32 = 16;
 pub(crate) const FUNC_ENV_SLOT_OFFSET: u32 = 24;
 pub(crate) const FUNC_SCRIPT_SLOT_OFFSET: u32 = 32;
 pub(super) const FUNCTION_FLAGS_BASESCRIPT: u32 = 1 << 5;
+pub(super) const FUNCTION_FLAGS_SELF_HOSTED: u32 = 1 << 4;
 pub(crate) const FUNCTION_FLAGS_CONSTRUCTOR: u32 = 1 << 8;
 pub(super) const FUNCTION_KIND_MASK: u32 = 0x0007;
 pub(super) const FUNCTION_KIND_CLASS_CTOR: u32 = 3;

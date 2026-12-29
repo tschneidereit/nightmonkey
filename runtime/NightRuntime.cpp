@@ -2251,6 +2251,13 @@ bool night_runtime_install_env(JSContext* cx,
     // 28): the compiled call's regexp arm matches its callee against them.
     RtFns(cx).builtins[27] = RtFns(cx).regExpExec;
     RtFns(cx).builtins[28] = RtFns(cx).regExpTest;
+    // `Generator.prototype.next` (BC_GENERATOR_NEXT = 30): the inline resume.
+    constexpr const char kGeneratorNext[] = "%GeneratorNext%";
+    if (JSFunction* fn = js::night::ResolveGlobalPath(
+            cx, kGeneratorNext, strlen(kGeneratorNext))) {
+      RtFns(cx).builtins[30] =
+          new JS::PersistentRootedValue(cx, JS::ObjectValue(*fn));
+    }
     // `Map.prototype.get` (BC_MAP_GET = 29): the inline map lookup's callee.
     JS::RootedObject mapProto(cx);
     JS::RootedValue mg(cx);
@@ -6381,13 +6388,12 @@ bool night_runtime_async_reject(JSContext* cx, uint32_t top, uint64_t gen,
 }
 
 // `CanSkipAwait`: boolean to the out-slot.
-bool night_runtime_can_skip_await(JSContext* cx, uint32_t top, uint64_t val) {
+bool night_runtime_can_skip_await(JSContext* cx, uint32_t top, uint32_t sp,
+                                  uint64_t val) {
   SetNightTop(cx, top);
-  uint64_t out = 0;
-  if (!js::night::NightCanSkipAwait(cx, val, &out)) {
-    return false;
-  }
-  WriteNightOut(top, out);
+  bool can = js::night::NightCanSkipAwait(cx, LinMem<JS::Value>(sp),
+                                          JS::Value::fromRawBits(val));
+  WriteNightOut(top, JS::BooleanValue(can).asRawBits());
   return true;
 }
 
@@ -6809,6 +6815,9 @@ bool night_runtime_close_iter(JSContext* cx, uint32_t top, uint64_t iter,
                               uint32_t kind) {
   SetNightTop(cx, top);
   JS::RootedObject it(cx, &JS::Value::fromRawBits(iter).toObject());
+  if (js::night::CloseIdleGenerator(cx, it)) {
+    return true;
+  }
   return js::CloseIterOperation(cx, it, js::CompletionKind(uint8_t(kind)));
 }
 
@@ -9237,6 +9246,20 @@ bool night_runtime_create_suppressed_error(JSContext* cx, uint32_t top,
 bool night_runtime_resume(JSContext* cx, uint32_t top, uint64_t gen,
                           uint64_t val, uint64_t kind) {
   SetNightTop(cx, top);
+  JS::Rooted<js::AbstractGeneratorObject*> genObj(
+      cx, &JS::Value::fromRawBits(gen).toObject()
+               .as<js::AbstractGeneratorObject>());
+  JS::RootedValue res(cx);
+  if (js::night::IsNightResumable(genObj)) {
+    JS::RootedValue valv(cx, JS::Value::fromRawBits(val));
+    JS::RootedValue kindv(cx, JS::Value::fromRawBits(kind));
+    if (js::night::EnterNightResume(cx, genObj, valv, kindv, &res) !=
+        js::night::EnterNightStatus::Ok) {
+      return false;
+    }
+    WriteNightOut(top, res.get().asRawBits());
+    return true;
+  }
   js::GeneratorResumeKind rk =
       js::IntToResumeKind(JS::Value::fromRawBits(kind).toInt32());
   JSAtom* kindAtom = js::ResumeKindToAtom(cx, rk);
@@ -9244,13 +9267,49 @@ bool night_runtime_resume(JSContext* cx, uint32_t top, uint64_t gen,
   args[0].set(JS::Value::fromRawBits(gen));
   args[1].set(JS::Value::fromRawBits(val));
   args[2].setString(kindAtom);
-  JS::RootedValue res(cx);
   if (!js::CallSelfHostedFunction(cx, cx->names().InterpretGeneratorResume,
                                   JS::UndefinedHandleValue, args, &res)) {
     return false;
   }
   WriteNightOut(top, res.get().asRawBits());
   return true;
+}
+
+uint32_t night_runtime_gen_next_stage(JSContext* cx, uint32_t framePtr,
+                                      uint32_t argc) {
+  // A body reads its resume descriptor above its formals, so a bound on them
+  // bounds the space that the caller has to check.
+  constexpr uint32_t kMaxFormals = 8;
+  JS::Value* frame = LinMem<JS::Value>(framePtr);
+  if (!frame[1].isObject() || !frame[1].toObject().is<js::GeneratorObject>()) {
+    return 0;
+  }
+  auto* gen = &frame[1].toObject().as<js::GeneratorObject>();
+  // `EnterNightResume` handles interrupts.
+  if (!gen->isSuspended() || cx->hasAnyPendingInterrupt()) {
+    return 0;
+  }
+  JSFunction* callee = &gen->callee();
+  uint32_t nargs = callee->nargs();
+  if (nargs > kMaxFormals || callee->realm() != cx->realm() ||
+      !js::night::IsNightResumable(gen)) {
+    return 0;
+  }
+  JS::Value arg = argc ? frame[2] : JS::UndefinedValue();
+  frame[0] = JS::ObjectValue(*gen);
+  js::night::StageNightResume(gen, arg, js::GeneratorResumeKind::Next,
+                              frame + 1);
+  return callee->nonLazyScript()->externalTierWord();
+}
+
+uint32_t night_runtime_gen_next_finish(JSContext* cx, uint32_t framePtr) {
+  auto* gen = &LinMem<JS::Value>(framePtr)
+                   ->toObject()
+                   .as<js::AbstractGeneratorObject>();
+  if (!gen->isClosed()) {
+    gen->setClosed(cx);
+  }
+  return 0;
 }
 
 // ===========================================================================

@@ -1351,8 +1351,15 @@ impl OpcodeVisitor for Scan<'_, '_> {
             self.pop_e();
         }
         let prims = Self::result_prims(op);
-        for _ in 0..ndefs {
-            self.push_e(Entry::imm(prims));
+        for i in 0..ndefs {
+            // The awaited value, or the one passed to `next`, comes from code
+            // that the analysis doesn't connect to this op.
+            if i == 0 && matches!(op, Await | Yield | MaybeExtractAwaitValue) {
+                let received = self.const_entry(TypeSet::unresolved());
+                self.push_e(received);
+            } else {
+                self.push_e(Entry::imm(prims));
+            }
         }
     }
 

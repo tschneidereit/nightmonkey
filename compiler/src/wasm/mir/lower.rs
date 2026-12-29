@@ -68,7 +68,7 @@ use crate::wasm::baseline::layout::{
     ONRAMP_BACKOFF,
 };
 use crate::wasm::mir::abi::{
-    MAX_FIXED_SLOTS, CALLOBJ_CALLEE_OFFSET, CALLOBJ_ENCLOSING_OFFSET, ENV_CELL_ARMED, ENV_CELL_CLASS_WORD, ENV_CELL_GEN,
+    GEN_ENV_SLOT, GEN_RESUME_INDEX_RUNNING, GEN_RESUME_INDEX_SLOT, GEN_STACK_STORAGE_SLOT, MAX_FIXED_SLOTS, CALLOBJ_CALLEE_OFFSET, CALLOBJ_ENCLOSING_OFFSET, ENV_CELL_ARMED, ENV_CELL_CLASS_WORD, ENV_CELL_GEN,
     LAMBDA_CELL_GEN, LAMBDA_CELL_TEMPLATE,
     BINOP_BITAND, BINOP_BITNOT, BINOP_BITOR, BINOP_BITXOR, BINOP_DEC, BINOP_DIV, BINOP_INC,
     BINOP_LSH, BINOP_MOD, BINOP_MUL, BINOP_RSH, BINOP_SUB, BINOP_URSH, CLASS_WORD_SHALLOW,
@@ -88,7 +88,7 @@ use crate::wasm::mir::abi::{
     CONSTRUCT_CELL_FINALSHAPE, CONSTRUCT_CELL_PROTOSHAPE, CONSTRUCT_CELL_PROTO2PTR, CONSTRUCT_CELL_PROTO2SHAPE,
     IC_WAY_HOLDERPTR, IC_WAY_MONO_OFF, IC_WAY_RECVSHAPE,
     IC_WAY_ADDR_PLACEHOLDER, IC_PATCH_RELATIVE, NATIVE_SLOTS_OFFSET, SHAPE_BASESHAPE_OFFSET, BASESHAPE_CLASP_OFFSET,
-    BASESCRIPT_NIGHTFUNCINDEX_OFFSET, FUNC_FLAGS_SLOT_OFFSET, FUNCTION_FLAGS_CONSTRUCTOR, FUNC_ENV_SLOT_OFFSET, FUNC_SCRIPT_SLOT_OFFSET,
+    BASESCRIPT_NIGHTFUNCINDEX_OFFSET, FUNC_FLAGS_SLOT_OFFSET, FUNCTION_FLAGS_CONSTRUCTOR, FUNCTION_FLAGS_SELF_HOSTED, FUNC_ENV_SLOT_OFFSET, FUNC_SCRIPT_SLOT_OFFSET,
     SHAPE_FIXED_SLOTS_MASK_BITS, SHAPE_FIXED_SLOTS_SHIFT, JSCONTEXT_REALM_OFFSET,
     REALM_GLOBAL_OFFSET, CHUNK_STORE_BUFFER_OFFSET, CMP_EQ, CMP_GE, CMP_GT, CMP_LE, CMP_LT, CMP_NE, CMP_STRICTEQ, CMP_STRICTNE,
     ELEMENTS_FLAGS_BACK, ELEMENTS_FROZEN_FLAG, ELEMENTS_NON_PACKED_FLAG, ELEMENTS_INITLEN_BACK, FIXED_SLOTS_BASE, FLAGS_ALL, OBJ_CLASS_IDX_OFFSET, OBJ_ELEMENTS_OFFSET,
@@ -96,7 +96,7 @@ use crate::wasm::mir::abi::{
     SHAPE_OFFSET, VAL_GCTHING_TAG_MIN, ZONE_NEEDS_BARRIER_OFFSET,
 };
 use crate::wasm::translate::{
-    AtomTable, Helpers, APPEND_CACHE_ENTRY_BYTES, APPEND_CACHE_SIZE, BC_ARR_POP, BC_ARR_PUSH, BC_MAP_GET, BC_REGEXP_EXEC,
+    AtomTable, Helpers, APPEND_CACHE_ENTRY_BYTES, APPEND_CACHE_SIZE, BC_ARR_POP, BC_ARR_PUSH, BC_GENERATOR_NEXT, BC_MAP_GET, BC_REGEXP_EXEC,
     BC_REGEXP_TEST,
     ELEMENTS_POP_BAIL_MASK, INLINE_IC_STRIDE, MAGIC_GENERATOR_CLOSING, MAGIC_IS_CONSTRUCTING, MAGIC_UNINITIALIZED_LEXICAL, TAG_BIGINT_HI, TAG_BOOLEAN, TAG_CLEAR,
     TAG_INT32, TAG_MAGIC, TAG_NULL, TAG_OBJECT, TAG_STRING, TAG_SYMBOL, TAG_UNDEFINED,
@@ -279,6 +279,10 @@ const FUSED_ELEM_UNBOX: bool = true;
 /// cross a GC on the loop's expected path (`gc_only_off_path`).
 const HOT_CROSSINGS_ONLY: bool = true;
 
+/// The largest number of locals and operands that a suspend or resume copies
+/// inline.
+const GEN_INLINE_MAX: u32 = 16;
+
 /// Whether `name` is an accessor property of a builtin prototype whose getter the
 /// runtime's `BuiltinGetterRead` serves, and whether it gives a flag (or a size).
 fn builtin_getter(name: &str, typed_arrays: bool) -> Option<bool> {
@@ -287,6 +291,17 @@ fn builtin_getter(name: &str, typed_arrays: bool) -> Option<bool> {
         "size" | "byteLength" | "byteOffset" => Some(false),
         "dotAll" | "global" | "hasIndices" | "ignoreCase" | "multiline" | "sticky" | "unicode" | "unicodeSets" => Some(true),
         _ => None,
+    }
+}
+
+/// Whether a value of type `t` may be a GC thing once boxed.
+fn may_be_gc_thing(t: &MType) -> bool {
+    match t {
+        MType::I32(_) | MType::Int(_) | MType::F64(_) | MType::Bool => false,
+        MType::Val(v) => !v.tags.subset_of(
+            TagSet::NUMBER.union(TagSet::prims(PRIM_UNDEFINED | PRIM_NULL | PRIM_BOOLEAN)).union(TagSet::MAGIC),
+        ),
+        _ => true,
     }
 }
 
@@ -2541,9 +2556,15 @@ impl<'a> Lower<'a> {
                 self.i32c(0)
             };
             let ops = self.add_off(vp, l.operand_base());
-            self.call(self.h.gen_restore, &[self.cx, rgen, lp, nl, ep, ops], &[Type::I32]);
             let depth = *self.f.frame.depths.get(&pc).ok_or("lowering: no depth at a resume root")?;
             let saved = depth.checked_sub(3).ok_or("lowering: a resume landing below depth 3")?;
+            let restored = self.body.add_block();
+            if l.nlocals + saved <= GEN_INLINE_MAX {
+                self.gen_restore_inline(rgen, saved, restored);
+            }
+            self.call(self.h.gen_restore, &[self.cx, rgen, lp, nl, ep, ops], &[Type::I32]);
+            self.terminate(Terminator::Br { target: Self::to(restored) });
+            self.cur = restored;
             self.store_i64(vp, l.operand(saved), rarg);
             self.store_i64(vp, l.operand(saved + 1), rgen);
             let kind = self.box_tagged(TAG_INT32, rkind);
@@ -2580,6 +2601,99 @@ impl<'a> Lower<'a> {
         let argc = self.argc;
         self.tail_to_baseline(argc);
         Ok(())
+    }
+
+    /// `NightGenRestore` inline, continuing at `restored`. The current block
+    /// after it is for when the zone needs barriers.
+    fn gen_restore_inline(&mut self, gen: Value, saved: u32, restored: Block) {
+        let l = self.layout;
+        let vp = self.vp;
+        let (inline_b, barrier_b) = (self.body.add_block(), self.body.add_block());
+        let needs = self.is_marking();
+        self.cond_br(needs, Self::to(barrier_b), Self::to(inline_b));
+        self.cur = inline_b;
+        let obj = self.un(Operator::I32WrapI64, gen, Type::I32);
+        let elements = self.gen_storage(obj).1;
+        for j in 0..l.nlocals {
+            let v = self.load_i64(elements, 8 * j);
+            self.store_i64(vp, l.local(j), v);
+        }
+        for k in 0..saved {
+            let v = self.load_i64(elements, 8 * (l.nlocals + k));
+            self.store_i64(vp, l.operand(k), v);
+        }
+        let zero = self.i32c(0);
+        self.set_elem_header(elements, ELEMENTS_INITLEN_BACK, zero);
+        if self.plain_env || self.own_env {
+            let env = self.load_i64(obj, FIXED_SLOTS_BASE + 8 * GEN_ENV_SLOT);
+            self.store_i64(vp, l.env(), env);
+        }
+        let running = self.i64c((TAG_INT32 << 32) | u64::from(GEN_RESUME_INDEX_RUNNING));
+        self.store_i64(obj, FIXED_SLOTS_BASE + 8 * GEN_RESUME_INDEX_SLOT, running);
+        self.terminate(Terminator::Br { target: Self::to(restored) });
+        self.cur = barrier_b;
+    }
+
+    /// The array that a generator object saves its frame in, and the array's
+    /// elements.
+    fn gen_storage(&mut self, gen: Value) -> (Value, Value) {
+        let storage = self.load_i32(gen, FIXED_SLOTS_BASE + 8 * GEN_STACK_STORAGE_SLOT);
+        let elements = self.load_i32(storage, OBJ_ELEMENTS_OFFSET);
+        (storage, elements)
+    }
+
+    /// `NightGenSuspend` inline, for the frame's `values` to save, each with
+    /// whether it may be a GC thing, continuing at `suspended`. The current block
+    /// after it is for when a barrier is needed.
+    fn gen_suspend_inline(
+        &mut self,
+        gen: Value,
+        index: u32,
+        env: Option<Value>,
+        values: &[(Value, bool)],
+        suspended: Block,
+    ) {
+        let (inline_b, other_b) = (self.body.add_block(), self.body.add_block());
+        let obj = self.un(Operator::I32WrapI64, gen, Type::I32);
+        let (storage, elements) = self.gen_storage(obj);
+        if let Some(env) = env {
+            let current = self.load_i64(obj, FIXED_SLOTS_BASE + 8 * GEN_ENV_SLOT);
+            let same = self.bin(Operator::I64Eq, current, env, Type::I32);
+            self.check(same, other_b);
+        }
+        let mut gc_values = values.iter().filter(|&&(_, may_be_gc)| may_be_gc).peekable();
+        if gc_values.peek().is_some() {
+            let mask = self.i32c(NOT_CHUNK_MASK);
+            let chunk = self.bin(Operator::I32And, storage, mask, Type::I32);
+            let store_buffer = self.load_i32(chunk, CHUNK_STORE_BUFFER_OFFSET);
+            let tenured_b = self.body.add_block();
+            self.cond_br(store_buffer, Self::to(inline_b), Self::to(tenured_b));
+            self.cur = tenured_b;
+            let min = self.i32c(VAL_GCTHING_TAG_MIN);
+            for &(v, _) in gc_values {
+                let (gc_b, next_b) = (self.body.add_block(), self.body.add_block());
+                let tag = self.tag_of(v);
+                let is_gc = self.bin(Operator::I32GeU, tag, min, Type::I32);
+                self.cond_br(is_gc, Self::to(gc_b), Self::to(next_b));
+                self.cur = gc_b;
+                let cell = self.un(Operator::I32WrapI64, v, Type::I32);
+                let chunk = self.bin(Operator::I32And, cell, mask, Type::I32);
+                let nursery = self.load_i32(chunk, CHUNK_STORE_BUFFER_OFFSET);
+                self.cond_br(nursery, Self::to(other_b), Self::to(next_b));
+                self.cur = next_b;
+            }
+        }
+        self.terminate(Terminator::Br { target: Self::to(inline_b) });
+        self.cur = inline_b;
+        for (i, &(v, _)) in values.iter().enumerate() {
+            self.store_i64(elements, 8 * u32::try_from(i).unwrap(), v);
+        }
+        let n = self.i32c(u32::try_from(values.len()).unwrap());
+        self.set_elem_header(elements, ELEMENTS_INITLEN_BACK, n);
+        let index = self.i64c((TAG_INT32 << 32) | u64::from(index));
+        self.store_i64(obj, FIXED_SLOTS_BASE + 8 * GEN_RESUME_INDEX_SLOT, index);
+        self.terminate(Terminator::Br { target: Self::to(suspended) });
+        self.cur = other_b;
     }
 
     fn enter_onramp(&mut self, pc: Pc, root: mir::Block) -> R<()> {
@@ -4096,6 +4210,7 @@ impl<'a> Lower<'a> {
                 let t = self.edge(inst, 0, &[v])?;
                 self.terminate(Terminator::Br { target: t });
                 self.cur = slow;
+                self.check_builtin_next(inst, a[0])?;
                 let live = self.live_across(inst);
                 let (r, v) = self.gc_call(self.h.iter_step, &[a[0], a[1]], &live)?;
                 self.epoch_same = None;
@@ -4852,7 +4967,7 @@ impl<'a> Lower<'a> {
                         (f, vec![a[1], a[0]])
                     }
                     RtOp::AsyncReject => (h.async_reject, vec![a[2], a[0], a[1]]),
-                    RtOp::CanSkipAwait => (h.can_skip_await, vec![a[0]]),
+                    RtOp::CanSkipAwait => (h.can_skip_await, vec![self.sp, a[0]]),
                     RtOp::MaybeExtractAwait => {
                         let can = self.un(Operator::I32WrapI64, a[1], Type::I32);
                         (h.maybe_extract_await, vec![a[0], can])
@@ -9447,6 +9562,9 @@ impl<'a> Lower<'a> {
             self.body.add_block(),
         );
         let ok = self.body.add_blockparam(join, Type::I32);
+        if argc <= 1 && !iter && self.names_atom("next") {
+            self.gen_next_arm(ops[0], frame, argc, HEADROOM, join);
+        }
         self.cond_br(direct, Self::to(direct_b), Self::to(generic_b));
 
         self.cur = direct_b;
@@ -9556,6 +9674,81 @@ impl<'a> Lower<'a> {
         let post = self.epoch();
         let same = self.bin(Operator::I32Eq, call_pre, post, Type::I32);
         self.clean_or_dirty(inst, ok, same, &[result])
+    }
+
+    /// The arm of `js_call_op` for `Generator.prototype.next`, with the call's
+    /// operands stored at `frame`: resume the generator's compiled body
+    /// directly. Continues with the block for every other call.
+    fn gen_next_arm(&mut self, callee: Value, frame: u32, argc: u32, headroom: u32, join: Block) {
+        /// The most that `night_runtime_gen_next_stage` writes: the generator,
+        /// the frame's head, 8 formals and the resume descriptor.
+        const STAGED_BYTES: u32 = 8 * (1 + 2 + 8 + 3);
+        let base = self.add_off(self.vp, frame);
+        let staged_top = self.add_off(self.vp, frame + STAGED_BYTES);
+        let is_next = self.builtin_is(callee, BC_GENERATOR_NEXT);
+        let fits = self.stack_fits(staged_top, headroom);
+        let try_it = self.bin(Operator::I32And, is_next, fits, Type::I32);
+        let (stage_b, run_b, finish_b, other_b) = (
+            self.body.add_block(),
+            self.body.add_block(),
+            self.body.add_block(),
+            self.body.add_block(),
+        );
+        self.cond_br(try_it, Self::to(stage_b), Self::to(other_b));
+        self.cur = stage_b;
+        let argc_v = self.i32c(argc);
+        let funcidx = self.call1(self.h.gen_next_stage, &[self.cx, base, argc_v], Type::I32);
+        self.cond_br(funcidx, Self::to(run_b), Self::to(other_b));
+
+        self.cur = run_b;
+        self.set_call_site(frame + 8, 0);
+        let sp = self.add_off(base, 8);
+        let zero = self.i32c(0);
+        let top = self.add_off(self.vp, frame + 8 * (argc + 2));
+        let undef = self.i64c(UNDEF);
+        // Bodies sit `N` table slots below their adapters (`wasm/mod.rs`).
+        let off = self.i32c(u32::MAX);
+        self.body_off_patches.push(off);
+        let body_idx = self.bin(Operator::I32Sub, funcidx, off, Type::I32);
+        let args = self
+            .body
+            .arg_pool
+            .from_iter([self.cx, sp, zero, top, zero, undef, body_idx].into_iter());
+        let tys = self.body.type_pool.from_iter([Type::I32, Type::I32].into_iter());
+        let call = self.push_val(ValueDef::Operator(
+            Operator::CallIndirect {
+                sig_index: self.h.night_abi_sig2,
+                table_index: self.h.indirect_table,
+            },
+            args,
+            tys,
+        ));
+        let err = self.push_val(ValueDef::PickOutput(call, 0, Type::I32));
+        let ok = self.un(Operator::I32Eqz, err, Type::I32);
+        // A body that completes a forced `return()` returns without closing
+        // the generator, which is then still running.
+        let gen = self.load_i32(base, 0);
+        let state = self.load_i64(gen, FIXED_SLOTS_BASE + 8 * GEN_RESUME_INDEX_SLOT);
+        let running = self.i64c((TAG_INT32 << 32) | u64::from(GEN_RESUME_INDEX_RUNNING));
+        let running = self.bin(Operator::I64Eq, state, running, Type::I32);
+        let close = self.bin(Operator::I32Or, err, running, Type::I32);
+        self.cond_br(
+            close,
+            Self::to(finish_b),
+            BlockTarget {
+                block: join,
+                args: vec![ok],
+            },
+        );
+        self.cur = finish_b;
+        self.call1(self.h.gen_next_finish, &[self.cx, base], Type::I32);
+        self.terminate(Terminator::Br {
+            target: BlockTarget {
+                block: join,
+                args: vec![ok],
+            },
+        });
+        self.cur = other_b;
     }
 
     /// `js_call_op` for a callee of a known compiled script at `addr`: no
@@ -10712,6 +10905,31 @@ impl<'a> Lower<'a> {
         self.check(ok, slow);
     }
 
+    /// Take `iter.step`'s fail edge unless `next` may be one that the helper
+    /// handles: a function of the engine's own, but not a generator's `next`.
+    fn check_builtin_next(&mut self, inst: mir::Inst, next: Value) -> R<()> {
+        let fail = self.body.add_block();
+        let tag = self.tag_of(next);
+        let is_obj = self.tag_is(tag, TAG_OBJECT as u32);
+        self.check(is_obj, fail);
+        // For an object of another class, the word that is tested is arbitrary.
+        // The helper checks everything itself.
+        let fun = self.un(Operator::I32WrapI64, next, Type::I32);
+        let flags = self.load_i32(fun, FUNC_FLAGS_SLOT_OFFSET);
+        let bit = self.i32c(FUNCTION_FLAGS_SELF_HOSTED);
+        let own = self.bin(Operator::I32And, flags, bit, Type::I32);
+        self.check(own, fail);
+        let resume = self.builtin_is(next, BC_GENERATOR_NEXT);
+        let other = self.un(Operator::I32Eqz, resume, Type::I32);
+        self.check(other, fail);
+        let helper = self.cur;
+        self.cur = fail;
+        let f = self.edge(inst, 1, &[])?;
+        self.terminate(Terminator::Br { target: f });
+        self.cur = helper;
+        Ok(())
+    }
+
     /// `slow` if an interrupt is pending.
     fn check_no_interrupt(&mut self, slow: Block) {
         let bits = self.host_addr(|h| h.interrupt_bits, self.h.strlit_slot + region_shape::STRLIT_INTERRUPT_ADDR_OFF);
@@ -11421,18 +11639,29 @@ impl<'a> Lower<'a> {
                 *b = Some(undef);
             }
         }
-        self.write_frame(&boxed, nargs, nlocals)?;
         let l = self.layout;
-        let env = if self.plain_env || self.own_env {
-            self.frame_env()
-        } else {
-            self.i64c(0)
-        };
+        let has_env = self.plain_env || self.own_env;
+        let env = if has_env { self.frame_env() } else { self.i64c(0) };
+        let suspended = self.body.add_block();
+        if nlocals + saved <= GEN_INLINE_MAX {
+            let first_op = nlead + nlocals as usize + 1;
+            let values: Vec<(Value, bool)> = (nlead..nlead + nlocals as usize)
+                .chain(first_op..first_op + saved as usize)
+                .map(|i| match boxed[i] {
+                    Some(v) => (v, may_be_gc_thing(&self.ty(d.args[i]))),
+                    None => (undef, false),
+                })
+                .collect();
+            self.gen_suspend_inline(g, index, has_env.then_some(env), &values, suspended);
+        }
+        self.write_frame(&boxed, nargs, nlocals)?;
         let lp = self.add_off(self.vp, l.local_base());
         let nl = self.i32c(l.nlocals);
         let ops = self.add_off(self.vp, l.operand_base());
         let (kv, dv) = (self.i32c(index), self.i32c(saved));
         self.call(self.h.gen_suspend, &[self.cx, g, kv, lp, nl, ops, dv, env], &[Type::I32]);
+        self.terminate(Terminator::Br { target: Self::to(suspended) });
+        self.cur = suspended;
         self.store_i64(self.retval_out, 0, rv);
         let z = self.i32c(0);
         self.ret(z);

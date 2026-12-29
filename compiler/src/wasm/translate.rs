@@ -254,7 +254,7 @@ pub struct Helpers {
     /// `night_runtime_async_reject(cx, top, gen i64, reason i64, stack i64) -> ok`:
     /// `JSOp::AsyncReject` -- reject the result promise (to the out-slot).
     pub async_reject: Func,
-    /// `night_runtime_can_skip_await(cx, top, val i64) -> ok`: `JSOp::CanSkipAwait`
+    /// `night_runtime_can_skip_await(cx, top, sp i32, val i64) -> ok`: `JSOp::CanSkipAwait`
     /// -- boolean to the out-slot.
     pub can_skip_await: Func,
     /// `night_runtime_maybe_extract_await(cx, top, val i64, canSkip i32) -> ok`:
@@ -774,6 +774,14 @@ pub struct Helpers {
     pub create_suppressed_error: Func,
     /// `(cx, top, gen i64, val i64, kind i64) -> ok`: `JSOp::Resume`.
     pub resume: Func,
+    /// `night_runtime_gen_next_stage(cx, frame i32, argc i32) -> i32`: turn the
+    /// frame of a call of `Generator.prototype.next` into that of the
+    /// generator's own compiled function, resuming it. Returns the function's
+    /// table index, or 0 without any effect if the generator can't be resumed.
+    pub gen_next_stage: Func,
+    /// `night_runtime_gen_next_finish(cx, frame i32)`: close the generator, whose
+    /// body threw or completed a forced `return()`.
+    pub gen_next_finish: Func,
 }
 
 /// A monotonically-incrementing dense-index allocator: `next()` claims the next
@@ -1226,6 +1234,8 @@ pub const BC_REGEXP_EXEC: u32 = 27;
 pub const BC_REGEXP_TEST: u32 = 28;
 /// `Map.prototype.get`: the inline map lookup's callee identity.
 pub const BC_MAP_GET: u32 = 29;
+/// `Generator.prototype.next`.
+pub const BC_GENERATOR_NEXT: u32 = 30;
 pub use crate::region_shape::BUILTIN_CELL_COUNT as BC_COUNT;
 const SHAPE_BASESHAPE_OFFSET: u32 = 0; // Shape::offsetOfBaseShape (header word)
 const BASESHAPE_CLASP_OFFSET: u32 = 0; // BaseShape::offsetOfClasp (header word)
@@ -3212,8 +3222,12 @@ mod tests {
         // async_reject: (cx, top, gen i64, reason i64, stack i64) -> ok
         // (= sete_sig shape).
         let async_reject = stub(&mut m, sete_sig, true, "night_runtime_async_reject");
-        // can_skip_await: (cx, top, val i64) -> ok (= tonum_sig shape).
-        let can_skip_await = stub(&mut m, tonum_sig, true, "night_runtime_can_skip_await");
+        // can_skip_await: (cx, top, sp i32, val i64) -> ok
+        let can_skip_sig = m.signatures.push(SignatureData {
+            params: vec![Type::I32, Type::I32, Type::I32, Type::I64],
+            returns: vec![Type::I32],
+        });
+        let can_skip_await = stub(&mut m, can_skip_sig, true, "night_runtime_can_skip_await");
         // maybe_extract_await: (cx, top, val i64, canSkip i32) -> ok.
         let maybe_extract_sig = m.signatures.push(SignatureData {
             params: vec![Type::I32, Type::I32, Type::I64, Type::I32],
@@ -3598,6 +3612,10 @@ mod tests {
         let s = sig(&mut m, &[W, W, J, J], W);
         let create_suppressed_error =
             stub(&mut m, s, true, "night_runtime_create_suppressed_error");
+        let s = sig(&mut m, &[W, W, W], W);
+        let gen_next_stage = stub(&mut m, s, true, "night_runtime_gen_next_stage");
+        let s = sig(&mut m, &[W, W], W);
+        let gen_next_finish = stub(&mut m, s, true, "night_runtime_gen_next_finish");
         let s = sig(&mut m, &[W, W, J, J, J], W);
         let resume = stub(&mut m, s, true, "night_runtime_resume");
         // fun_with_proto: (cx, top, env i64, proto i64, script i32, funcIndex i32)
@@ -4036,6 +4054,8 @@ mod tests {
                 take_dispose_capability,
                 create_suppressed_error,
                 resume,
+                gen_next_stage,
+                gen_next_finish,
                 gen_is_closing,
                 mir_stress,
                 slots_covered,

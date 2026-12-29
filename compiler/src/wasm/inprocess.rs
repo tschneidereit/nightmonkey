@@ -747,6 +747,8 @@ mod tests {
         "night_runtime_take_dispose_capability",
         "night_runtime_create_suppressed_error",
         "night_runtime_resume",
+        "night_runtime_gen_next_stage",
+        "night_runtime_gen_next_finish",
         "night_runtime_regex_ci_compare",
     ];
 

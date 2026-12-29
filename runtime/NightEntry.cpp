@@ -360,6 +360,29 @@ bool IsNightResumable(AbstractGeneratorObject* gen) {
          callee.nonLazyScript()->externalTierWord() != 0;
 }
 
+void StageNightResume(AbstractGeneratorObject* gen, const JS::Value& arg,
+                      GeneratorResumeKind kind, JS::Value* sp) {
+  JSFunction* callee = &gen->callee();
+  uint32_t nargs = callee->nargs();
+  sp[0] = ObjectValue(*callee);
+  // The resume sentinel: a generator body's entry dispatch re-enters the
+  // state machine when the frame `this` is this magic (never a legit fresh
+  // `this`), avoiding an extra ABI param on every ordinary call.
+  sp[1] = JS::MagicValue(JS_GENERATOR_CLOSING);
+  // Formal slots are never read on resume (the frontend routes formals
+  // through bindings captured before InitialYield). `undefined` keeps the
+  // scanned region valid.
+  for (uint32_t i = 0; i < nargs; i++) {
+    sp[2 + i] = JS::UndefinedValue();
+  }
+  JS::Value* frameTop = sp + 2 + nargs;
+  uint32_t* desc = reinterpret_cast<uint32_t*>(frameTop);
+  desc[0] = gen->resumeIndex();
+  desc[1] = uint32_t(kind);
+  frameTop[1] = ObjectValue(*gen);
+  frameTop[2] = arg;
+}
+
 // Re-enter a compiled generator body at its saved resume index. The body's
 // entry dispatcher restores the saved frame state via NightGenRestore, so this
 // only stages callee/this and calls. After the call the generator is either
@@ -388,24 +411,8 @@ static EnterNightStatus ResumeBody(JSContext* cx,
     ReportOverRecursed(cx);
     return EnterNightStatus::Error;
   }
-  sp[0] = ObjectValue(*callee);
-  // The resume sentinel: a generator body's entry dispatch re-enters the
-  // state machine when the frame `this` is this magic (never a legit fresh
-  // `this`), avoiding an extra ABI param on every ordinary call.
-  sp[1] = JS::MagicValue(JS_GENERATOR_CLOSING);
-  // Formal slots are never read on resume (the frontend routes formals
-  // through bindings captured before InitialYield); undefined keeps the
-  // scanned region valid.
-  for (uint32_t i = 0; i < nargs; i++) {
-    sp[2 + i] = JS::UndefinedValue();
-  }
+  StageNightResume(genObj, arg, IntToResumeKind(kindVal.toInt32()), sp);
   stack.setTop(frameTop);
-
-  uint32_t* desc = reinterpret_cast<uint32_t*>(frameTop);
-  desc[0] = genObj->resumeIndex();
-  desc[1] = uint32_t(kindVal.toInt32());
-  frameTop[1] = ObjectValue(*genObj);
-  frameTop[2] = arg;
 
   uint64_t retval = 0;
   js::nightrt::AutoEntryFrame entry(cx, sp, 0);

@@ -51,6 +51,11 @@ EnterNightStatus NightApplyOrCall(JSContext* cx, const JS::Value& targetv,
 // because the saved stack-storage layout is the AOT's own.
 bool IsNightResumable(AbstractGeneratorObject* gen);
 
+// Write the frame that resumes `gen`'s compiled body at `sp`: the head, the
+// formals and, above them, the resume descriptor that the body reads. Leaf.
+void StageNightResume(AbstractGeneratorObject* gen, const JS::Value& arg,
+                      GeneratorResumeKind kind, JS::Value* sp);
+
 // The interpreter Resume hook: re-enter a compiled generator body at its
 // saved resume index.
 EnterNightStatus EnterNightResume(JSContext* cx,
