@@ -43,6 +43,10 @@ most, with 1.1%. A profile finds the functions that matter.
 of the executed instructions as hot, and not those with 95%, saved 0.2% of the
 instructions for 1.8% more code.
 
+**Treating functions with unknown indirect callers like hot ones.** The code grew by
+2.5 to 3.2% for at most 1.1% fewer instructions. mandreel, the program with the
+problem, gained as much from the higher size limit alone, which they have now.
+
 **Not compiling functions that can't run anymore.** After the top level has run,
 at most 2% of the bytecode belongs to functions that nothing in the heap can
 reach. Bundlers keep each module's wrapper function in a table.
@@ -75,6 +79,25 @@ time are 0.8% of graphql's instructions.
 **Keeping a live value in the same frame slot across calls.** 0.1% less machine
 code. The rules about which slots are valid when a GC runs are easy to break, so a
 small gain isn't worth a change there.
+
+**Operations on raw numbers in inlined callees.** Primitive operations on operands
+known to be numbers, in functions that are inlined, were compiled without boxing.
+Octane's mandreel executed 2% fewer Wasm values, and no other program changed,
+because few inlined functions compute with their arguments. This could change if
+more numeric functions are inlined.
+
+**No layout guard on `this` at function entry.** Each field access then checks for
+itself. espree needed 42% fewer instructions and rxjs 10% fewer, but richards 26%
+more, OfflineAssembler 14%, deltablue 12% and typescript 10%. Giving more objects a
+layout gets espree's gain without the losses. A choice per class could still help
+rxjs.
+
+**No type claim for a field if any function writes a value of unknown type to it.**
+deltablue needed 2% more instructions and bigdenary 1% more. Now only the writes of
+the constructor count.
+
+**The layout of the nearest known parent for objects of unknown subclasses.** No
+program changed. They get the layout of the constructor that creates them.
 
 ## Types from outside
 
@@ -136,6 +159,17 @@ slower. This is worth another look once both support them.
   1% more in react-ssr.
 - A fixed operand order for commutative operations: no change after gzip.
 - More uniform function indices: at most 0.4% after gzip.
+
+## Regular expressions
+
+**Testing the first characters in the loop that skips to a possible match.**
+regex-dna needed the same number of instructions, because its loop advances by 8
+characters without testing any. This needs a program whose loop finds many
+candidates.
+
+**A higher size limit for regexps found in the heap.** With 1 MB instead of 512 KB,
+marked needed 4% fewer instructions, but its Wasm grew by 90%. This needs more
+compact code for regexps first.
 
 ## Snapshots and backends
 
