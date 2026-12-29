@@ -1,6 +1,9 @@
 // The constructor of `Middle` isn't inlined because of its `finally`. Its `super` call finds out
 // from `new.target` for which class to make an object, and compares only four subclasses.
 // `Later` is evaluated after the snapshot, and has a layout with six fields all the same.
+// mir: construct [^\n]* 4, \d+ ->
+// mir: construct [^\n]* 4294967295, 0 ->
+// mir: construct [^\n]* 6, \d+ ->
 
 function same(got, want) {
   if (got !== want) throw new Error(`got ${String(got)}, want ${String(want)}`);

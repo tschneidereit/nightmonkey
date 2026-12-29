@@ -672,7 +672,8 @@ pub fn cleared_locals(script: &Script) -> std::collections::BTreeSet<u32> {
 /// The `GetElem`s with a variable index whose value the ops that follow in the
 /// block first test in a way that tells `undefined` apart: compare it with that,
 /// branch on it or take its type, also after storing it in locals. Such code
-/// often reads past the end of an array on purpose.
+/// often reads past the end of an array on purpose. So does `a[i] |= x`, which can
+/// fill an array that starts empty.
 pub fn tested_elems(script: &Script) -> std::collections::BTreeSet<Pc> {
     use JSOp::*;
     let ops = script.parser().visit(Collect { ops: vec![] }).ops;
@@ -737,9 +738,29 @@ pub fn tested_elems(script: &Script) -> std::collections::BTreeSet<Pc> {
         }
         false
     };
+    // Whether the element is the left operand of a `|` whose result is stored.
+    let is_or_assigned = |at: usize| {
+        if ops[at - 1].op != Dup2 {
+            return false;
+        }
+        // The number of operands from the element on.
+        let mut n = 1;
+        for (k, o) in ops.iter().enumerate().skip(at + 1).take(40) {
+            if targets.contains(&o.pc) || !o.targets.is_empty() {
+                return false;
+            }
+            if o.nuses >= n {
+                let mut next = ops[k + 1..].iter().filter(|o| o.op != NopIsAssignOp);
+                let stored = next.next().is_some_and(|o| matches!(o.op, SetElem | StrictSetElem));
+                return o.op == BitOr && n == 2 && stored;
+            }
+            n = n - o.nuses + o.ndefs;
+        }
+        false
+    };
     let is_constant = |op| matches!(op, Zero | One | Int8 | Uint16 | Uint24 | Int32 | String);
     (1..ops.len())
-        .filter(|&i| ops[i].op == GetElem && !is_constant(ops[i - 1].op) && is_tested(i))
+        .filter(|&i| ops[i].op == GetElem && !is_constant(ops[i - 1].op) && (is_tested(i) || is_or_assigned(i)))
         .map(|i| ops[i].pc)
         .collect()
 }

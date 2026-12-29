@@ -832,6 +832,65 @@ b10:\n  exit.throw pc=0 this=v1 args=[v2, v3] locals=[] rval=v1 stack=[]\n}}\n"
     )
 }
 
+/// A function of three unknown arguments that runs `body` in b0.
+fn three_args(body: &str) -> String {
+    format!(
+        "module {{\n}}\nfunc @s1 (formals=3, locals=0, depths={{0:0}}) {{\n  root entry b0\n\
+b0(v0: obj{{Function(s1)}}, v1: val, v2: val, v3: val, v4: val):\n{body}\
+b9:\n  exit pc=0 this=v1 args=[v2, v3, v4] locals=[] rval=v1 stack=[]\n\
+b10:\n  exit.throw pc=0 this=v1 args=[v2, v3, v4] locals=[] rval=v1 stack=[]\n}}\n"
+    )
+}
+
+/// `three_args` with guards `first` and `second` of `v2`, optimized.
+fn two_int32_guards(first: &str, second: &str) -> String {
+    optimized(&three_args(&format!(
+        "  guard.unbox.{first} v2 -> ok b1(v20: i32), fail b9\n\
+b1(v20: i32):\n  guard.unbox.{second} v2 -> ok b2(v21: i32), fail b9\n\
+b2(v21: i32):\n  v22 = i32.and v20, v21\n  v23 = box v22\n  return v23\n"
+    )))
+}
+
+/// A number that was converted to an int32 isn't proven to be one, but an int32
+/// is its own ToInt32.
+#[test]
+fn to_int32_does_not_prove_an_int32() {
+    let text = two_int32_guards("to_int32", "i32");
+    assert!(text.contains("guard.unbox.i32 v2"), "{text}");
+    let text = two_int32_guards("i32", "to_int32");
+    assert!(!text.contains("to_int32"), "{text}");
+}
+
+/// The output of `guard.unbox.to_int32` isn't its operand, unlike that of another
+/// unboxing.
+#[test]
+fn to_int32_is_another_value() {
+    let from_param = |kind: &str| {
+        let m = parse_ok(&three_args(&format!(
+            "  guard.unbox.{kind} v2 -> ok b1(v20: i32), fail b9\nb1(v20: i32):\n  v21 = box v20\n  return v21\n"
+        )));
+        let f = &m.funcs[0];
+        let (entry, ok) = (f.layout[0], f.layout[1]);
+        let preds = std::collections::BTreeMap::from([(ok, vec![f.terminator(entry).unwrap()])]);
+        let returned = f.insts[f.terminator(ok).unwrap()].args[0];
+        crate::mir::mem::root(f, returned, &preds) == f.blocks[entry].params[2]
+    };
+    assert!(from_param("i32"));
+    assert!(!from_param("to_int32"));
+}
+
+/// ToInt32 of the double made from the result of `>>>` is that result's low bits.
+#[test]
+fn to_int32_of_a_converted_integer() {
+    let text = optimized(&three_args(
+        "  guard.unbox.i32 v2 -> ok b1(v20: i32), fail b9\n\
+b1(v20: i32):\n  v21 = i32.ushr v20, v20\n  v22: f64 = int.to_f64 v21\n  v23 = to_int32 v22\n\
+  v24 = i32.xor v23, v20\n  v25 = box v24\n  return v25\n",
+    ));
+    assert!(!text.contains("int.to_f64"), "{text}");
+    assert!(text.contains("to_int32 v21"), "{text}");
+}
+
 #[test]
 fn store_forwards_to_load() {
     // `v4.x = 7; return v4.x`: the load is the stored value.

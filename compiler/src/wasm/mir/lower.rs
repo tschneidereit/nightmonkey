@@ -1433,7 +1433,11 @@ impl<'a> Lower<'a> {
         }
         let &g = f.blocks[e.block].insts.first()?;
         let Opcode::GuardUnbox(kind) = f.insts[g].op else { return None };
-        (f.insts[g].args[0] == p && f.inst_frame[g] == f.inst_frame[inst] && self.plain_guard(g)).then_some((g, kind, p))
+        (kind != UnboxKind::ToInt32
+            && f.insts[g].args[0] == p
+            && f.inst_frame[g] == f.inst_frame[inst]
+            && self.plain_guard(g))
+        .then_some((g, kind, p))
     }
 
     /// `load_elem` whose `ok` block begins with `guard.unbox kind` of the
@@ -1488,7 +1492,7 @@ impl<'a> Lower<'a> {
                 UnboxKind::Bool => TAG_BOOLEAN,
                 UnboxKind::Obj => TAG_OBJECT,
                 UnboxKind::Str => TAG_STRING,
-                UnboxKind::F64Num => unreachable!(),
+                UnboxKind::F64Num | UnboxKind::ToInt32 => unreachable!(),
             };
             let hit = self.body.add_block();
             let is_k = self.tag_is(tag, want as u32);
@@ -1530,20 +1534,78 @@ impl<'a> Lower<'a> {
         x
     }
 
-    /// JS ToInt32 of an f64: its integer part modulo 2^32. `x - trunc(x /
-    /// 2^32) * 2^32` is exact for every finite `x` (scaling by a power of
-    /// two is exact, and the difference fits `x`'s precision), and brings
-    /// it within (-2^32, 2^32), where a saturating i64 truncation and a
-    /// wrap finish the job. NaN and the infinities come out as NaN, which
-    /// truncates to 0, as ToInt32 wants.
+    /// JS ToInt32 of an f64: its integer part modulo 2^32. If that fits an i64,
+    /// a truncation and a wrap suffice. NaN truncates to 0.
+    ///
+    /// The truncation saturates for a larger value. `x - trunc(x / 2^32) * 2^32`
+    /// is then exact (scaling by a power of two is exact, and the difference fits
+    /// `x`'s precision) and within (-2^32, 2^32). The infinities become NaN.
     fn to_int32(&mut self, x: Value) -> Value {
+        let (large, join) = (self.body.add_block(), self.body.add_block());
+        let r = self.body.add_blockparam(join, Type::I32);
+        let i = self.un(Operator::I64TruncSatF64S, x, Type::I64);
+        let low = self.un(Operator::I32WrapI64, i, Type::I32);
+        // 0 for the largest i64 and 1 for the smallest.
+        let k = self.i64c(i64::MIN as u64 + 1);
+        let from_max = self.bin(Operator::I64Add, i, k, Type::I64);
+        let two = self.i64c(2);
+        let saturated = self.bin(Operator::I64LtU, from_max, two, Type::I32);
+        self.cond_br(saturated, Self::to(large), BlockTarget { block: join, args: vec![low] });
+        self.cur = large;
         let two32 = self.f64c(4294967296f64.to_bits());
         let q = self.bin(Operator::F64Div, x, two32, Type::F64);
         let qt = self.un(Operator::F64Trunc, q, Type::F64);
         let m = self.bin(Operator::F64Mul, qt, two32, Type::F64);
-        let r = self.bin(Operator::F64Sub, x, m, Type::F64);
-        let i = self.un(Operator::I64TruncSatF64S, r, Type::I64);
-        self.un(Operator::I32WrapI64, i, Type::I32)
+        let d = self.bin(Operator::F64Sub, x, m, Type::F64);
+        let i = self.un(Operator::I64TruncSatF64S, d, Type::I64);
+        let low = self.un(Operator::I32WrapI64, i, Type::I32);
+        self.terminate(Terminator::Br { target: BlockTarget { block: join, args: vec![low] } });
+        self.cur = join;
+        r
+    }
+
+    /// ToInt32 of a boxed number.
+    fn number_to_int32(&mut self, v: Value) -> Value {
+        let dbl = self.body.add_block();
+        let (join, r) = self.int32_or(v, dbl);
+        self.cur = dbl;
+        self.double_to_int32(v, join);
+        self.cur = join;
+        r
+    }
+
+    /// ToInt32 of boxed `v`, going to `fail` if it isn't a number.
+    fn unbox_to_int32(&mut self, v: Value, fail: waffle::Block) -> Value {
+        let (other, dbl) = (self.body.add_block(), self.body.add_block());
+        let (join, r) = self.int32_or(v, other);
+        self.cur = other;
+        let tag = self.tag_of(v);
+        let k = self.i32c(TAG_INT32 as u32);
+        let is = self.bin(Operator::I32LtU, tag, k, Type::I32);
+        self.cond_br(is, Self::to(dbl), Self::to(fail));
+        self.cur = dbl;
+        self.double_to_int32(v, join);
+        self.cur = join;
+        r
+    }
+
+    /// Goes to `other` if boxed `v` isn't an int32, else to the returned block
+    /// with its payload as the param.
+    fn int32_or(&mut self, v: Value, other: waffle::Block) -> (waffle::Block, Value) {
+        let join = self.body.add_block();
+        let r = self.body.add_blockparam(join, Type::I32);
+        let tag = self.tag_of(v);
+        let is_int = self.tag_is(tag, TAG_INT32 as u32);
+        let low = self.un(Operator::I32WrapI64, v, Type::I32);
+        self.cond_br(is_int, BlockTarget { block: join, args: vec![low] }, Self::to(other));
+        (join, r)
+    }
+
+    /// Goes to `join` with ToInt32 of boxed double `v`.
+    fn double_to_int32(&mut self, v: Value, join: waffle::Block) {
+        let x = self.un(Operator::F64ReinterpretI64, v, Type::F64);
+        let low = self.to_int32(x);
+        self.terminate(Terminator::Br { target: BlockTarget { block: join, args: vec![low] } });
     }
 
     /// Whether `v`'s tag is in `tags`.
@@ -3367,7 +3429,7 @@ impl<'a> Lower<'a> {
         loop {
             v = match self.f.values[v].def {
                 mir::func::ValueDef::Result(i, 0) => match self.f.insts[i].op {
-                    Opcode::Box | Opcode::Unbox(_) | Opcode::Weaken => self.f.insts[i].args[0],
+                    ref op if op.converts() => self.f.insts[i].args[0],
                     Opcode::ConstVal(ConstVal::Undefined) => return UNDEFINED_SLOT,
                     _ => return v,
                 },
@@ -3379,7 +3441,8 @@ impl<'a> Lower<'a> {
                     let (Some(e), None) = (edges.next(), edges.next()) else { return v };
                     match (e.args.get(n as usize), &t.op) {
                         (Some(&EdgeArg::Value(w)), _) => w,
-                        (Some(EdgeArg::Out(0)), Opcode::GuardUnbox(_) | Opcode::GuardTags(_) | Opcode::GuardKind(_)) => {
+                        (Some(EdgeArg::Out(0)), Opcode::GuardUnbox(k)) if k.keeps_value() => t.args[0],
+                        (Some(EdgeArg::Out(0)), Opcode::GuardTags(_) | Opcode::GuardKind(_)) => {
                             t.args[0]
                         }
                         _ => return v,
@@ -3816,6 +3879,7 @@ impl<'a> Lower<'a> {
                             self.to_f64(a[0])
                         }
                     }
+                    UnboxKind::ToInt32 => self.number_to_int32(a[0]),
                     _ => self.un(Operator::I32WrapI64, a[0], Type::I32),
                 };
                 self.def(inst, v);
@@ -3970,11 +4034,10 @@ impl<'a> Lower<'a> {
                 self.terminate(Terminator::Br { target: e });
             }
             Opcode::ToInt32 => {
-                let x = match at(0) {
-                    MType::Int(_) => self.un(Operator::F64ConvertI64S, a[0], Type::F64),
-                    _ => a[0],
+                let v = match at(0) {
+                    MType::Int(_) => self.un(Operator::I32WrapI64, a[0], Type::I32),
+                    _ => self.to_int32(a[0]),
                 };
-                let v = self.to_int32(x);
                 self.def(inst, v);
             }
             Opcode::JsToBool => {
@@ -4069,6 +4132,15 @@ impl<'a> Lower<'a> {
                 let some = self.bin(Operator::I32Ne, o, z, Type::I32);
                 self.guard(inst, some, &[o])?;
             }
+            Opcode::GuardUnbox(UnboxKind::ToInt32) => {
+                let fail = self.body.add_block();
+                let x = self.unbox_to_int32(a[0], fail);
+                let t = self.edge(inst, 0, &[x])?;
+                self.terminate(Terminator::Br { target: t });
+                self.cur = fail;
+                let f = self.edge(inst, 1, &[])?;
+                self.terminate(Terminator::Br { target: f });
+            }
             Opcode::GuardUnbox(k) => {
                 let v = a[0];
                 let tag = self.tag_of(v);
@@ -4082,6 +4154,7 @@ impl<'a> Lower<'a> {
                         let c = self.bin(Operator::I32LeU, tag, k, Type::I32);
                         (c, self.to_f64(v))
                     }
+                    UnboxKind::ToInt32 => unreachable!(),
                     UnboxKind::Bool => {
                         let c = self.tag_is(tag, TAG_BOOLEAN as u32);
                         (c, self.un(Operator::I32WrapI64, v, Type::I32))
@@ -4761,7 +4834,7 @@ impl<'a> Lower<'a> {
                         K::Int16 => self.un(Operator::I32Load16S { memory: m }, addr, Type::I32),
                         K::Uint16 => self.un(Operator::I32Load16U { memory: m }, addr, Type::I32),
                         K::Int32 => self.un(Operator::I32Load { memory: m }, addr, Type::I32),
-                        K::Uint32 => return Err("lowering: load_ta of a Uint32Array".into()),
+                        K::Uint32 => self.un(Operator::I64Load32U { memory: m }, addr, Type::I64),
                         K::Float32 | K::Float64 => {
                             let d = if k == K::Float32 {
                                 let f = self.un(Operator::F32Load { memory: m }, addr, Type::F32);
@@ -6761,6 +6834,23 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Whether the block being lowered only runs if a guard for a number just
+    /// failed for `v`.
+    fn not_a_number(&self, v: mir::Value) -> bool {
+        let f = self.f;
+        let b = self.cur_mblock;
+        let Some(&[p]) = self.preds.get(&b).map(Vec::as_slice) else { return false };
+        if f.roots.iter().any(|r| r.block == b) {
+            return false;
+        }
+        let Some(t) = f.terminator(p) else { return false };
+        let d = &f.insts[t];
+        matches!(d.op, Opcode::GuardUnbox(UnboxKind::F64Num | UnboxKind::ToInt32))
+            && d.args[0] == v
+            && d.succs[0].block != b
+            && d.succs[1].block == b
+    }
+
     /// `prim.*` (`Opcode::Prim`): the generic op's inline arms taking
     /// `ok`; then `fail` where an operand's conversion would call user
     /// code (an object whose ToPrimitive is not Object.prototype's own,
@@ -6774,7 +6864,10 @@ impl<'a> Lower<'a> {
         let d = self.f.insts[inst].clone();
         // Strings first where they are likely, or where no number can be.
         let num = crate::opsem::NUM;
-        let numeric = d.args.iter().all(|&v| !value_tags(&self.ty(v)).intersect(TagSet::prims(num)).is_empty());
+        let numeric = d
+            .args
+            .iter()
+            .all(|&v| !value_tags(&self.ty(v)).intersect(TagSet::prims(num)).is_empty() && !self.not_a_number(v));
         let concat = d.attach.is_some_and(|at| self.f.attachments[at].concat);
         if p == PrimOp::Add && (concat || !numeric) {
             self.concat_arm(inst, &d, a)?;
@@ -7207,6 +7300,9 @@ impl<'a> Lower<'a> {
         #[derive(Clone, Copy)]
         enum Num {
             Bin(O),
+            Bits(O),
+            Ursh,
+            BitNot,
             Step(O),
             Neg,
             Same,
@@ -7220,20 +7316,20 @@ impl<'a> Lower<'a> {
                 JsBinop::Div => (2, None, Some(Num::Bin(O::F64Div))),
                 // Double `%` is fmod, which Wasm lacks.
                 JsBinop::Mod => (2, Some(Int::Mod), None),
-                JsBinop::BitAnd => (2, Some(Int::Plain(O::I32And)), None),
-                JsBinop::BitOr => (2, Some(Int::Plain(O::I32Or)), None),
-                JsBinop::BitXor => (2, Some(Int::Plain(O::I32Xor)), None),
+                JsBinop::BitAnd => (2, Some(Int::Plain(O::I32And)), Some(Num::Bits(O::I32And))),
+                JsBinop::BitOr => (2, Some(Int::Plain(O::I32Or)), Some(Num::Bits(O::I32Or))),
+                JsBinop::BitXor => (2, Some(Int::Plain(O::I32Xor)), Some(Num::Bits(O::I32Xor))),
                 // Wasm masks shift counts to 5 bits, as JS does.
-                JsBinop::Lsh => (2, Some(Int::Plain(O::I32Shl)), None),
-                JsBinop::Rsh => (2, Some(Int::Plain(O::I32ShrS)), None),
-                JsBinop::Ursh => (2, Some(Int::Ursh), None),
+                JsBinop::Lsh => (2, Some(Int::Plain(O::I32Shl)), Some(Num::Bits(O::I32Shl))),
+                JsBinop::Rsh => (2, Some(Int::Plain(O::I32ShrS)), Some(Num::Bits(O::I32ShrS))),
+                JsBinop::Ursh => (2, Some(Int::Ursh), Some(Num::Ursh)),
                 JsBinop::Pow => return Ok(()),
             },
             Opcode::JsUnop(u) => match u {
                 JsUnop::Inc => (1, Some(Int::Step(O::I32Add, i32::MAX as u32)), Some(Num::Step(O::F64Add))),
                 JsUnop::Dec => (1, Some(Int::Step(O::I32Sub, i32::MIN as u32)), Some(Num::Step(O::F64Sub))),
                 JsUnop::Neg => (1, Some(Int::Neg), Some(Num::Neg)),
-                JsUnop::BitNot => (1, Some(Int::BitNot), None),
+                JsUnop::BitNot => (1, Some(Int::BitNot), Some(Num::BitNot)),
                 JsUnop::Pos => (1, Some(Int::Same), Some(Num::Same)),
             },
             Opcode::JsToNumeric => (1, Some(Int::Same), Some(Num::Same)),
@@ -7341,9 +7437,25 @@ impl<'a> Lower<'a> {
                 let is = self.bin(O::I32LeU, t, k, Type::I32);
                 self.check(is, slow);
             }
-            let x = self.to_f64(ops[0]);
-            let y = if n == 2 { self.to_f64(ops[1]) } else { x };
+            let bits = matches!(num, Num::Bits(_) | Num::Ursh | Num::BitNot);
+            let mut raw = |v: Value| if bits { self.number_to_int32(v) } else { self.to_f64(v) };
+            let x = raw(ops[0]);
+            let y = if n == 2 { raw(ops[1]) } else { x };
             let out = match num {
+                Num::Bits(o) => {
+                    let r = self.bin(o, x, y, Type::I32);
+                    self.box_tagged(TAG_INT32, r)
+                }
+                Num::Ursh => {
+                    let r = self.bin(O::I32ShrU, x, y, Type::I32);
+                    let r = self.un(O::F64ConvertI32U, r, Type::F64);
+                    self.box_number(r)
+                }
+                Num::BitNot => {
+                    let m1 = self.i32c(u32::MAX);
+                    let r = self.bin(O::I32Xor, x, m1, Type::I32);
+                    self.box_tagged(TAG_INT32, r)
+                }
                 Num::Bin(o) => {
                     let r = self.bin(o, x, y, Type::F64);
                     self.box_number(r)

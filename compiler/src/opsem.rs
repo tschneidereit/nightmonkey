@@ -261,6 +261,17 @@ impl TaKind {
         matches!(self, TaKind::Float32 | TaKind::Float64)
     }
 
+    /// What a read of an element is claimed to give: an int32, or a number for a
+    /// kind with other elements.
+    pub fn elem_claim(self) -> crate::facts::Claim {
+        use crate::facts::Claim;
+        if self.is_float() || self == TaKind::Uint32 {
+            Claim::of_prims(NUM).with_double_first()
+        } else {
+            Claim::of_prims(PRIM_INT32)
+        }
+    }
+
     pub const fn log2_bytes(self) -> u32 {
         match self {
             TaKind::Int8 | TaKind::Uint8 | TaKind::Uint8Clamped => 0,

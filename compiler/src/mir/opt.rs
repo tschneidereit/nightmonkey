@@ -16,7 +16,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::mir::entity::{Block, EntityRef, Inst, Value};
 use crate::mir::func::{Edge, EdgeArg, Func, RootKind, ValueDef};
 use crate::mir::module::Module;
-use crate::mir::ops::{arith_range, effects, may_neg_zero, signature, ArithOp, ConstVal, Effects, KillSite, Opcode, SuccRole};
+use crate::mir::ops::{
+    arith_range, effects, may_neg_zero, signature, ArithOp, ConstVal, Effects, KillSite, Opcode, SuccRole, UnboxKind,
+};
 use crate::mir::types::{is_subtype, IRange, KillPattern, LayoutState, Type};
 
 /// A guard's identity: its op (with its static params) and its operand.
@@ -36,10 +38,11 @@ fn fence_kills(m: &Module, f: &Func, t: Inst, k: usize, v: Value) -> bool {
 }
 
 /// A guard's operand up to unboxing: `unbox` is a pure function of its
-/// operand, so guards on two unboxings of one value are the same guard.
+/// operand, so guards on two unboxings of one value are the same guard. A
+/// ToInt32 is another number than its operand.
 pub(super) fn canon(f: &Func, v: Value) -> Value {
     match f.values[v].def {
-        ValueDef::Result(i, 0) if matches!(f.insts[i].op, Opcode::Unbox(_)) => f.insts[i].args[0],
+        ValueDef::Result(i, 0) if matches!(f.insts[i].op, Opcode::Unbox(k) if k.keeps_value()) => f.insts[i].args[0],
         _ => v,
     }
 }
@@ -71,6 +74,8 @@ fn check_implies(a: &Opcode, b: &Opcode) -> bool {
         (Opcode::CheckBinding(x, ka), Opcode::CheckBinding(y, kb)) => x == y && ka.implies(*kb),
         // The type names the function's script only, which two methods can share.
         (Opcode::MethodLoad { .. }, _) => a == b,
+        // The number may be another one than its ToInt32.
+        (Opcode::GuardUnbox(UnboxKind::ToInt32), _) => a == b,
         _ => true,
     }
 }
@@ -809,6 +814,7 @@ pub fn optimize(m: &Module, f: &mut Func) -> usize {
             + if MEM_VN { crate::mir::mem::mem_vn(m, f) } else { 0 }
             + if SROA { crate::mir::mem::sroa(m, f) } else { 0 }
             + fold_unbox(f)
+            + fold_to_int32(f)
             + {
                 // Types only (it changes no instruction): what forwarding
                 // sharpened reaches the params, for `fold_ints`.
@@ -1069,6 +1075,51 @@ pub fn fold_unbox(f: &mut Func) -> usize {
         }
     }
     replace_values(f, &subst)
+}
+
+/// The raw number that `v` is the box of, through `weaken`s, or `v` itself if it
+/// is one.
+fn raw_number(f: &Func, mut v: Value) -> Option<Value> {
+    loop {
+        if matches!(f.values[v].ty, Type::I32(_) | Type::Int(_) | Type::F64(_)) {
+            return Some(v);
+        }
+        let ValueDef::Result(i, 0) = f.values[v].def else { return None };
+        if !matches!(f.insts[i].op, Opcode::Weaken | Opcode::Box | Opcode::BoxDouble) {
+            return None;
+        }
+        v = f.insts[i].args[0];
+    }
+}
+
+/// `to_int32` of a number that was converted from an int32 or an int takes that
+/// instead, and so does `unbox.to_int32` of a boxed number. Returns how many it
+/// changed.
+pub fn fold_to_int32(f: &mut Func) -> usize {
+    let mut subst: BTreeMap<Value, Value> = BTreeMap::new();
+    let mut n = 0;
+    for &b in &f.layout {
+        for &i in &f.blocks[b].insts {
+            let op = f.insts[i].op;
+            if !matches!(op, Opcode::ToInt32 | Opcode::Unbox(UnboxKind::ToInt32)) {
+                continue;
+            }
+            let Some(mut x) = raw_number(f, f.insts[i].args[0]) else { continue };
+            if let ValueDef::Result(j, 0) = f.values[x].def {
+                if matches!(f.insts[j].op, Opcode::I32ToF64 | Opcode::IntToF64) {
+                    x = f.insts[j].args[0];
+                }
+            }
+            if let Type::I32(_) = f.values[x].ty {
+                subst.insert(f.insts[i].results[0], x);
+            } else if op != Opcode::ToInt32 || x != f.insts[i].args[0] {
+                f.insts[i].op = Opcode::ToInt32;
+                f.insts[i].args = vec![x];
+                n += 1;
+            }
+        }
+    }
+    n + replace_values(f, &subst)
 }
 
 /// Integer ops whose operands' types (sharpened since the builder, by
@@ -2096,7 +2147,6 @@ const GVN: bool = true;
 /// regions its effects name, with a result that is a function of its
 /// operands (and, for the frame's environment, of the frame).
 fn gvn_op(op: &Opcode) -> bool {
-    use crate::mir::ops::UnboxKind;
     matches!(
         op,
         Opcode::EnvCurrent
@@ -2107,7 +2157,7 @@ fn gvn_op(op: &Opcode) -> bool {
             | Opcode::EnvLoad(_)
             | Opcode::LoadGName(_)
             | Opcode::LoadSlot(_)
-            | Opcode::Unbox(UnboxKind::I32 | UnboxKind::Bool | UnboxKind::Obj | UnboxKind::Str | UnboxKind::F64Num)
+            | Opcode::Unbox(_)
     )
 }
 
@@ -2407,11 +2457,14 @@ const HOIST_GUARDS: bool = true;
 /// state, for `check.fuse` and `check.binding`) whose fact only a kill
 /// can end, and the numeric range checks (a pure function of their
 /// operand: an invariant one passes or fails every iteration alike).
+/// `guard.unbox.to_int32` continues in the loop if it fails, and would exit
+/// every time in front of it.
 fn hoistable_guard(op: &Opcode) -> bool {
     matches!(
         op,
-        Opcode::GuardUnbox(_)
-            | Opcode::GuardTags(_)
+        Opcode::GuardUnbox(
+            UnboxKind::I32 | UnboxKind::F64Num | UnboxKind::Bool | UnboxKind::Obj | UnboxKind::Str
+        ) | Opcode::GuardTags(_)
             | Opcode::GuardKind(_)
             | Opcode::GuardLayout { .. }
             | Opcode::GuardScript(_)

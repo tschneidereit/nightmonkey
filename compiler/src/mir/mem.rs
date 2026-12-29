@@ -68,11 +68,11 @@ pub(crate) fn writes_on(f: &Func, m: &Module, i: Inst, fx: &Effects, role: Optio
 /// The object a value is, up to representation and proof: through
 /// `unbox`, `box`, `weaken`, and a guard's output (a param of a block
 /// whose only way in is that guard's `ok` edge). Two values with one root
-/// are one object.
+/// are one object. A ToInt32 is a new value.
 pub(crate) fn root(f: &Func, mut v: Value, preds: &BTreeMap<Block, Vec<Inst>>) -> Value {
     for _ in 0..64 {
         match f.values[v].def {
-            ValueDef::Result(i, 0) if matches!(f.insts[i].op, Opcode::Unbox(_) | Opcode::Box | Opcode::Weaken) => {
+            ValueDef::Result(i, 0) if f.insts[i].op.converts() => {
                 v = f.insts[i].args[0];
             }
             ValueDef::Param(b, k) => {
@@ -85,6 +85,7 @@ pub(crate) fn root(f: &Func, mut v: Value, preds: &BTreeMap<Block, Vec<Inst>>) -
                     return v;
                 }
                 match (into[0].args.get(k as usize), d.args.first()) {
+                    (Some(EdgeArg::Out(0)), Some(_)) if matches!(d.op, Opcode::GuardUnbox(k) if !k.keeps_value()) => return v,
                     (Some(EdgeArg::Out(0)), Some(&a)) if is_guard(&d.op) || matches!(d.op, Opcode::GuardCtor { .. }) => {
                         v = a;
                     }

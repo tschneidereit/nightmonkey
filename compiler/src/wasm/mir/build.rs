@@ -2257,8 +2257,9 @@ impl<'s, 'a> Run<'s, 'a> {
 
     /// A number as an int32, by ToInt32.
     fn to_int32(&mut self, x: Slot) -> mir::Value {
-        match x.ty.num() {
-            Some(Num::I32) => self.as_i32(x),
+        match x.ty {
+            _ if x.ty.num() == Some(Num::I32) => self.as_i32(x),
+            Ty::Val(_) => self.inst(Opcode::Unbox(UnboxKind::ToInt32), vec![x.v], Some(MType::I32_TOP)),
             _ => {
                 let f = self.as_f64(x);
                 self.inst(Opcode::ToInt32, vec![f], Some(MType::I32_TOP))
@@ -3004,13 +3005,12 @@ impl<'s, 'a> Run<'s, 'a> {
     /// kind k (`ta_elem_sites`), with an int32 key: the receiver as that
     /// typed array (proven by its slot, or guarded here, exiting on a
     /// miss, every slot holding it refined), the raw index and the kind.
-    /// Not a Uint32Array (its elements are not int32s).
     fn ta_elem(&mut self, pc: Pc, recv: Slot, key: Slot) -> Option<(mir::Value, mir::Value, crate::opsem::TaKind)> {
         let k = match recv.ty {
             Ty::Ta(k) => k,
             _ => *self.s.ctx.facts.ta_elem_sites.get(&self.site(pc))?,
         };
-        if !TA_ELEMS || k == crate::opsem::TaKind::Uint32 || key.ty.num() != Some(Num::I32) {
+        if !TA_ELEMS || key.ty.num() != Some(Num::I32) {
             return None;
         }
         let o = match recv.ty {
@@ -3032,6 +3032,56 @@ impl<'s, 'a> Run<'s, 'a> {
         };
         let i = self.as_i32(key);
         Some((o, i, k))
+    }
+
+    /// Whether the read of a typed array at `pc` has a raw number as its result,
+    /// where any other value exits to `next`.
+    fn ta_read_is_number(&self, pc: Pc, next: Pc) -> bool {
+        let claim = self.s.ctx.facts.elem_sites.get(&self.site(pc)).copied().unwrap_or_default();
+        let depth = self.st.len() - self.frame_len() + 1;
+        (claim.is_none() || claim.prims().subset_of(crate::opsem::NUM))
+            && !self.entry_end.is_some_and(|end| pc <= end)
+            && !self.s.tested_elems.contains(&pc)
+            && ELEM_DATA
+            && self.s.depths.at(next) == Some(u32::try_from(depth).unwrap())
+    }
+
+    /// Element `i` of typed array `o` of kind `k`, unboxed. Out of bounds, it is
+    /// what the generic read of `recv[key]` gives, or an exit to `next` if that
+    /// isn't a number.
+    fn load_ta_number(
+        &mut self,
+        o: mir::Value,
+        i: mir::Value,
+        k: crate::opsem::TaKind,
+        recv: Slot,
+        key: Slot,
+        next: Pc,
+    ) -> Slot {
+        let uint32 = k == crate::opsem::TaKind::Uint32;
+        let (raw, ty) = match k {
+            _ if uint32 => (MType::int_range(0, u32::MAX.into()), Ty::F64),
+            _ if k.is_float() => (MType::F64_TOP, Ty::F64),
+            _ => (MType::I32_TOP, Ty::I32),
+        };
+        let (ok, generic, join) = (self.new_block(), self.new_block(), self.new_block());
+        let p = self.f.add_param(ok, raw);
+        let r = self.f.add_param(join, ty.mir());
+        let to = |block, v| Edge { block, args: vec![v] };
+        self.term(Opcode::LoadTa, vec![o, i], vec![to(ok, EdgeArg::Out(0)), Self::goto(generic)]);
+        self.at(ok);
+        let p = if uint32 { self.inst(Opcode::IntToF64, vec![p], Some(MType::F64_TOP)) } else { p };
+        self.term(Opcode::Jump, vec![], vec![to(join, EdgeArg::Value(p))]);
+        self.at(generic);
+        let (x, kb) = (self.boxed(recv), self.boxed(key));
+        let v = self.get_elem(x, kb);
+        self.push(v, Ty::Val(TagSet::ALL));
+        self.guard_result(k.elem_claim(), next, true);
+        let x = self.pop();
+        assert_eq!(x.ty, ty, "the guard unboxes the element");
+        self.term(Opcode::Jump, vec![], vec![to(join, EdgeArg::Value(x.v))]);
+        self.at(join);
+        Slot { v: r, ty }
     }
 
     /// An element access at `pc` the analysis predicts on an array with an
@@ -7348,26 +7398,27 @@ impl<'s, 'a> Run<'s, 'a> {
                     let r = self.inst(Opcode::I32Bit(bop), vec![x, y], Some(t));
                     self.push(r, Ty::I32);
                 } else {
-                    let k = match op {
-                        BitAnd => JsBinop::BitAnd,
-                        BitOr => JsBinop::BitOr,
-                        BitXor => JsBinop::BitXor,
-                        Lsh => JsBinop::Lsh,
-                        _ => JsBinop::Rsh,
+                    let (k, bop) = match op {
+                        BitAnd => (JsBinop::BitAnd, BitOp::And),
+                        BitOr => (JsBinop::BitOr, BitOp::Or),
+                        BitXor => (JsBinop::BitXor, BitOp::Xor),
+                        Lsh => (JsBinop::Lsh, BitOp::Shl),
+                        _ => (JsBinop::Rsh, BitOp::Shr),
                     };
-                    self.js_binop(k, a, b);
+                    if !self.bits_or_prim(Opcode::I32Bit(bop), k, a, b) {
+                        self.js_binop(k, a, b);
+                    }
                 }
             }
             Ursh => {
                 let b = self.pop();
                 let a = self.pop();
                 if a.ty.num().is_some() && b.ty.num().is_some() {
+                    let small = self.shifts_to_int32(b);
                     let (x, y) = (self.to_int32(a), self.to_int32(b));
-                    let t = MType::int_range(0, u32::MAX.into());
-                    let r = self.inst(Opcode::I32Ushr, vec![x, y], Some(t));
-                    let f = self.inst(Opcode::IntToF64, vec![r], Some(MType::F64_TOP));
-                    self.push(f, Ty::F64);
-                } else {
+                    let r = self.ushr(x, y, small);
+                    self.push(r.v, r.ty);
+                } else if !self.bits_or_prim(Opcode::I32Ushr, JsBinop::Ursh, a, b) {
                     self.js_binop(JsBinop::Ursh, a, b);
                 }
             }
@@ -8025,6 +8076,12 @@ impl<'s, 'a> Run<'s, 'a> {
                 let key = self.pop();
                 let recv = self.pop();
                 let ta = self.ta_elem(pc, recv, key);
+                if let Some((o, i, k)) = ta.filter(|_| self.ta_read_is_number(pc, pc + op.len())) {
+                    let r = self.load_ta_number(o, i, k, recv, key, pc + op.len());
+                    self.st.push(r);
+                    self.ta_poly_site = false;
+                    return Ok(());
+                }
                 let r = if let Some((o, i, k)) = ta {
                     // The element inline, as a boxed number; out of
                     // bounds, the generic op (a fence unless it keeps, or
@@ -8033,7 +8090,12 @@ impl<'s, 'a> Run<'s, 'a> {
                         self.demote_for_generic_arm(1);
                     }
                     let (ok, generic, join) = (self.new_block(), self.new_block(), self.new_block());
-                    let raw = if k.is_float() { MType::F64_TOP } else { MType::I32_TOP };
+                    let uint32 = k == crate::opsem::TaKind::Uint32;
+                    let raw = match k {
+                        _ if uint32 => MType::int_range(0, u32::MAX.into()),
+                        _ if k.is_float() => MType::F64_TOP,
+                        _ => MType::I32_TOP,
+                    };
                     let p = self.f.add_param(ok, raw);
                     let jr = self.f.add_param(join, MType::VAL_TOP);
                     self.term(
@@ -8048,7 +8110,8 @@ impl<'s, 'a> Run<'s, 'a> {
                         ],
                     );
                     self.at(ok);
-                    let ty = if k.is_float() { Ty::F64 } else { Ty::I32 };
+                    let p = if uint32 { self.inst(Opcode::IntToF64, vec![p], Some(MType::F64_TOP)) } else { p };
+                    let ty = if k.is_float() || uint32 { Ty::F64 } else { Ty::I32 };
                     let b = self.boxed(Slot { v: p, ty });
                     let b = self.weaken(b, MType::VAL_TOP);
                     self.term(
@@ -8152,7 +8215,12 @@ impl<'s, 'a> Run<'s, 'a> {
                 let claim = if self.entry_end.is_some_and(|end| pc <= end) {
                     crate::facts::Claim::NONE
                 } else {
-                    self.s.ctx.facts.elem_sites.get(&self.site(pc)).copied().unwrap_or_default()
+                    let claim = self.s.ctx.facts.elem_sites.get(&self.site(pc)).copied().unwrap_or_default();
+                    match ta {
+                        // Known from the kind.
+                        Some((_, _, k)) if claim.is_none() || claim.prims().subset_of(crate::opsem::NUM) => k.elem_claim(),
+                        _ => claim,
+                    }
                 };
                 if self.s.tested_elems.contains(&pc) {
                     self.guard_tested(claim, pc + op.len());
@@ -8181,10 +8249,12 @@ impl<'s, 'a> Run<'s, 'a> {
                 // integer kind (Uint8Clamped clamps it), a number for a
                 // float one. A value of unknown type is unboxed at run
                 // time; a miss (or a
-                // double into an integer kind) takes the generic op.
+                // double into a Uint8Clamped array) takes the generic op.
+                let clamped = |k| k == crate::opsem::TaKind::Uint8Clamped;
                 let ta = self.ta_elem(pc, recv, key).and_then(|(o, i, k)| match (k.is_float(), v.ty.num()) {
                     (true, Some(_)) => Some((o, i, k, Some(self.as_f64(v)))),
                     (false, Some(Num::I32)) => Some((o, i, k, Some(self.as_i32(v)))),
+                    (false, Some(Num::F64)) if !clamped(k) => Some((o, i, k, Some(self.to_int32(v)))),
                     (_, None) if !matches!(v.ty, Ty::Dead) => Some((o, i, k, None)),
                     _ => None,
                 });
@@ -8196,8 +8266,10 @@ impl<'s, 'a> Run<'s, 'a> {
                         None => {
                             let (kind, ty) = if k.is_float() {
                                 (UnboxKind::F64Num, MType::F64_TOP)
-                            } else {
+                            } else if clamped(k) {
                                 (UnboxKind::I32, MType::I32_TOP)
+                            } else {
+                                (UnboxKind::ToInt32, MType::I32_TOP)
                             };
                             let unboxed = self.new_block();
                             let r = self.f.add_param(unboxed, ty);
@@ -9302,6 +9374,74 @@ impl<'s, 'a> Run<'s, 'a> {
         self.term(Opcode::Jump, vec![], vec![to(join, EdgeArg::Value(v))]);
         self.at(join);
         self.push(r, Ty::F64);
+        true
+    }
+
+    /// Whether `>>>` by `count` always gives an int32: by a constant other than 0,
+    /// after the count is masked to five bits.
+    fn shifts_to_int32(&self, count: Slot) -> bool {
+        matches!(self.f.ty(count.v), MType::I32(r) if r.lo == r.hi && r.lo & 31 != 0)
+    }
+
+    /// `x >>> y`, as an int32 if it always is one (`small`), else as a double.
+    fn ushr(&mut self, x: mir::Value, y: mir::Value, small: bool) -> Slot {
+        let r = self.inst(Opcode::I32Ushr, vec![x, y], Some(MType::int_range(0, u32::MAX.into())));
+        if small {
+            Slot { v: self.inst(Opcode::ToInt32, vec![r], Some(MType::I32_TOP)), ty: Ty::I32 }
+        } else {
+            Slot { v: self.inst(Opcode::IntToF64, vec![r], Some(MType::F64_TOP)), ty: Ty::F64 }
+        }
+    }
+
+    /// Bit operation or shift `op`, where one operand is a number and the other is
+    /// not known to be one: on int32s if it is, else the primitive op `k`. The
+    /// result is an int32, or a number for `>>>`, since the first operand rules out
+    /// a BigInt. Returns false, without building anything, for other operands.
+    fn bits_or_prim(&mut self, op: Opcode, k: JsBinop, a: Slot, b: Slot) -> bool {
+        let other = match (a.ty.num(), b.ty.num()) {
+            (Some(_), None) => b,
+            (None, Some(_)) => a,
+            _ => return false,
+        };
+        let number = matches!(other.ty, Ty::Val(t) if !t.intersect(TagSet::NUMBER).is_empty());
+        let js = Opcode::JsBinop(k);
+        if !number || !PRIM_OPS || mir::ops::PrimOp::of(&js).is_none() {
+            return false;
+        }
+        let ushr = op == Opcode::I32Ushr;
+        let small = !ushr || self.shifts_to_int32(b);
+        let (ty, mty) = if small { (Ty::I32, MType::I32_TOP) } else { (Ty::F64, MType::F64_TOP) };
+        let (num, slow, join) = (self.new_block(), self.new_block(), self.new_block());
+        let u = self.f.add_param(num, MType::I32_TOP);
+        let r = self.f.add_param(join, mty);
+        let to = |block, v| Edge { block, args: vec![v] };
+        self.term(
+            Opcode::GuardUnbox(UnboxKind::ToInt32),
+            vec![other.v],
+            vec![to(num, EdgeArg::Out(0)), Self::goto(slow)],
+        );
+        self.at(num);
+        let (x, y) = if a.ty.num().is_some() { (self.to_int32(a), u) } else { (u, self.to_int32(b)) };
+        let v = if ushr {
+            self.ushr(x, y, small).v
+        } else {
+            let t = self.sig_result(&op, &[x, y]);
+            self.inst(op, vec![x, y], Some(t))
+        };
+        self.term(Opcode::Jump, vec![], vec![to(join, EdgeArg::Value(v))]);
+        self.at(slow);
+        let (x, y) = (self.boxed_any_num(a), self.boxed_any_num(b));
+        let tags = if ushr { TagSet::NUMBER } else { TagSet::INT32 };
+        let v = self.prim_or_js(js, vec![x, y], MType::val(tags));
+        let kind = match (ushr, small) {
+            (false, _) => UnboxKind::I32,
+            (true, true) => UnboxKind::ToInt32,
+            (true, false) => UnboxKind::F64Num,
+        };
+        let v = self.inst(Opcode::Unbox(kind), vec![v], Some(mty));
+        self.term(Opcode::Jump, vec![], vec![to(join, EdgeArg::Value(v))]);
+        self.at(join);
+        self.push(r, ty);
         true
     }
 

@@ -59,24 +59,33 @@ pub const CHECK_THIS_REINIT: u32 = 3;
 pub enum UnboxKind {
     I32,
     F64Num,
+    /// ToInt32 of a number.
+    ToInt32,
     Bool,
     Obj,
     Str,
 }
 
 impl UnboxKind {
-    pub const ALL: [UnboxKind; 5] = [
+    pub const ALL: [UnboxKind; 6] = [
         UnboxKind::I32,
         UnboxKind::F64Num,
+        UnboxKind::ToInt32,
         UnboxKind::Bool,
         UnboxKind::Obj,
         UnboxKind::Str,
     ];
 
+    /// Whether the result is the same JS value as the operand.
+    pub fn keeps_value(self) -> bool {
+        self != UnboxKind::ToInt32
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             UnboxKind::I32 => "i32",
             UnboxKind::F64Num => "f64num",
+            UnboxKind::ToInt32 => "to_int32",
             UnboxKind::Bool => "bool",
             UnboxKind::Obj => "obj",
             UnboxKind::Str => "str",
@@ -87,7 +96,7 @@ impl UnboxKind {
     pub fn tags(self) -> TagSet {
         match self {
             UnboxKind::I32 => TagSet::INT32,
-            UnboxKind::F64Num => TagSet::NUMBER,
+            UnboxKind::F64Num | UnboxKind::ToInt32 => TagSet::NUMBER,
             UnboxKind::Bool => TagSet::BOOLEAN,
             UnboxKind::Obj => TagSet::OBJECT,
             UnboxKind::Str => TagSet::STRING,
@@ -99,6 +108,7 @@ impl UnboxKind {
         match self {
             UnboxKind::I32 => Type::I32(v.num.int_range(I32_MIN, I32_MAX)),
             UnboxKind::F64Num => Type::F64(v.num),
+            UnboxKind::ToInt32 => Type::I32_TOP,
             UnboxKind::Bool => Type::Bool,
             UnboxKind::Obj => Type::Obj(v.obj),
             UnboxKind::Str => Type::Str(v.str),
@@ -982,6 +992,12 @@ const OK_ERR: &[SuccRole] = &[SuccRole::Ok, SuccRole::Err];
 const OK_FAIL_ERR: &[SuccRole] = &[SuccRole::Ok, SuccRole::Fail, SuccRole::Err];
 
 impl Opcode {
+    /// Whether the result is the operand in another representation or with a
+    /// weaker type.
+    pub fn converts(&self) -> bool {
+        matches!(self, Opcode::Box | Opcode::Weaken) || matches!(self, Opcode::Unbox(k) if k.keeps_value())
+    }
+
     /// The successor edges this op has, in order. Empty for non-terminators
     /// and for the exiting terminators.
     pub fn roles(&self) -> Vec<SuccRole> {

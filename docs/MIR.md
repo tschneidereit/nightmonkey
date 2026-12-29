@@ -1013,13 +1013,16 @@ abstractly, with the operand stack and locals as SSA values.
   (`SPECULATE_INT_FIRST`). Fields and call results are not: their claims
   miss doubles too often.
 - **Numeric ops** take the int32 path (checked) if both operands are
-  int32, the f64 path if both are numbers, else `prim.*` or `js.*`.
+  int32, the f64 path if both are numbers, else `prim.*` or `js.*`. If only one
+  operand of a bit operation is known to be a number, the other is tested
+  (`guard.unbox.to_int32`), and the `prim.*` only runs if it isn't one.
 - **Elements.** Accesses predicted on arrays, with int32 keys, are
   `load_elem`/`store_elem` on a `Native` receiver, and those on one
   typed-array kind are `load_ta`/`store_ta`. The generic op serves holes
   and out-of-bounds indices, or an exit where no typed array can reach
   the site (`ELEM_LOAD_EXITS`). A loop-invariant receiver is guarded at
-  the loop's entry. Clamped and Uint32 arrays are generic.
+  the loop's entry. A Uint32Array's elements are doubles, which bit operations
+  take as they are. A double stored in a Uint8ClampedArray takes the generic op.
 - **Constant keys.** An element access whose key is a non-index string
   constant is built as the property access of that name.
 - **`length`** is `length.string` for a proven string, and for a
@@ -1252,6 +1255,8 @@ claim, the join gets a param: the receiver, typed with its layout, or
 ### 10.4 Box, unbox and weaken cleanup
 
 `opt::fold_unbox` folds `unbox(box x)` to `x`, through `weaken`s.
+`opt::fold_to_int32` takes ToInt32 of the integer that a double was converted
+from, such as the result of `>>>`.
 `opt::sink_to_exits` makes a value that only exits use (a `box` whose
 type no fence can weaken, `global.object` or `global.lexical`) in those
 exits, so the hot path does not.

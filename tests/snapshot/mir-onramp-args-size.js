@@ -1,3 +1,4 @@
+// mir: func @s\d+ \(formals=3(?:(?!func @|root onramp).)*root onramp(?:(?!func @|root onramp).)*(?:func @|\z)
 // Every exit of a function whose `arguments` object is left out creates that object. So that
 // such a function doesn't get too large, only its outermost loop has an entry, not the inner one.
 function f(x, n, o) {
