@@ -740,6 +740,13 @@ struct NightHeapEntry {
   // The keys are atoms and the symbols of private names.
   std::vector<std::pair<PropertyKey, JS::Value>> props;
   std::vector<std::pair<uint32_t, JS::Value>> elems;
+  // The accessor properties whose keys are atoms.
+  struct Accessor {
+    JSAtom* name;
+    JSObject* getter;
+    JSObject* setter;
+  };
+  std::vector<Accessor> accessors;
 };
 
 constexpr uint32_t kHeapKindPlain = 1;
@@ -1077,6 +1084,11 @@ static bool CaptureHeap(JSContext* cx) {
       for (ShapePropertyIter<NoGC> iter(nobj->shape()); !iter.done(); iter++) {
         if (!iter->isDataProperty()) {
           slotsExact = false;
+          if (iter->isAccessorProperty() && iter->key().isAtom()) {
+            entry.accessors.push_back({iter->key().toAtom(),
+                                       nobj->getGetter(*iter),
+                                       nobj->getSetter(*iter)});
+          }
           continue;
         }
         PropertyKey key = iter->key();
@@ -1172,6 +1184,10 @@ static bool CaptureHeap(JSContext* cx) {
           enqueue(&e.second.toObject());
         }
       }
+      for (const auto& a : entry.accessors) {
+        enqueue(a.getter);
+        enqueue(a.setter);
+      }
       seen[obj] = entries.size();
       entries.push_back(std::move(entry));
     }
@@ -1182,7 +1198,9 @@ static bool CaptureHeap(JSContext* cx) {
   //     u32 protoAddr (0 = none/primordial),
   //     u32 numProps, per prop: u32 atomAddr (or the address of a private
   //     name's symbol, with the low bit set), u32 valueLow, u32 valueHigh,
-  //     u32 numElems, per elem: u32 index, u32 valueLow, u32 valueHigh
+  //     u32 numElems, per elem: u32 index, u32 valueLow, u32 valueHigh,
+  //     u32 numAccessors, per accessor: u32 atomAddr, u32 getterAddr,
+  //     u32 setterAddr (0 = none)
   // Leaked by design: the address is recorded in the registration block and
   // must survive into the snapshot.
   auto* bytes = js_new<std::vector<uint8_t>>();
@@ -1213,6 +1231,12 @@ static bool CaptureHeap(JSContext* cx) {
     for (const auto& el : e.elems) {
       AppendU32(*bytes, el.first);
       appendValue(el.second);
+    }
+    AppendU32(*bytes, uint32_t(e.accessors.size()));
+    for (const auto& a : e.accessors) {
+      AppendU32(*bytes, uint32_t(reinterpret_cast<uintptr_t>(a.name)));
+      AppendU32(*bytes, uint32_t(reinterpret_cast<uintptr_t>(a.getter)));
+      AppendU32(*bytes, uint32_t(reinterpret_cast<uintptr_t>(a.setter)));
     }
   }
   AppendU32(*bytes, uint32_t(envSlots.size()));

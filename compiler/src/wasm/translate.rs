@@ -141,6 +141,8 @@ pub struct Helpers {
     /// In-module `night_push_block_env`, `night_freshen_block_env` and
     /// `night_recreate_block_env` (`mir::outline::build_block_env`).
     pub shared_block_env: [Func; 3],
+    /// In-module `night_accessor_probe` (`mir::outline::build_accessor_probe`).
+    pub accessor_probe: Func,
     pub lit_init: Func,
     /// In-module `night_elem_mega_get(objptr, keyBoxed) -> boxed` (magic
     /// bits = miss): by-value string-keyed element read through the mega-get
@@ -4113,6 +4115,7 @@ mod tests {
                 shared_new_array: ic_set_cold,
                 shared_new_lambda: ic_set_cold,
                 shared_block_env: [ic_set_cold; 3],
+                accessor_probe: ic_set_cold,
                 lit_init: ic_set_cold,
                 elem_mega_get,
                 elem_mega_set_probe,

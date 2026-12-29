@@ -168,6 +168,7 @@ impl<'a, M: MemAccess> Walker<'a, M> {
                 builtin_id: None,
                 properties: vec![],
                 elements: vec![],
+                accessors: vec![],
             }));
             self.worklist.push((addr, kind, id));
             id
@@ -288,6 +289,7 @@ impl<'a, M: MemAccess> Walker<'a, M> {
         let proto = entry.proto;
         let props: Vec<(u32, u64)> = entry.props.clone();
         let elems: Vec<(u32, u64)> = entry.elems.clone();
+        let accessors: Vec<(u32, u32, u32)> = entry.accessors.clone();
         let kind_object = self.lay.get(Field::traceKindObject) as u8;
         let kind_string = self.lay.get(Field::traceKindString) as u8;
         if proto != 0 && self.reg.heap.contains_key(&proto) {
@@ -321,6 +323,21 @@ impl<'a, M: MemAccess> Walker<'a, M> {
                 .as_object_mut()
                 .elements
                 .push((index, SourceObjectId::new(vid)));
+        }
+        for (atom, getter, setter) in accessors {
+            let name = SourceObjectId::new(self.add(atom, kind_string)?);
+            let mut function = |f: u32| -> Result<Option<SourceObjectId>> {
+                if !self.reg.heap.contains_key(&f) {
+                    return Ok(None);
+                }
+                Ok(Some(SourceObjectId::new(self.add(f, kind_object)?)))
+            };
+            let (getter, setter) = (function(getter)?, function(setter)?);
+            self.source
+                .object_mut(SourceObjectId::new(id))
+                .as_object_mut()
+                .accessors
+                .push((name, getter, setter));
         }
         Ok(true)
     }

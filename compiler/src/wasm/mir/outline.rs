@@ -771,6 +771,62 @@ pub fn build_new_lambda(m: &mut Module, h: &Helpers, host: Option<HostAddrs>) ->
     m.funcs.push(waffle::FuncDecl::Body(sig, "night_new_lambda".to_string(), emit.body))
 }
 
+/// `night_accessor_probe(recv, key) -> callee`: the getter or setter of `recv` for `key`
+/// (the atom, and in the low bit whether it's a setter), from the row that the runtime
+/// recorded for the receiver's shape. The row applies if its holder has the recorded
+/// shape and the recorded accessor in its slot. The holder of an own accessor is the
+/// receiver, which can be another object than the one that made the row. Returns 0 if
+/// there is no such row.
+pub fn build_accessor_probe(m: &mut Module, h: &Helpers) -> Func {
+    let sig = m.signatures.push(waffle::SignatureData { params: vec![Type::I64, Type::I32], returns: vec![Type::I64] });
+    let mut emit = RawEmit::new(m, sig, h.mem);
+    let e = &mut emit;
+    let (recv, key) = (e.param(0), e.param(1));
+    let fail = e.body.add_block();
+    let tag = e.tag(recv);
+    let object = e.eq_k(tag, TAG_OBJECT as u32);
+    e.check(object, fail);
+    let obj = e.un(Operator::I32WrapI64, recv, Type::I32);
+    let shape = e.ld32(obj, SHAPE_OFFSET);
+    let (three, k1, k2) = (e.i32c(3), e.i32c(2_654_435_761), e.i32c(0x9e37_79b9));
+    let hash = e.bin(Operator::I32ShrU, shape, three, Type::I32);
+    let hash = e.bin(Operator::I32Mul, hash, k1, Type::I32);
+    let key_hash = e.bin(Operator::I32Mul, key, k2, Type::I32);
+    let hash = e.bin(Operator::I32Xor, hash, key_hash, Type::I32);
+    let index = e.and_k(hash, ACCESSOR_CACHE_SIZE - 1);
+    let stride = e.i32c(ACCESSOR_CACHE_ENTRY_BYTES);
+    let offset = e.bin(Operator::I32Mul, index, stride, Type::I32);
+    let row = e.add_k(offset, h.accessor_cache_base);
+    let row_shape = e.ld32(row, ACCESSOR_RECV_SHAPE);
+    let row_key = e.ld32(row, ACCESSOR_ATOM_KIND);
+    let (same_shape, same_key) = (e.eq(row_shape, shape), e.eq(row_key, key));
+    let same = e.and(same_shape, same_key);
+    e.check(same, fail);
+    let enc = e.ld32(row, ACCESSOR_SLOT_ENC);
+    let own = e.and_k(enc, ACCESSOR_SLOT_OWN_BIT);
+    let holder = e.ld32(row, ACCESSOR_HOLDER_PTR);
+    let holder = e.sel(Type::I32, obj, holder, own);
+    let holder_shape = e.ld32(row, ACCESSOR_HOLDER_SHAPE);
+    let live = e.ld32(holder, SHAPE_OFFSET);
+    let same = e.eq(live, holder_shape);
+    e.check(same, fail);
+    let dynamic = e.and_k(enc, 1);
+    let slots = e.ld32(holder, NATIVE_SLOTS_OFFSET);
+    let base = e.sel(Type::I32, slots, holder, dynamic);
+    let offset = e.and_k(enc, !(1 | ACCESSOR_SLOT_OWN_BIT));
+    let slot = e.bin(Operator::I32Add, base, offset, Type::I32);
+    let accessor = e.ld32(slot, 0);
+    let recorded = e.ld32(row, ACCESSOR_GETTER_SETTER);
+    let same = e.eq(accessor, recorded);
+    e.check(same, fail);
+    let callee = e.ld64(row, ACCESSOR_CALLEE);
+    e.ret(vec![callee]);
+    e.cur = fail;
+    let zero = e.i64c(0);
+    e.ret(vec![zero]);
+    m.funcs.push(waffle::FuncDecl::Body(sig, "night_accessor_probe".to_string(), emit.body))
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum BlockEnv {
     Push,

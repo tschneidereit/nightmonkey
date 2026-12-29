@@ -135,6 +135,7 @@ mod tests {
                 builtin_id: None,
                 properties: Vec::new(),
                 elements: Vec::new(),
+                accessors: Vec::new(),
             })
         };
         let source = Source {

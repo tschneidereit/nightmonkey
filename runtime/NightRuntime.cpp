@@ -423,14 +423,18 @@ static const uint32_t kAccessorCacheRows = js::night::Night_accessorCacheRows;
 static const uint32_t kAccessorCacheRowBytes =
     js::night::Night_accessorCacheRowBytes;
 
+static uint32_t* AccessorRow(JSContext* cx, uint32_t shape, uint32_t ak) {
+  uint32_t h = ((shape >> 3) * 2654435761u) ^ (ak * 0x9e3779b9u);
+  uint32_t idx = h & (kAccessorCacheRows - 1);
+  return LinMem<uint32_t>(RtEnv(cx).accessorCachePtr +
+                          idx * kAccessorCacheRowBytes);
+}
+
 static void WriteAccessorEntry(JSContext* cx,
                                const js::night::NightAccessor& a,
                                uint32_t atomId, uint32_t kind) {
   uint32_t ak = (atomId << 1) | kind;
-  uint32_t h = ((a.recvShape >> 3) * 2654435761u) ^ (ak * 0x9e3779b9u);
-  uint32_t idx = h & (kAccessorCacheRows - 1);
-  uint32_t* e =
-      LinMem<uint32_t>(RtEnv(cx).accessorCachePtr + idx * kAccessorCacheRowBytes);
+  uint32_t* e = AccessorRow(cx, a.recvShape, ak);
   e[2] = 0;  // shape word first cleared, last written: validity marker
   memcpy(e, &a.callee, sizeof(a.callee));
   e[3] = ak;
@@ -440,6 +444,43 @@ static void WriteAccessorEntry(JSContext* cx,
   e[7] = a.getterSetter;
   e[2] = a.recvShape;
 }
+
+// The getter that `recv` has for the name, if the accessor-call cache has a row
+// for its shape. Makes the same checks as the compiled probe (`accessor.probe`).
+// Leaf.
+static bool FindCachedGetter(JSContext* cx, const JS::Value& recv,
+                             uint32_t atomId, JS::Value* getter) {
+  if (!recv.isObject() || !RtEnv(cx).accessorCachePtr) {
+    return false;
+  }
+  JSObject* obj = &recv.toObject();
+  uint32_t shape = js::night::NightObjectShape(obj);
+  uint32_t ak = atomId << 1;
+  const uint32_t* e = AccessorRow(cx, shape, ak);
+  if (e[2] != shape || e[3] != ak) {
+    return false;
+  }
+  uint32_t enc = e[6];
+  auto* holder = enc & js::night::Night_accessorSlotOwnBit
+                     ? &obj->as<js::NativeObject>()
+                     : LinMem<js::NativeObject>(e[4]);
+  if (js::night::NightObjectShape(holder) != e[5]) {
+    return false;
+  }
+  uint32_t base = uint32_t(reinterpret_cast<uintptr_t>(holder));
+  if (enc & 1) {
+    base = *LinMem<uint32_t>(base + js::NativeObject::offsetOfSlots());
+  }
+  uint32_t offset = enc & ~(1 | js::night::Night_accessorSlotOwnBit);
+  if (*LinMem<uint32_t>(base + offset) != e[7]) {
+    return false;
+  }
+  uint64_t bits;
+  memcpy(&bits, e, sizeof(bits));
+  *getter = JS::Value::fromRawBits(bits);
+  return true;
+}
+
 // Prime the dense-append cache row for `no`'s shape. Called from the
 // generic set-element helper's dense fast path AFTER a successful
 // engine-side dense store on this receiver -- so class admissibility
@@ -3256,6 +3297,25 @@ uint32_t night_runtime_get_prop_ic_miss(JSContext* cx, uint32_t top,
                                         uint64_t recv, uint32_t atomId,
                                         uint32_t cacheIdx) {
   SetNightTop(cx, top);
+  JS::Value getter;
+  if (FindCachedGetter(cx, JS::Value::fromRawBits(recv), atomId, &getter)) {
+    js::AutoCheckRecursionLimit recursion(cx);
+    if (!recursion.check(cx)) {
+      return kMissErr;
+    }
+    uint64_t rval;
+    switch (js::night::NightApplyOrCall(cx, getter,
+                                        JS::Value::fromRawBits(recv), nullptr,
+                                        0, nullptr, &rval)) {
+      case js::night::EnterNightStatus::Ok:
+        WriteNightOut(top, rval);
+        return kMissOk;
+      case js::night::EnterNightStatus::Error:
+        return kMissErr;
+      case js::night::EnterNightStatus::NotEntered:
+        break;
+    }
+  }
   JS::HandleId id = AtomIdChecked(cx, atomId);
   {
     JS::Value out;

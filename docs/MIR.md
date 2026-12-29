@@ -368,6 +368,13 @@ sentinel in, because a set may equal an identity.
   `js.getprop`/`js.setprop`. Both use inline-cache ladders.
 - An unpredicted accessor site probes the accessor cache
   (`accessor.probe`) and calls, or inlines, the accessor.
+  A read that goes on in baseline calls the getter from
+  `night_runtime_get_prop_ic_miss`, which looks in the same cache first.
+- The snapshot reader records the getters that an object has itself
+  (`own_getters`), such as those of the namespace objects that bundlers make
+  for ES modules. A read of such an object is an accessor site with the getter
+  as its target, and has the types that the getter returns. It exits if the
+  probe misses.
 
 **Rows and slot placement.** A layout's row lists its fields by slot.
 The row of a constructor starts with the rows of its `.call`/`.apply`

@@ -179,6 +179,9 @@ pub struct ObjectData {
     /// symbol of a private name.
     pub properties: Vec<(SourceObjectId, SourceObjectId)>,
     pub elements: Vec<(u32, SourceObjectId)>,
+    /// The name, getter and setter of each own accessor property with a string
+    /// key.
+    pub accessors: Vec<(SourceObjectId, Option<SourceObjectId>, Option<SourceObjectId>)>,
 }
 
 /// A static scope (js::Scope). Scopes form a static chain via `enclosing`

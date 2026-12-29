@@ -238,6 +238,9 @@ pub struct LikelyFacts {
     /// arm (a runtime-primed (shape, atom) cache guards receiver and
     /// callee identity, so a wrong likely only misses to the IC path).
     pub accessor_sites: HashMap<Site, (ScriptId, u8)>,
+    /// The sites in `accessor_sites` whose receiver is one object of the snapshot,
+    /// which has the getter itself.
+    pub own_getter_sites: HashSet<Site>,
     /// Names registered as accessors on any class: sites reading/writing
     /// these names whose receivers did not classify still emit the
     /// (fully dynamically guarded) accessor arm, without a static target.

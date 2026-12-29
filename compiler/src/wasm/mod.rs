@@ -917,6 +917,7 @@ pub fn resolve_helpers(
         shared_new_array: waffle::entity::EntityRef::invalid(),
         shared_new_lambda: waffle::entity::EntityRef::invalid(),
         shared_block_env: [waffle::entity::EntityRef::invalid(); 3],
+        accessor_probe: waffle::entity::EntityRef::invalid(),
         lit_init: waffle::entity::EntityRef::invalid(),
         elem_mega_get: pre.elem_mega_get,
         elem_mega_set_probe: pre.elem_mega_set_probe,
@@ -1948,7 +1949,7 @@ pub struct TranslateOut {
 }
 
 /// How many functions `translate_all` adds before those of the scripts.
-pub(crate) const SHARED_FUNCTIONS: u32 = 10;
+pub(crate) const SHARED_FUNCTIONS: u32 = 11;
 
 /// The names of the functions that have one, by script.
 pub fn function_names(source: &Source) -> HashMap<u32, String> {
@@ -2066,6 +2067,7 @@ pub fn translate_all(
     helpers.shared_new_lambda = mir::outline::build_new_lambda(m, &helpers, source.host);
     helpers.shared_block_env = [mir::outline::BlockEnv::Push, mir::outline::BlockEnv::Freshen, mir::outline::BlockEnv::Recreate]
         .map(|kind| mir::outline::build_block_env(m, &helpers, source.host, kind));
+    helpers.accessor_probe = mir::outline::build_accessor_probe(m, &helpers);
     helpers.lit_init = mir::outline::build_lit_init(m, &helpers);
     let shared: [Func; SHARED_FUNCTIONS as usize] = [
         helpers.prop_set,
@@ -2077,6 +2079,7 @@ pub fn translate_all(
         helpers.shared_block_env[0],
         helpers.shared_block_env[1],
         helpers.shared_block_env[2],
+        helpers.accessor_probe,
         helpers.lit_init,
     ];
     for f in shared {

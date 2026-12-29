@@ -3714,7 +3714,9 @@ impl<'s, 'a> Run<'s, 'a> {
             return false;
         };
         let x = self.boxed(recv);
-        let r = self.accessor_call(a, None, target, recv, None, vec![x], MType::VAL_TOP, Opcode::JsGetProp(a));
+        let own = self.s.ctx.facts.own_getter_sites.contains(&self.site(pc));
+        let generic = (!own).then_some(Opcode::JsGetProp(a));
+        let r = self.accessor_call(a, None, target, recv, None, vec![x], MType::VAL_TOP, generic);
         self.push(r, Ty::Val(TagSet::ALL));
         let claim = self.s.ctx.facts.field_sites.get(&self.site(pc)).copied();
         self.guard_result(claim.unwrap_or_default(), next, false);
@@ -3729,7 +3731,7 @@ impl<'s, 'a> Run<'s, 'a> {
             return false;
         };
         let (x, y) = (self.boxed(recv), self.boxed(v));
-        self.accessor_call(a, Some(v), target, recv, None, vec![x, y], MType::VAL_TOP, Opcode::JsSetProp(a, strict));
+        self.accessor_call(a, Some(v), target, recv, None, vec![x, y], MType::VAL_TOP, Some(Opcode::JsSetProp(a, strict)));
         true
     }
 
@@ -3797,7 +3799,9 @@ impl<'s, 'a> Run<'s, 'a> {
     /// or throw exits here, before the op, for baseline to do it; an
     /// engine error takes the throw exit.
     fn get_elem(&mut self, x: mir::Value, k: mir::Value) -> mir::Value {
-        if !ELEM_DATA {
+        // `x[Symbol.species]` is a getter, also in classes that define it.
+        let species = self.prop_vals.get(&k).is_some_and(|&name| self.atom_is(name, "species"));
+        if !ELEM_DATA || species {
             return self.js(Opcode::JsGetElem, vec![x, k], MType::VAL_TOP);
         }
         let ok = self.new_block();
@@ -4259,8 +4263,8 @@ impl<'s, 'a> Run<'s, 'a> {
 
     /// The probe-and-call diamond of `accessor_get`/`accessor_set`:
     /// `vals` the receiver `recv` (and the value, `set`, if it's a setter);
-    /// `generic` the IC op on a miss. For `super.a`, the accessor is that of `base`,
-    /// which is the last operand of `generic`.
+    /// `generic` the IC op on a miss, or `None` to exit then. For `super.a`, the
+    /// accessor is that of `base`, which is the last operand of `generic`.
     /// A getter's result, or (for a setter) the call's, unused.
     fn accessor_call(
         &mut self,
@@ -4271,7 +4275,7 @@ impl<'s, 'a> Run<'s, 'a> {
         base: Option<mir::Value>,
         vals: Vec<mir::Value>,
         out: MType,
-        generic: Opcode,
+        generic: Option<Opcode>,
     ) -> mir::Value {
         // The accessor, built for a receiver of a proven type.
         let this_obj = match recv.ty {
@@ -4288,7 +4292,8 @@ impl<'s, 'a> Run<'s, 'a> {
         let set = set.map(|v| self.renamed(v));
         let join = self.new_block();
         let jr = self.f.add_param(join, out);
-        let (hit, miss) = (self.new_block(), self.new_block());
+        let hit = self.new_block();
+        let miss = if generic.is_some() { self.new_block() } else { self.exit_block(false) };
         let callee = self.f.add_param(hit, MType::val(TagSet::OBJECT));
         self.term(
             Opcode::AccessorProbe(a, set.is_some()),
@@ -4332,6 +4337,10 @@ impl<'s, 'a> Run<'s, 'a> {
                 args: vec![EdgeArg::Value(r)],
             }],
         );
+        let Some(generic) = generic else {
+            self.at(join);
+            return jr;
+        };
         self.at(miss);
         let r = if set.is_some() {
             self.js_void_keep(generic, vals.clone(), Slot { v: vals[1], ty: Ty::Val(TagSet::ALL) });
@@ -8870,7 +8879,7 @@ impl<'s, 'a> Run<'s, 'a> {
                     self.data_get_op(Opcode::GetBaseData(a), y)
                 } else if let Some(target) = self.accessor_site(pc, a, false) {
                     let op = Opcode::JsRt(RtOp::GetPropSuper(a));
-                    self.accessor_call(a, None, target, recv, Some(y), vec![x], MType::VAL_TOP, op)
+                    self.accessor_call(a, None, target, recv, Some(y), vec![x], MType::VAL_TOP, Some(op))
                 } else {
                     self.js(Opcode::JsRt(RtOp::GetPropSuper(a)), vec![x, y], MType::VAL_TOP)
                 };

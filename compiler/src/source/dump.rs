@@ -53,6 +53,7 @@ pub fn dump(source: &Source, root: SourceObjectId) -> String {
                 builtin_id,
                 properties,
                 elements,
+                accessors,
             }) => {
                 let props: Vec<String> = properties
                     .iter()
@@ -62,17 +63,22 @@ pub fn dump(source: &Source, root: SourceObjectId) -> String {
                     .iter()
                     .map(|(i, v)| format!("({},{})", i, v.id()))
                     .collect();
+                let accessors: Vec<String> = accessors
+                    .iter()
+                    .map(|(k, g, s)| format!("({},{},{})", k.id(), fmt_id(g), fmt_id(s)))
+                    .collect();
                 writeln!(
                     out,
                     "{id} object kind={kind:?} non_native={} script={} name={} proto={} \
-                     builtin={:?} props=[{}] elems=[{}]",
+                     builtin={:?} props=[{}] elems=[{}] accessors=[{}]",
                     *non_native as u8,
                     fmt_id(script),
                     fmt_id(name),
                     fmt_id(proto),
                     builtin_id,
                     props.join(","),
-                    elems.join(",")
+                    elems.join(","),
+                    accessors.join(",")
                 )
                 .unwrap();
             }

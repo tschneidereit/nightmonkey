@@ -2486,6 +2486,15 @@ impl Solver<'_> {
                     .or_insert_with(|| CallResolution::Scripted(vec![target]));
             }
         }
+        for (&site, getter) in &self.site_own_getter {
+            let Some(getter) = getter.value().flatten() else { continue };
+            facts.accessor_sites.insert(site, (getter, 0));
+            facts.own_getter_sites.insert(site);
+            facts
+                .call_sites
+                .entry(site)
+                .or_insert_with(|| CallResolution::Scripted(vec![getter]));
+        }
         // Native resolution: sites settled on one bare-name modeled native
         // the translator has an arm for. The runtime callee native-pointer
         // guard makes a wrong resolution a missed fast path, never a
@@ -3506,6 +3515,7 @@ mod tests {
                 builtin_id: None,
                 properties,
                 elements: Vec::new(),
+                accessors: Vec::new(),
             })
         };
         let id = SourceObjectId::new;

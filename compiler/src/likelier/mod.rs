@@ -253,6 +253,9 @@ pub struct Solver<'a> {
     /// agrees on one native callee. Anything else -- scripted, multi, a
     /// different native -- conflicts it. Source of the native call fact.
     pub site_native: HashMap<Site, types::Agreed<types::FnId>>,
+    /// The getter that a property read calls, if its receiver is an object of the
+    /// snapshot that has it as its own property (`Heap::own_getters`).
+    pub site_own_getter: HashMap<Site, types::Agreed<Option<ScriptId>>>,
     /// The construct-site mirror of `site_native` (`new Date()`): kept
     /// separate so emission's native-call lowering is untouched; consumed
     /// by the effect-summary fold only.
@@ -388,6 +391,7 @@ impl<'a> Solver<'a> {
             site_ctor_class: HashMap::default(),
             shared_ctor_sites: HashMap::default(),
             site_native: HashMap::default(),
+            site_own_getter: HashMap::default(),
             site_ctor_native: HashMap::default(),
             region_calls: rustc_hash::FxHashSet::default(),
             name_calls: HashMap::default(),

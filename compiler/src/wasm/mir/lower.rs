@@ -4959,70 +4959,13 @@ impl<'a> Lower<'a> {
             Opcode::CallEval(pc) => self.js_eval_op(inst, &a, pc)?,
             Opcode::GuardScript(sid) => self.guard_script(inst, &d, &a, sid)?,
             Opcode::AccessorProbe(name, set) => {
-                // The accessor arm: the (receiver shape, atom, kind)-hashed
-                // row the IC miss helpers prime for a getter or setter, its
-                // holder's shape and the accessor in its slot still the
-                // recorded ones. The holder of an own accessor is the receiver,
-                // which can be another object than the one that primed the row.
-                use crate::wasm::translate::{
-                    ACCESSOR_ATOM_KIND, ACCESSOR_CACHE_ENTRY_BYTES, ACCESSOR_CACHE_SIZE, ACCESSOR_CALLEE,
-                    ACCESSOR_GETTER_SETTER, ACCESSOR_HOLDER_PTR, ACCESSOR_HOLDER_SHAPE, ACCESSOR_RECV_SHAPE,
-                    ACCESSOR_SLOT_ENC, ACCESSOR_SLOT_OWN_BIT,
-                };
                 let aid = self.atoms.intern_chars(self.mm.atoms[name].chars());
-                let ak = (aid << 1) | u32::from(set);
-                let fail_b = self.body.add_block();
-                let tag = self.tag_of(a[0]);
-                let is_obj = self.tag_is(tag, TAG_OBJECT as u32);
-                self.check(is_obj, fail_b);
-                let obj = self.un(Operator::I32WrapI64, a[0], Type::I32);
-                let shape = self.load_i32(obj, SHAPE_OFFSET);
-                let three = self.i32c(3);
-                let sh = self.bin(Operator::I32ShrU, shape, three, Type::I32);
-                let k1 = self.i32c(2654435761);
-                let h1 = self.bin(Operator::I32Mul, sh, k1, Type::I32);
-                let k2 = self.i32c(ak.wrapping_mul(0x9e37_79b9));
-                let hh = self.bin(Operator::I32Xor, h1, k2, Type::I32);
-                let mask = self.i32c(ACCESSOR_CACHE_SIZE - 1);
-                let idx = self.bin(Operator::I32And, hh, mask, Type::I32);
-                let stride = self.i32c(ACCESSOR_CACHE_ENTRY_BYTES);
-                let off = self.bin(Operator::I32Mul, idx, stride, Type::I32);
-                let base = self.i32c(self.h.accessor_cache_base);
-                let entry = self.bin(Operator::I32Add, base, off, Type::I32);
-                let es = self.load_i32(entry, ACCESSOR_RECV_SHAPE);
-                let ea = self.load_i32(entry, ACCESSOR_ATOM_KIND);
-                let m1 = self.bin(Operator::I32Eq, es, shape, Type::I32);
-                let akv = self.i32c(ak);
-                let m2 = self.bin(Operator::I32Eq, ea, akv, Type::I32);
-                let m = self.bin(Operator::I32And, m1, m2, Type::I32);
-                self.check(m, fail_b);
-                // A matched row is primed: its holder is non-null.
-                let enc = self.load_i32(entry, ACCESSOR_SLOT_ENC);
-                let own_bit = self.i32c(ACCESSOR_SLOT_OWN_BIT);
-                let own = self.bin(Operator::I32And, enc, own_bit, Type::I32);
-                let hp = self.load_i32(entry, ACCESSOR_HOLDER_PTR);
-                let hp = self.select(Type::I32, obj, hp, own);
-                let hs = self.load_i32(entry, ACCESSOR_HOLDER_SHAPE);
-                let live = self.load_i32(hp, SHAPE_OFFSET);
-                let m3 = self.bin(Operator::I32Eq, live, hs, Type::I32);
-                self.check(m3, fail_b);
-                let one = self.i32c(1);
-                let dynamic = self.bin(Operator::I32And, enc, one, Type::I32);
-                let bits = self.i32c(!(1 | ACCESSOR_SLOT_OWN_BIT));
-                let off = self.bin(Operator::I32And, enc, bits, Type::I32);
-                let slots = self.load_i32(hp, NATIVE_SLOTS_OFFSET);
-                let sb = self.select(Type::I32, slots, hp, dynamic);
-                let slot = self.bin(Operator::I32Add, sb, off, Type::I32);
-                let gs = self.load_i32(slot, 0);
-                let same = self.load_i32(entry, ACCESSOR_GETTER_SETTER);
-                let m4 = self.bin(Operator::I32Eq, gs, same, Type::I32);
-                self.check(m4, fail_b);
-                let callee = self.load_i64(entry, ACCESSOR_CALLEE);
+                let key = self.i32c((aid << 1) | u32::from(set));
+                let callee = self.call1(self.h.accessor_probe, &[a[0], key], Type::I64);
+                let none = self.un(Operator::I64Eqz, callee, Type::I32);
                 let t = self.edge(inst, 0, &[callee])?;
-                self.terminate(Terminator::Br { target: t });
-                self.cur = fail_b;
                 let f = self.edge(inst, 1, &[])?;
-                self.terminate(Terminator::Br { target: f });
+                self.cond_br(none, f, t);
             }
             Opcode::InlineEnter => self.inline_enter(&d, &a)?,
             Opcode::NewThis(nslots, word) => {

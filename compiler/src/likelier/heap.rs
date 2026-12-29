@@ -185,6 +185,9 @@ pub struct Heap {
     /// The getters and setters (name, function, whether it's a setter) of objects
     /// that aren't known to be a class's prototype yet.
     pub accessors_of: HashMap<AbsId, Vec<(NameId, ScriptId, bool)>>,
+    /// The getter that an object of the snapshot has as its own property, like the
+    /// namespace objects that bundlers make for ES modules.
+    pub own_getters: HashMap<(AbsId, NameId), ScriptId>,
     /// Allocation sites whose objects receive computed-name property
     /// writes (a for-in copy like `Object.extend`): the generic store path
     /// cannot certify slot conformance, so SLOTS never holds on these
@@ -1283,16 +1286,32 @@ impl Solver<'_> {
             }
             _ => return,
         };
-        let (props, elems): (Vec<(SourceObjectId, SourceObjectId)>, Vec<SourceObjectId>) =
-            match self.source.object(oid) {
-                SourceObject::Object(ObjectData {
-                    non_native: false,
-                    properties,
-                    elements,
-                    ..
-                }) => (properties.clone(), elements.iter().map(|(_, v)| *v).collect()),
-                _ => return,
-            };
+        let (props, elems, accessors) = match self.source.object(oid) {
+            SourceObject::Object(ObjectData {
+                non_native: false,
+                properties,
+                elements,
+                accessors,
+                ..
+            }) => (
+                properties.clone(),
+                elements.iter().map(|(_, v)| *v).collect::<Vec<_>>(),
+                accessors.clone(),
+            ),
+            _ => return,
+        };
+        for (key, getter, setter) in accessors {
+            let Some(name) = self.key_name(key) else { continue };
+            for (f, set) in [(getter, false), (setter, true)] {
+                let Some(SVal::Fn(f)) = f.and_then(|f| sval(self.source, f)) else {
+                    continue;
+                };
+                if !set {
+                    self.heap.own_getters.insert((abs, name), f);
+                }
+                self.object_accessor(abs, name, f, set);
+            }
+        }
         for (key, v) in props {
             let (Some(name), Some(v)) = (self.key_name(key), sval(self.source, v)) else {
                 continue;
@@ -1697,6 +1716,16 @@ impl Solver<'_> {
         }
         self.note_site_recv(sid, pc, &rts);
         self.note_site_evidence(sid, pc, name, &rts, Some(&out));
+        if rts.obj != ObjType::Empty {
+            let getter = match rts.obj {
+                ObjType::One(a) => self.heap.own_getters.get(&(a, name)).copied(),
+                _ => None,
+            };
+            let site = Site::new(sid, pc);
+            if getter.is_some() || self.site_own_getter.contains_key(&site) {
+                observe(&mut self.site_own_getter, site, getter);
+            }
+        }
         self.engine.raise(d, &out, user);
     }
 
@@ -1813,16 +1842,7 @@ impl Solver<'_> {
             Constraint::Accessor { obj, name, f, set } => {
                 let cell = self.engine.resolve(sid, ctx, obj);
                 if let ObjType::One(a) = self.engine.read(cell, user).obj {
-                    match self.heap[a].proto_of.or(self.heap[a].owner_class) {
-                        Some(c) => self.accessor_add(c, name, (!set).then_some(f), set.then_some(f)),
-                        // Once the object is a class's prototype.
-                        None => {
-                            let of = self.heap.accessors_of.entry(a).or_default();
-                            if !of.contains(&(name, f, set)) {
-                                of.push((name, f, set));
-                            }
-                        }
-                    }
+                    self.object_accessor(a, name, f, set);
                 }
                 true
             }
@@ -2050,6 +2070,11 @@ impl Solver<'_> {
                     self.read_join(cf, user, out);
                     self.accessor_read(c, name, user, out);
                 }
+                if let Some(&g) = self.heap.own_getters.get(&(a, name)) {
+                    let this = self.engine.cell(CellKey::This { script: g, ctx: CTX0 });
+                    self.engine.raise(this, &TypeSet::obj_one(a), user);
+                    self.getter_result(g, user, out);
+                }
                 if chain_ok {
                     self.chain_join(a, name, user, out);
                 }
@@ -2216,6 +2241,20 @@ impl Solver<'_> {
         fns
     }
 
+    /// `f` is the getter, or if `set`, the setter `name` of object `a`: an accessor
+    /// of the class whose prototype `a` is, now or later.
+    fn object_accessor(&mut self, a: AbsId, name: NameId, f: ScriptId, set: bool) {
+        match self.heap[a].proto_of.or(self.heap[a].owner_class) {
+            Some(c) => self.accessor_add(c, name, (!set).then_some(f), set.then_some(f)),
+            None => {
+                let of = self.heap.accessors_of.entry(a).or_default();
+                if !of.contains(&(name, f, set)) {
+                    of.push((name, f, set));
+                }
+            }
+        }
+    }
+
     /// The getter and setter `name` of class `c`: its own, else those of the nearest
     /// class that it extends.
     pub(super) fn class_accessor(&self, mut c: ClassId, name: NameId) -> Option<(Option<ScriptId>, Option<ScriptId>)> {
@@ -2233,13 +2272,17 @@ impl Solver<'_> {
     /// the result (subscribing, so late getter evidence re-fires).
     fn accessor_read(&mut self, c: ClassId, name: NameId, user: (ConId, CtxId), out: &mut TypeSet) {
         if let Some((Some(g), _)) = self.class_accessor(c, name) {
-            let r = self.engine.cell(CellKey::Ret {
-                script: g,
-                ctx: CTX0,
-            });
-            let v = self.engine.read(r, user);
-            let _ = self.engine.join_ts(out, &v);
+            self.getter_result(g, user, out);
         }
+    }
+
+    fn getter_result(&mut self, getter: ScriptId, user: (ConId, CtxId), out: &mut TypeSet) {
+        let r = self.engine.cell(CellKey::Ret {
+            script: getter,
+            ctx: CTX0,
+        });
+        let v = self.engine.read(r, user);
+        let _ = self.engine.join_ts(out, &v);
     }
 
     /// Accessor consultation on a classed write: the stored value binds

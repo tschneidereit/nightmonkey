@@ -54,6 +54,9 @@ pub struct HeapObject {
     pub props: Vec<(u32, u64)>,
     /// Dense elements: (index, raw `JS::Value` bits).
     pub elems: Vec<(u32, u64)>,
+    /// Own named accessor properties: (atom address, getter address, setter
+    /// address), with 0 for a missing function.
+    pub accessors: Vec<(u32, u32, u32)>,
 }
 
 // Field offsets within NightRegistration (a plain u32 struct; see
@@ -232,7 +235,8 @@ fn parse_regex_programs(
 // Format: u32 count, per entry u32 objAddr, u32 claspAddr, u32 kind, u32
 // protoAddr, u32 numProps + per prop (u32 atomAddr, u32 valueLow, u32
 // valueHigh), u32 numElems + per elem (u32 index, u32 valueLow, u32
-// valueHigh); then u32 scopeCount, per scope u32 scopeAddr, u32 numSlots +
+// valueHigh), u32 numAccessors + per accessor (u32 atomAddr, u32 getterAddr,
+// u32 setterAddr), then u32 scopeCount, per scope u32 scopeAddr, u32 numSlots +
 // per slot (u32 slot, u32 valueLow, u32 valueHigh). Serialized by
 // js::NightSnapshotCaptureHeap.
 type HeapTables = (FxHashMap<u32, HeapObject>, FxHashMap<u32, Vec<(u32, u64)>>);
@@ -267,6 +271,11 @@ fn parse_heap(mem: &impl MemAccess, addr: u32, len: u32) -> Result<HeapTables> {
             let index = r.u32()?;
             elems.push((index, value(&mut r)?));
         }
+        let naccessors = r.u32()?;
+        let mut accessors = Vec::with_capacity(naccessors as usize);
+        for _ in 0..naccessors {
+            accessors.push((r.u32()?, r.u32()?, r.u32()?));
+        }
         out.insert(
             obj,
             HeapObject {
@@ -275,6 +284,7 @@ fn parse_heap(mem: &impl MemAccess, addr: u32, len: u32) -> Result<HeapTables> {
                 proto,
                 props,
                 elems,
+                accessors,
             },
         );
     }
