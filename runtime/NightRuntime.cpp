@@ -2581,6 +2581,29 @@ static bool PlainStore(JSObject* obj, JS::HandleId id) {
   return !nobj->getClass()->getAddProperty();
 }
 
+// Whether `obj` has the TYPES claim of a layout without a field `id`. A store
+// to `id` then keeps the claim true.
+static bool TypesOmitKey(JSContext* cx, JSObject* obj, JS::PropertyKey id) {
+  if (!RtLayouts(cx).anyTypes || !RtNames(cx).ids) {
+    return false;
+  }
+  uint32_t w = obj->externalWord();
+  if (!(w & js::night::kWordTypes)) {
+    return false;
+  }
+  uint32_t k = (w & js::night::kWordConstructing) ? (w >> 18) & 0x0FFF
+                                                  : w & 0xFFFF;
+  if (k == 0 || k - 1 >= RtLayouts(cx).rows.size()) {
+    return false;
+  }
+  for (uint32_t atom : RtLayouts(cx).rows[k - 1]) {
+    if (atom < RtNames(cx).ids->size() && (*RtNames(cx).ids)[atom].get() == id) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // Whether `Object.defineProperty(obj, id, desc)` may run under
 // AutoVouchedStore: the define touches no field the object's TYPES claim
 // covers, and runs no JS (the vouch is process-wide while it is up, so a
@@ -2600,22 +2623,8 @@ static bool PlainStore(JSObject* obj, JS::HandleId id) {
 // TYPES, and every method call on it after that failed its entry guard.
 static bool DefineKeepsTypes(JSContext* cx, JSObject* obj, JS::PropertyKey id,
                              JS::Value desc) {
-  if (!RtLayouts(cx).anyTypes || !RtNames(cx).ids || !desc.isObject()) {
+  if (!desc.isObject() || !TypesOmitKey(cx, obj, id)) {
     return false;
-  }
-  uint32_t w = obj->externalWord();
-  if (!(w & js::night::kWordTypes)) {
-    return false;
-  }
-  uint32_t k = (w & js::night::kWordConstructing) ? (w >> 18) & 0x0FFF
-                                                  : w & 0xFFFF;
-  if (k == 0 || k - 1 >= RtLayouts(cx).rows.size()) {
-    return false;
-  }
-  for (uint32_t atom : RtLayouts(cx).rows[k - 1]) {
-    if (atom < RtNames(cx).ids->size() && (*RtNames(cx).ids)[atom].get() == id) {
-      return false;
-    }
   }
   if (!obj->is<js::NativeObject>() || obj->getOpsDefineProperty() ||
       obj->getClass()->getResolve() || obj->getClass()->getAddProperty()) {
@@ -2677,15 +2686,16 @@ bool night_runtime_set_property(JSContext* cx, uint32_t top, uint64_t recv,
   // rows for the global's shape.
   if (JS::Value rv = JS::Value::fromRawBits(recv); rv.isObject()) {
     JSObject* obj = &rv.toObject();
-    bool vouched = flags & 2;
     uint32_t shape = js::night::NightObjectShape(obj);
     const MegaSetEntry& e = *MegaSet(cx, shape, atomId);
-    if (e.shape == shape && e.atomId == atomId &&
-        (vouched || obj->externalWord() == 0)) {
-      AutoVouchedStore v(vouched);
-      obj->as<js::NativeObject>().setSlot(e.absSlot,
-                                          JS::Value::fromRawBits(val));
-      return true;
+    if (e.shape == shape && e.atomId == atomId) {
+      JS::Value v = JS::Value::fromRawBits(val);
+      bool vouched = (flags & 2) || NightStoreConforms(cx, obj, atomId, v);
+      if (vouched || obj->externalWord() == 0) {
+        AutoVouchedStore vouch(vouched);
+        obj->as<js::NativeObject>().setSlot(e.absSlot, v);
+        return true;
+      }
     }
   }
   if (JS::Value::fromRawBits(recv).isObject()) {
@@ -5397,6 +5407,9 @@ bool night_runtime_set_element(JSContext* cx, uint32_t top, uint64_t recv,
         &JS::Value::fromRawBits(recv).toObject().as<js::NativeObject>();
     uint32_t shapeW = js::night::NightObjectShape(nobj);
     // An overwrite of a plain writable data property.
+    AutoVouchedStore vouch(TypesOmitKey(
+        cx, nobj,
+        js::AtomToId(&JS::Value::fromRawBits(key).toString()->asAtom())));
     MegaSetEntry& e = *MegaSet(cx, shapeW, addKey);
     if (e.shape == shapeW && e.atomId == addKey) {
       nobj->setSlot(e.absSlot, JS::Value::fromRawBits(val));
@@ -5434,8 +5447,12 @@ bool night_runtime_set_element(JSContext* cx, uint32_t top, uint64_t recv,
   uint32_t shapeBefore = js::night::NightObjectShape(obj);
   uint32_t spanBefore = js::night::NightObjectSlotSpanIfShared(obj);
   bool plainAdd = addKey && js::night::NightSetAddsPlainly(obj, id);
-  if (!GenericSetWithStrict(cx, obj, id, v, recvv, strict)) {
-    return false;
+  {
+    AutoVouchedStore vouch((id.isAtom() || id.isSymbol()) &&
+                           TypesOmitKey(cx, obj, id) && PlainStore(obj, id));
+    if (!GenericSetWithStrict(cx, obj, id, v, recvv, strict)) {
+      return false;
+    }
   }
   if (plainAdd && js::night::NightObjectShape(obj) != shapeBefore) {
     // The set added the property: cache the transition, as `SetPropIcMiss`
@@ -7307,6 +7324,31 @@ static uint32_t CtorAlloc(JSContext* cx, const JS::Value& newTarget) {
              : 0;
 }
 
+#ifdef ENABLE_JS_NIGHTMONKEY
+extern "C++" void js::night::SetConstructingWord(JSContext* cx,
+                                                 const JS::Value& newTarget,
+                                                 const JS::Value& thisv) {
+  if (!thisv.isObject() || !thisv.toObject().is<js::PlainObject>()) {
+    return;
+  }
+  js::PlainObject* obj = &thisv.toObject().as<js::PlainObject>();
+  uint32_t alloc = CtorAlloc(cx, newTarget);
+  if (alloc && !obj->externalWord() && obj->empty() &&
+      obj->numFixedSlots() >= (alloc & 0xffff)) {
+    NightSetClassWord(obj, alloc & ~0xffffu, NightBumpSite::ConstructStamp);
+  }
+}
+#endif
+
+// The entry for an object that `callee` makes for `new.target`. If only the class
+// of `callee` has a layout, the object gets that. It has the fields of `callee`
+// first, whatever the subclass adds, and the layout doesn't cover the prototype.
+static uint32_t CtorAlloc(JSContext* cx, const JS::Value& callee,
+                          const JS::Value& newTarget) {
+  uint32_t alloc = CtorAlloc(cx, newTarget);
+  return alloc ? alloc : CtorAlloc(cx, callee);
+}
+
 // `SpreadCall`/`SpreadNew`: call/construct `callee` with the elements of the
 // packed array `arr` spread as actual arguments. `constructing` selects between
 // the two forms (and picks `newTarget` for the construct case). Wraps the
@@ -7324,7 +7366,7 @@ bool night_runtime_spread_call(JSContext* cx, uint32_t top, uint64_t calleeBits,
   JS::RootedValue newTarget(cx, JS::Value::fromRawBits(newTargetBits));
 #ifdef ENABLE_JS_NIGHTMONKEY
   // An object with a layout, as in night_runtime_construct.
-  uint32_t alloc = constructing ? CtorAlloc(cx, newTarget) : 0;
+  uint32_t alloc = constructing ? CtorAlloc(cx, callee, newTarget) : 0;
   if (alloc && js::IsConstructor(callee)) {
     js::ArrayObject& args = arr.toObject().as<js::ArrayObject>();
     uint32_t argc = args.length();
@@ -8404,15 +8446,18 @@ bool night_runtime_call(JSContext* cx, uint32_t top, uint32_t sp,
         BlowGnameFuseKey(defId);
         // The conversion can run script, so the function must not repeat it.
         frame[3] = js::IdToValue(defId);
-      } else if (argc >= 3 && frame[2].isObject() && frame[3].isString() &&
-                 frame[3].toString()->isAtom() &&
+      } else if (argc >= 3 && frame[2].isObject() &&
+                 (frame[3].isSymbol() ||
+                  (frame[3].isString() && frame[3].toString()->isAtom())) &&
                  frame[0].asRawBits() ==
                      RtFns(cx).defineProperty->get().asRawBits()) {
         // A define on a stamped object that leaves its TYPES true keeps
         // the bit (`DefineKeepsTypes`), as a vouched set does.
         JSObject* target = &frame[2].toObject();
         JS::PropertyKey key =
-            js::AtomToId(&frame[3].toString()->asAtom());
+            frame[3].isSymbol()
+                ? JS::PropertyKey::Symbol(frame[3].toSymbol())
+                : js::AtomToId(&frame[3].toString()->asAtom());
         if (DefineKeepsTypes(cx, target, key, frame[4])) {
           AutoVouchedStore v(true);
           JS::RootedValue rval(cx);
@@ -8957,15 +9002,16 @@ bool night_runtime_apply_fwd(JSContext* cx, uint32_t top, uint64_t applyFnBits,
 // arg0.., newTarget]`. For a sized site (`nSlots` is the predicted fixed-slot
 // count) the engine half creates an empty `this` with enough fixed slots and
 // constructs on it directly, without a CreateThis hook. Another site uses the
-// layout of newTarget's class. If that has none, it is an ordinary construct. The
-// result is written to the out-slot at `top`.
+// layout of newTarget's class, or of the callee's. If neither has one, it is an
+// ordinary construct. The result is written to the out-slot at `top`.
 bool night_runtime_construct(JSContext* cx, uint32_t top, uint32_t sp,
                              uint32_t argc, uint32_t nSlots,
                              uint32_t stampWord) {
   SetNightTop(cx, top);
 #ifdef ENABLE_JS_NIGHTMONKEY
   if (nSlots == UINT32_MAX) {
-    if (uint32_t alloc = CtorAlloc(cx, LinMem<JS::Value>(sp)[2 + argc])) {
+    const JS::Value* frame = LinMem<JS::Value>(sp);
+    if (uint32_t alloc = CtorAlloc(cx, frame[0], frame[2 + argc])) {
       nSlots = alloc & 0xffff;
       stampWord = alloc & ~0xffffu;
     }
@@ -9032,6 +9078,13 @@ bool night_runtime_create_this(JSContext* cx, uint32_t top, uint64_t calleeBits,
   uint64_t out = 0;
   // The allocation may move the function that `FillConstructCell` reads.
   JS::RootedValue newTarget(cx, JS::Value::fromRawBits(newTargetBits));
+  if (nSlots == UINT32_MAX) {
+    if (uint32_t alloc =
+            CtorAlloc(cx, JS::Value::fromRawBits(calleeBits), newTarget)) {
+      nSlots = alloc & 0xffff;
+      stampWord = alloc & ~0xffffu;
+    }
+  }
   if (!js::night::NightCreateThis(cx, calleeBits, newTargetBits, nSlots, &out,
                                   stampWord)) {
     return false;
@@ -9045,6 +9098,9 @@ bool night_runtime_create_this(JSContext* cx, uint32_t top, uint64_t calleeBits,
   // re-read of `.prototype == protoPtr` (a reassignment leaves the shape but
   // must not reuse the stale this-shape).
   FillConstructCell(cx, cellAddr, out, newTarget.get().asRawBits());
+  if (cellAddr) {
+    LinMem<js::night::NightConstructCell>(cellAddr)->classWord = stampWord;
+  }
   WriteNightOut(top, out);
   return true;
 #else

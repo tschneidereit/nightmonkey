@@ -114,6 +114,25 @@ impl Ctxs {
         out
     }
 
+    /// The contexts, other than the generic one, that some call enters whose own
+    /// script is entered in the context of the call. The solver also evaluates each
+    /// script in the generic context, where the arguments of a script that is only
+    /// called in others have no evidence. `generic` is whether a script is entered
+    /// there.
+    pub fn entered(&self, generic: impl Fn(ScriptId) -> bool) -> HashSet<CtxId> {
+        let mut edges: Vec<_> = self.ids.iter().map(|(&(from, site, _), &to)| (to, from, site.script)).collect();
+        // A context has a higher number than the one it was entered from.
+        edges.sort_unstable_by_key(|&(to, ..)| to.0);
+        let mut entered = HashSet::default();
+        for (to, from, caller) in edges {
+            let runs = if from == CTX0 { generic(caller) } else { entered.contains(&from) };
+            if runs {
+                entered.insert(to);
+            }
+        }
+        entered
+    }
+
     /// Human-readable provenance of a context, for the site tracer: its
     /// depth, parent, and every (caller-ctx, site) edge that mints it.
     pub fn describe(&self, ctx: CtxId) -> String {

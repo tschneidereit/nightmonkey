@@ -98,6 +98,8 @@ struct NightConstructCell {
     uint32_t ptr;
     uint32_t shape;
   } moreProtos[js::night::Night_constructCellMoreProtos];
+  // The object's first class word, for a site that doesn't predict it.
+  uint32_t classWord;
 };
 
 // A `Lambda` site's row, in the construct-cell region: the alloc words of the

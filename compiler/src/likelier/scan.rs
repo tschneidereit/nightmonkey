@@ -1151,6 +1151,14 @@ impl<'a, 'b> Scan<'a, 'b> {
             let sized = argc == 1 && matches!(kind, AllocKind::Array);
             let kind = if sized { AllocKind::SizedArray } else { kind };
             self.con(Constraint::Alloc { dst: ret, pc, kind });
+            // The arguments of `Array(a, b)` are the elements.
+            if matches!(kind, AllocKind::Array) {
+                let elems = self.names.intern(ELEMS);
+                for e in &arg_entries {
+                    let src = self.key_of(e);
+                    self.con(Constraint::Write { recv: ret, name: elems, src, pc, key: None });
+                }
+            }
             // A collection made from an iterable holds its elements: a
             // set, the iterable's elements; a map, the elements of its
             // entries (keys too: the entries are pairs).

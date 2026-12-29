@@ -58,6 +58,13 @@ EnterNightStatus NightConstructCompiled(JSContext* cx, HandleFunction target,
                                         const JS::Value& newTarget,
                                         uint64_t* rvalOut);
 
+// Gives the object `thisv`, which the engine just created for a construct with
+// this `newTarget`, the class word that compiled code creates it with. Does
+// nothing if `newTarget` has no layout, or if the object isn't empty or has too
+// few fixed slots for the layout. Leaf.
+void SetConstructingWord(JSContext* cx, const JS::Value& newTarget,
+                         const JS::Value& thisv);
+
 // Whether `gen`'s body was AOT-compiled, in which case JSOp::Resume must
 // re-enter it through EnterNightResume: the interpreter cannot resume it,
 // because the saved stack-storage layout is the AOT's own.

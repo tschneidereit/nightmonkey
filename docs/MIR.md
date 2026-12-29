@@ -210,6 +210,11 @@ layout being built. Its type is `Obj{K constructing(S)}`, where `S`
 - *Standalone.* A constructor compiled on its own guards its `this` to
   `constructing(0)` at its first add, which exits for a call without
   `new`.
+- *Unknown class.* If the class of `new.target` isn't known at compile time,
+  the runtime gives the object that class's layout. If the class has none,
+  as for a class that extends an argument, the object gets the layout of the
+  constructor that creates it (`CtorAlloc`). The construct cell keeps the
+  resulting class word.
 - *Methods and wrappers.* A method called on a constructing `this`
   (directly, or by `.call`/`.apply`) is spliced built for that state. The
   caller keeps a boxed copy, hinted with the state the callee leaves
@@ -578,7 +583,9 @@ fences are checked too. Lowering and optimization never read witnesses.
 
 **The claim.** Each field of a layout carries its full predicted tag set
 (`layout_field_types_in`): every primitive class plus object-ness, or no
-claim where an unknown value may flow in. Under a set TYPES bit on a
+claim where an unknown value may flow in. A field that seems to hold only
+primitive values has none either if a call passes the constructor a value of
+unknown type for it. Under a set TYPES bit on a
 valid stamp, a load's result has that type with no check.
 
 **Why a child's layout is not in the claim.** A child's identity is
@@ -605,6 +612,8 @@ from a guard or from `method.load`.
   `field_classes`), or the helper checks the claim (`NightStoreConforms`).
   A vouched store keeps the bit only where it runs no JS (`PlainStore`
   and the replays).
+  A store with a computed key keeps it if the layout has no field of that
+  name (`TypesOmitKey`), as does a definition by `Object.defineProperty`.
 - **Element stores** touch no claim: arrays aren't stamped.
 - **Stamps.** Allocations seed TYPES, and stamps and restamps keep it,
   for any layout with a typed field (`layout_types_bit`, shared by the

@@ -336,6 +336,7 @@ pub(crate) const CONSTRUCT_CELL_PROTOSHAPE: u32 = 40;
 /// The rest of the prototype chain: an address and a shape for each of
 /// `CONSTRUCT_CELL_MORE_PROTOS` objects.
 pub(crate) const CONSTRUCT_CELL_PROTO2: u32 = 44;
+pub(crate) const CONSTRUCT_CELL_CLASS_WORD: u32 = 68;
 pub(crate) const CONSTRUCT_CELL_ADDR_PLACEHOLDER: u32 = 0xDEAD_C000;
 // A `Lambda` site's row (`NightLambdaCell`) and a prologue's CallObject row
 // (`NightEnvCell`), in the construct-cell region: an alloc row, then the

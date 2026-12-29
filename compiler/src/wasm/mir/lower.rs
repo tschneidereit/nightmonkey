@@ -87,7 +87,7 @@ use crate::wasm::mir::abi::{
     IC_TRANS_ROW_OFF, IC_TRANS_SLOTOFF, BASESHAPE_PROTO_OFFSET, IOF_CELL_ADDR_PLACEHOLDER,
     IOF_CELL_GEN, IOF_CELL_SLOTENC, CONSTRUCT_CELL_ADDR_PLACEHOLDER, CONSTRUCT_CELL_CTORSHAPE,
     CONSTRUCT_CELL_GEN, CONSTRUCT_CELL_PROTOPTR, CONSTRUCT_CELL_PROTOSLOTENC, NURSERY_HEADER_BYTES,
-    CONSTRUCT_CELL_FINALSHAPE, CONSTRUCT_CELL_PROTOSHAPE, CONSTRUCT_CELL_PROTO2,
+    CONSTRUCT_CELL_CLASS_WORD, NO_NSLOTS, CONSTRUCT_CELL_FINALSHAPE, CONSTRUCT_CELL_PROTOSHAPE, CONSTRUCT_CELL_PROTO2,
     IC_WAY_HOLDERPTR, IC_WAY_MONO_OFF, IC_WAY_RECVSHAPE,
     IC_WAY_ADDR_PLACEHOLDER, IC_PATCH_RELATIVE, NATIVE_SLOTS_OFFSET, SHAPE_BASESHAPE_OFFSET, BASESHAPE_CLASP_OFFSET,
     BASESCRIPT_IMMUTABLE_FLAGS_OFFSET, BASESCRIPT_NIGHTFUNCINDEX_OFFSET, SCRIPT_FLAG_DERIVED_CLASS_CTOR, FUNC_FLAGS_SLOT_OFFSET, FUNCTION_FLAGS_CONSTRUCTOR, FUNCTION_FLAGS_SELF_HOSTED, FUNC_ENV_SLOT_OFFSET, FUNC_HOME_OBJECT_SLOT_OFFSET, FUNC_SCRIPT_SLOT_OFFSET,
@@ -4975,7 +4975,7 @@ impl<'a> Lower<'a> {
                 // there is what is live across it rooted.
                 let live = self.live_across(inst);
                 let callee = self.box_tagged(TAG_OBJECT, a[0]);
-                let (this_v, slow, cell) = self.construct_this_inline(callee, Some(a[1]), word);
+                let (this_v, slow, cell) = self.construct_this_inline(callee, Some(a[1]), Some(word));
                 let t = self.edge(inst, 0, &[this_v])?;
                 self.terminate(Terminator::Br { target: t });
                 self.cur = slow;
@@ -9370,7 +9370,9 @@ impl<'a> Lower<'a> {
     ) -> Value {
         let done = self.body.add_block();
         let ok_p = self.body.add_blockparam(done, Type::I32);
-        let (this_v, slow, cell) = self.construct_this_inline(new_target, proto, word);
+        // If the site doesn't predict a class, the runtime finds the word.
+        let known = proto.is_some() || nslots != NO_NSLOTS;
+        let (this_v, slow, cell) = self.construct_this_inline(new_target, proto, known.then_some(word));
         self.store_i64(top, 0, this_v);
         let one = self.i32c(1);
         self.terminate(Terminator::Br {
@@ -9563,8 +9565,9 @@ impl<'a> Lower<'a> {
     /// object in the nursery and fill its header. Leaves the current
     /// block at the success point with the boxed object; returns it, the
     /// (empty) slow block every miss branches to, and the cell. Runs no
-    /// code and cannot GC: the slow block's helper call can.
-    fn construct_this_inline(&mut self, new_target: Value, proto: Option<Value>, word: u32) -> (Value, Block, Value) {
+    /// code and cannot GC: the slow block's helper call can. Without `word`, the
+    /// object's class word comes from the cell.
+    fn construct_this_inline(&mut self, new_target: Value, proto: Option<Value>, word: Option<u32>) -> (Value, Block, Value) {
         let cell = self.i32c(CONSTRUCT_CELL_ADDR_PLACEHOLDER);
         let idx = self.atoms.next_construct_cell();
         self.construct_cell_patches.push((cell, idx + 1));
@@ -9615,7 +9618,10 @@ impl<'a> Lower<'a> {
         let hb = self.i32c(NURSERY_HEADER_BYTES);
         let obj = self.bin(Operator::I32Add, pos, hb, Type::I32);
         self.store_i32(obj, SHAPE_OFFSET, ashape);
-        let wv = self.i32c(word);
+        let wv = match word {
+            Some(word) => self.i32c(word),
+            None => self.load_i32(cell, CONSTRUCT_CELL_CLASS_WORD),
+        };
         self.store_i32(obj, OBJ_CLASS_IDX_OFFSET, wv);
         let slotsw = self.load_i32(cell, 8);
         self.store_i32(obj, NATIVE_SLOTS_OFFSET, slotsw);

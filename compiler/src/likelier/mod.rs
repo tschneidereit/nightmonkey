@@ -137,6 +137,8 @@ pub struct Solver<'a> {
     pub omitted_formals: rustc_hash::FxHashSet<(ScriptId, u32)>,
     /// The fields of classes that get a value without any evidence.
     pub unresolved_fields: rustc_hash::FxHashSet<(types::ClassId, crate::ids::NameId)>,
+    /// Those of them that the class's constructor writes so.
+    pub unresolved_inits: rustc_hash::FxHashSet<(types::ClassId, crate::ids::NameId)>,
     /// The formals that a call leaves out, and those that get one of them.
     pub undefined_formals: rustc_hash::FxHashSet<(ScriptId, u32)>,
     /// Formals that calls pass on to other calls: (caller, formal) -> (callee, formal).
@@ -366,6 +368,7 @@ impl<'a> Solver<'a> {
             undefined_formals: Default::default(),
             passed_formals: HashMap::default(),
             unresolved_fields: Default::default(),
+            unresolved_inits: Default::default(),
             min_actuals: HashMap::default(),
             arg_forwards: Default::default(),
             site_recv: HashMap::default(),

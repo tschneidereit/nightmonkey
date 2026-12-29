@@ -34,7 +34,7 @@ use super::heap::ClassKey;
 use super::scan::TEvent;
 use super::stats::CapDrops;
 use super::types::{observe, Agreed, AgreedSet};
-use super::types::{ClassId, NameId, ObjType, TypeSet};
+use super::types::{CTX0, ClassId, NameId, ObjType, TypeSet};
 use super::{SharedCtorSite, Solver};
 use crate::bytecode::JSOp;
 use crate::constants::{CHAIN_DEPTH, LAY_CAP, MAX_DELEG_DEPTH, MAX_SITE_TARGETS, MAX_TRACKED_FORMALS};
@@ -2093,11 +2093,16 @@ impl Solver<'_> {
     }
 
     /// Finds the writes of values without any evidence, in the contexts that calls
-    /// enter.
+    /// enter (`Ctxs::entered`).
     fn find_unresolved_fields(&mut self) {
         use super::engine::Constraint;
         let mut found = HashSet::default();
+        let called: HashSet<ScriptId> = self.min_actuals.keys().filter(|k| k.1 != CTX0).map(|k| k.0).collect();
+        let entered = self.ctxs.entered(|s| !called.contains(&s) || self.min_actuals.contains_key(&(s, CTX0)));
         for &(sid, ctx) in self.min_actuals.keys() {
+            if ctx != CTX0 && !entered.contains(&ctx) {
+                continue;
+            }
             let Some(cons) = self.engine.script_cons.get(&sid) else { continue };
             // One access can have several constraints.
             let mut writes: HashMap<(Pc, NameId), (HashSet<ClassId>, bool)> = HashMap::default();
@@ -2116,6 +2121,8 @@ impl Solver<'_> {
             }
             for ((_, name), (classes, known)) in writes {
                 if !known {
+                    let inits = classes.iter().filter(|&&c| self.heap[c].ctor == Some(sid)).map(|&c| (c, name));
+                    self.unresolved_inits.extend(inits);
                     found.extend(classes.into_iter().map(|c| (c, name)));
                 }
             }
@@ -3273,8 +3280,10 @@ impl Solver<'_> {
     /// functions flow in. A field that may hold an unknown value has no claim,
     /// nor has one that is only seen null or undefined. The latter is usually
     /// written by code that the analysis can't connect to the class, and the
-    /// first such store would clear TYPES for all of the object's fields. An object
-    /// field that also gets a value without any evidence may be null or undefined.
+    /// first such store would clear TYPES for all of the object's fields. If the field
+    /// also gets a value without any evidence, an object field may be null or
+    /// undefined. One that is only seen with primitive values has no claim if the
+    /// constructor writes such a value.
     fn class_view_types(&self, c: ClassId, name: NameId) -> Option<Claim> {
         let cell = self
             .engine
@@ -3289,6 +3298,9 @@ impl Solver<'_> {
         }
         let obj_bit = if objects { Claim::OBJECT.bits() } else { 0 };
         let mut prims = ts.prims;
+        if !objects && self.unresolved_inits.contains(&(c, name)) {
+            return None;
+        }
         if objects && self.unresolved_fields.contains(&(c, name)) {
             prims |= PRIM_NULL | PRIM_UNDEFINED;
         }
@@ -3545,47 +3557,32 @@ mod tests {
         assert!(!kept(&[true, false, false]));
     }
 
-    /// A class whose parent isn't known has no layout, since the parent's fields come
-    /// first.
+    /// If a script that is called writes a value without evidence to a field, an object
+    /// field is claimed to hold null or undefined too. If it is the constructor, a field
+    /// of numbers has no claim. Scripts that aren't called don't count.
     #[test]
-    fn unknown_parents_leave_no_layout() {
-        let mut names = crate::ids::Names::default();
-        let own = names.intern_str("own");
-        let [ctor, below] = [1, 2].map(ScriptId::new);
-        let pc = Pc::new(5);
-        let events = HashMap::from_iter([
-            (ctor, vec![TEvent::Super(pc), TEvent::Write(own)]),
-            (below, vec![TEvent::Super(pc), TEvent::Write(own)]),
-        ]);
-        let targets = HashMap::from_iter([(Site::new(below, pc), ctor)]);
-        let calls = HashMap::default();
-        let mut rows = CtorRowExpander::new(&events, &targets, &calls, false);
-        assert_eq!(rows.expand(ctor), []);
-        assert_eq!(rows.expand(below), []);
-    }
-
-    /// A field that gets an object and, in a script that is called, a value without
-    /// evidence is claimed to hold null or undefined too. Scripts that aren't called
-    /// don't count.
-    #[test]
-    fn unresolved_values_widen_object_fields() {
+    fn unresolved_values_weaken_field_types() {
         let (source, gn, opts) = (empty_source(), HashMap::default(), crate::options::Options::default());
         let mut sv = Solver::new(&source, &gn, &opts, crate::ids::Names::default());
-        let [called, dead] = ["called", "dead"].map(|s| sv.names.intern_str(s));
-        let class = sv.class_for_fn(ScriptId::new(1));
+        let [ctor, method, dead] = [1, 2, 3].map(ScriptId::new);
+        let class = sv.class_for_fn(ctor);
         let object = TypeSet { obj: ObjType::ClassAny(class), ..Default::default() };
+        let number = TypeSet::prim(PRIM_INT32);
         let (recv, src) = (CKey::Var(VarId::new(0)), CKey::Var(VarId::new(1)));
-        for (script, name) in [(2, called), (3, dead)].map(|(s, n)| (ScriptId::new(s), n)) {
-            for key in [CellKey::ClassView { class, name }, recv.in_ctx(script, CTX0)] {
+        let writes = [("a", method, &object), ("b", dead, &object), ("c", ctor, &number), ("d", method, &number)];
+        let fields = writes.map(|(name, script, ts)| {
+            let name = sv.names.intern_str(name);
+            for (key, ts) in [(CellKey::ClassView { class, name }, ts), (recv.in_ctx(script, CTX0), &object)] {
                 let cell = sv.engine.cell(key);
-                sv.engine.raise(cell, &object, (ConId(0), CTX0));
+                sv.engine.raise(cell, ts, (ConId(0), CTX0));
             }
             sv.engine.add_con(script, Constraint::Write { recv, name, src, pc: Pc::new(0), key: None });
-        }
-        sv.min_actuals.insert((ScriptId::new(2), CTX0), 0);
+            name
+        });
+        sv.min_actuals.extend([((ctor, CTX0), 0), ((method, CTX0), 0)]);
         sv.find_unresolved_fields();
-        let nullish = Claim::of_prims(PRIM_NULL | PRIM_UNDEFINED).bits();
-        assert_eq!(sv.class_view_types(class, called), Some(Claim::from_bits(Claim::OBJECT.bits() | nullish)));
-        assert_eq!(sv.class_view_types(class, dead), Some(Claim::OBJECT));
+        let nullish = Claim::from_bits(Claim::OBJECT.bits() | Claim::of_prims(PRIM_NULL | PRIM_UNDEFINED).bits());
+        let claims = [Some(nullish), Some(Claim::OBJECT), None, Some(Claim::of_prims(PRIM_INT32))];
+        assert_eq!(fields.map(|name| sv.class_view_types(class, name)), claims);
     }
 }

@@ -101,6 +101,9 @@ static EnterNightStatus EnterNight(JSContext* cx, JSScript* script,
     return EnterNightStatus::Error;
   }
 
+  if (constructing) {
+    SetConstructingWord(cx, args.newTarget(), args.thisv());
+  }
   sp[0] = args.calleev();
   sp[1] = args.thisv();
   for (uint32_t i = 0; i < argc; i++) {

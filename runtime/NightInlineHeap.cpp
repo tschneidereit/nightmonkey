@@ -373,6 +373,8 @@ static_assert(offsetof(NightConstructCell, protoShape) == 40,
               "construct cell protoShape@40");
 static_assert(offsetof(NightConstructCell, moreProtos) == 44,
               "construct cell moreProtos@44");
+static_assert(offsetof(NightConstructCell, classWord) == 68,
+              "construct cell classWord@68");
 static_assert(sizeof(NightConstructCell::moreProtos[0]) == 8,
               "construct cell moreProtos stride 8");
 
