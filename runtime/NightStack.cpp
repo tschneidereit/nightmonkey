@@ -8,6 +8,7 @@
 #include <stdlib.h>  // aligned_alloc, free
 #include <string.h>  // memset
 
+#include "gc/Tracer.h"      // js::TraceRoot
 #include "js/TracingAPI.h"  // JS::TraceRoot
 
 namespace js {
@@ -38,6 +39,26 @@ void NightStack::trace(JSTracer* trc) {
   // Values (numbers, undefined, ...) and forwards moved pointers in place.
   for (JS::Value* slot = base_; slot < top_; slot++) {
     JS::TraceRoot(trc, slot, "aot-value-stack-slot");
+  }
+}
+
+void AutoEntryFrame::takeAsyncStack() {
+  asyncStack_ = cx_->asyncStackForNewActivations();
+  asyncCallIsExplicit_ = cx_->asyncCallIsExplicit;
+  cx_->asyncStackForNewActivations() = nullptr;
+  cx_->asyncCauseForNewActivations = nullptr;
+  cx_->asyncCallIsExplicit = false;
+}
+
+void AutoEntryFrame::restoreAsyncStack() {
+  cx_->asyncStackForNewActivations() = asyncStack_;
+  cx_->asyncCauseForNewActivations = asyncCause_;
+  cx_->asyncCallIsExplicit = asyncCallIsExplicit_;
+}
+
+void AutoEntryFrame::trace(JSTracer* trc) {
+  if (asyncCause_ && asyncStack_) {
+    TraceRoot(trc, &asyncStack_, "aot-entry-async-stack");
   }
 }
 

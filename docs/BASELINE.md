@@ -489,8 +489,10 @@ Other limitations:
   backend does so on every function. An invalid body therefore fails the
   whole batch instead of declining alone.
 - Stack captures such as `Error.stack` include compiled frames: the
-  runtime finds them through their site words (`ForEachFrame`). Compiled
+  runtime finds them through their site words (`ForEachFrame`). An error
+  message names the expression by the frame's script and pc. If the value is
+  an argument of a native, the message shows the value instead. Compiled
   frames are not visible to other frame introspection (`Debugger.Frame`,
-  `fun.arguments`) or to the decompiler's error messages. The tests that need those are listed in
+  `fun.arguments`). The tests that need those are listed in
   `tests/jit-test-excludes-baseline.txt`; `tests/jit-test-excludes-mir.txt`
   adds those that need a dead local to keep its object alive.

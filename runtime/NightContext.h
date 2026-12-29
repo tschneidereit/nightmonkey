@@ -13,6 +13,8 @@
 
 #include <stdint.h>
 
+#include "js/ExternalCompilerHooks.h"
+#include "js/Vector.h"
 #include "runtime/NightStack.h"
 #include "vm/JSContext.h"  // JSContext::getExternalCompilerState
 
@@ -46,6 +48,19 @@ struct NightLeafMatch {
 
 class AutoEntryFrame;
 
+// A compiled frame that a stack walk found (`ForEachFrame`). Positions are slot
+// indices on the value stack.
+struct NightWalkedFrame {
+  AutoEntryFrame* entry;
+  uint32_t sp;
+  uint32_t vp;
+  // The position of the site word, and the word, in whose place there is a mark.
+  uint32_t site;
+  uint64_t word;
+  // The engine's saved frame for this frame and its callers, or null.
+  js::SavedFrame* saved;
+};
+
 struct NightContextState {
   // The property-IC region's base (NightEnvDesc::propicPtr), at offset 0:
   // compiled code loads it from the state it reaches through its context
@@ -56,6 +71,9 @@ struct NightContextState {
   NightLeafMatch leafMatch;
   // The innermost entry from the engine into compiled code.
   AutoEntryFrame* entryFrame = nullptr;
+  // The frames of the last stack walk, oldest first. The next one starts from
+  // those that are still in the same call.
+  Vector<NightWalkedFrame, 0, SystemAllocPolicy> walkedFrames;
   js::night::NightRuntimeState* runtime = nullptr;
 };
 
@@ -75,13 +93,22 @@ inline NightStack& TheNightStackInline(JSContext* cx) {
 
 // Records an entry from the engine into a compiled body, for `ForEachFrame` in
 // NightHooks.cpp. `frame` is the base of the body's frame on the value stack
-// and `argc` the count of its actuals.
+// and `argc` the count of its actuals. Like an `Activation`, it takes over the
+// async stack that the context has for new activations.
 class MOZ_RAII AutoEntryFrame {
   NightContextState* state_;
   AutoEntryFrame* prev_;
   JS::Value* frame_;
   js::Activation* activation_;
   uint32_t argc_;
+  // `asyncStack_` and `asyncCallIsExplicit_` are set only if this isn't null.
+  const char* asyncCause_;
+  js::SavedFrame* asyncStack_;
+  bool asyncCallIsExplicit_;
+  JSContext* cx_;
+
+  void takeAsyncStack();
+  void restoreAsyncStack();
 
  public:
   AutoEntryFrame(JSContext* cx, JS::Value* frame, uint32_t argc)
@@ -91,8 +118,28 @@ class MOZ_RAII AutoEntryFrame {
         activation_(cx->activation()),
         argc_(argc) {
     state_->entryFrame = this;
+    cx_ = cx;
+    asyncCause_ = cx->asyncCauseForNewActivations;
+    if (MOZ_UNLIKELY(asyncCause_)) {
+      takeAsyncStack();
+    }
   }
-  ~AutoEntryFrame() { state_->entryFrame = prev_; }
+  ~AutoEntryFrame() {
+    state_->entryFrame = prev_;
+    if (MOZ_UNLIKELY(asyncCause_)) {
+      restoreAsyncStack();
+    }
+  }
+
+  void trace(JSTracer* trc);
+  // Adds the async stack to the oldest frame of this entry.
+  void reportAsyncStack(JS::ExternalTierFrame* f) const {
+    if (asyncCause_) {
+      f->asyncStack = asyncStack_;
+      f->asyncCause = asyncCause_;
+      f->asyncCallIsExplicit = asyncCallIsExplicit_;
+    }
+  }
 
   AutoEntryFrame* prev() const { return prev_; }
   JS::Value* frame() const { return frame_; }

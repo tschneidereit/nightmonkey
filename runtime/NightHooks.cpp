@@ -3,6 +3,10 @@
 
 #include "runtime/NightHooks.h"
 
+#include <algorithm>
+
+#include "gc/Tracer.h"
+#include "js/Vector.h"
 #include "runtime/Night.h"
 #include "runtime/NightContext.h"
 #include "runtime/NightEntry.h"
@@ -150,6 +154,18 @@ static void TraceRoots(JSContext* cx, JSTracer* trc) {
   // nursery collection forwards the nursery pointers it holds.
   if (nightrt::NightContextState* state = nightrt::NightStateOf(cx)) {
     state->stack.trace(trc);
+    for (nightrt::AutoEntryFrame* entry = state->entryFrame; entry;
+         entry = entry->prev()) {
+      entry->trace(trc);
+    }
+    // Saved frames are tenured.
+    if (!trc->isTenuringTracer()) {
+      for (nightrt::NightWalkedFrame& f : state->walkedFrames) {
+        if (f.saved) {
+          TraceRoot(trc, &f.saved, "aot-walked-saved-frame");
+        }
+      }
+    }
   }
 }
 
@@ -183,9 +199,142 @@ static JSScript* FrameScript(const JS::Value& slot) {
   return fun.hasBytecode() ? fun.nonLazyScript() : nullptr;
 }
 
-// Each entry starts a run of compiled frames. Each frame's site word
-// (`SiteWord` in compiler/src/wasm/baseline/layout.rs) has its current pc and,
-// if it called another compiled frame, that frame's position.
+// The fields of a site word (`SiteWord` in compiler/src/wasm/baseline/layout.rs).
+static constexpr uint32_t kSitePcShift = 2;
+static constexpr uint32_t kSiteOffsetShift =
+    kSitePcShift + Night_siteWordPcBits;
+static constexpr uint32_t kSiteArgcShift =
+    kSiteOffsetShift + Night_siteWordOffsetBits;
+static_assert(kSiteArgcShift + Night_siteWordArgcBits <= 52,
+              "a site word must be a double Value that isn't a pointer");
+
+static uint32_t SiteField(uint64_t word, uint32_t shift, uint32_t bits) {
+  return uint32_t((word >> shift) & ((uint64_t(1) << bits) - 1));
+}
+
+// What the stack walk stores in place of the site word of the frame at `index` in
+// `walkedFrames`. Script can't make such a Value, and the payload is larger than
+// that of any other magic Value in a frame.
+static JS::Value WalkedMark(size_t index) {
+  return JS::MagicValueUint32(uint32_t(1) << 31 | uint32_t(index));
+}
+
+// Whether the frame at `index` is still in the call that it was in when it was
+// marked. If it is live, so are its callers, which wait for it, so they are in the
+// same calls too. If it isn't live, its slot is above the top or was written
+// since: the GC requires that live code writes every slot below the top.
+static bool StillWalked(nightrt::NightContextState* state, size_t index) {
+  uint32_t site = state->walkedFrames[index].site;
+  const JS::Value* base = state->stack.base();
+  return site < size_t(state->stack.top() - base) &&
+         base[site].asRawBits() == WalkedMark(index).asRawBits();
+}
+
+// Forgets the newest walked frame. Its site word is put back if nothing has
+// overwritten the mark, so that a later walk can find the frame again.
+static void ForgetWalkedFrame(nightrt::NightContextState* state) {
+  size_t index = state->walkedFrames.length() - 1;
+  const nightrt::NightWalkedFrame& f = state->walkedFrames[index];
+  JS::Value& slot = state->stack.base()[f.site];
+  if (slot.asRawBits() == WalkedMark(index).asRawBits()) {
+    slot = JS::Value::fromRawBits(f.word);
+  }
+  state->walkedFrames.popBack();
+}
+
+// Walks a run of compiled frames from the one at `sp`, and adds and marks them.
+// Each frame's site word has its current pc and, if it called another compiled
+// frame, that frame's position.
+static void WalkRun(nightrt::NightContextState* state,
+                    nightrt::AutoEntryFrame* entry, size_t sp, size_t argc) {
+  // Positions are slot indices, so that an invalid one can be detected before
+  // forming a pointer.
+  JS::Value* base = state->stack.base();
+  size_t top = state->stack.top() - base;
+  while (sp < top) {
+    JSScript* script = FrameScript(base[sp]);
+    if (!script) {
+      return;
+    }
+    size_t nargs = script->function() ? script->function()->nargs() : 0;
+    size_t vp = sp;
+    if (argc > nargs && ReadsActuals(script)) {
+      vp += argc - nargs;
+    }
+    size_t site = vp + 2 + nargs;
+    if (site >= top) {
+      return;
+    }
+    if (!base[site].isDouble()) {
+      return;
+    }
+    uint64_t word = base[site].asRawBits();
+    if (!(word & 1) ||
+        !state->walkedFrames.append(nightrt::NightWalkedFrame{
+            entry, uint32_t(sp), uint32_t(vp), uint32_t(site), word,
+            nullptr})) {
+      return;
+    }
+    base[site] = WalkedMark(state->walkedFrames.length() - 1);
+    size_t offset = SiteField(word, kSiteOffsetShift, Night_siteWordOffsetBits);
+    if (!(word & 2) || offset == 0) {
+      return;
+    }
+    sp = vp + offset;
+    argc = SiteField(word, kSiteArgcShift, Night_siteWordArgcBits);
+  }
+}
+
+// Updates `walkedFrames`. The time depends on the number of frames that were
+// left or entered since the last walk, not on the depth of the stack.
+static void WalkFrames(nightrt::NightContextState* state) {
+  auto& walked = state->walkedFrames;
+  JS::Value* base = state->stack.base();
+  while (!walked.empty()) {
+    size_t last = walked.length() - 1;
+    if (StillWalked(state, last) && (last == 0 || StillWalked(state, last - 1))) {
+      break;
+    }
+    ForgetWalkedFrame(state);
+  }
+#ifdef DEBUG
+  for (size_t i = 0; i < walked.length(); i++) {
+    MOZ_ASSERT(StillWalked(state, i));
+    MOZ_ASSERT(FrameScript(base[walked[i].sp]));
+  }
+#endif
+
+  nightrt::AutoEntryFrame* last = walked.empty() ? nullptr : walked.back().entry;
+  Vector<nightrt::AutoEntryFrame*, 16, SystemAllocPolicy> entries;
+  for (nightrt::AutoEntryFrame* entry = state->entryFrame; entry != last;
+       entry = entry->prev()) {
+    if (!entry) {
+      // Not reached, because the entry of a live frame is live.
+      MOZ_ASSERT_UNREACHABLE("walked frame of an entry that was left");
+      while (!walked.empty()) {
+        ForgetWalkedFrame(state);
+      }
+      return;
+    }
+    if (!entries.append(entry)) {
+      return;
+    }
+  }
+  if (last) {
+    const nightrt::NightWalkedFrame f = walked.back();
+    size_t offset =
+        SiteField(f.word, kSiteOffsetShift, Night_siteWordOffsetBits);
+    if ((f.word & 2) && offset != 0) {
+      WalkRun(state, last, f.vp + offset,
+              SiteField(f.word, kSiteArgcShift, Night_siteWordArgcBits));
+    }
+  }
+  while (!entries.empty()) {
+    nightrt::AutoEntryFrame* entry = entries.popCopy();
+    WalkRun(state, entry, entry->frame() - base, entry->argc());
+  }
+}
+
 static void ForEachFrame(JSContext* cx, size_t skip,
                          bool (*frame)(void* closure,
                                        const JS::ExternalTierFrame& f),
@@ -194,65 +343,32 @@ static void ForEachFrame(JSContext* cx, size_t skip,
   if (!state) {
     return;
   }
-  constexpr uint32_t pcShift = 2;
-  constexpr uint32_t offsetShift = pcShift + Night_siteWordPcBits;
-  constexpr uint32_t argcShift = offsetShift + Night_siteWordOffsetBits;
-  static_assert(argcShift + Night_siteWordArgcBits <= 52,
-                "a site word must be a double Value that isn't a pointer");
-  auto field = [](uint64_t word, uint32_t shift, uint32_t bits) {
-    return size_t((word >> shift) & ((uint64_t(1) << bits) - 1));
-  };
-
-  // Positions are slot indices, so that an invalid one can be detected before
-  // forming a pointer.
+  WalkFrames(state);
+  auto& walked = state->walkedFrames;
   const JS::Value* base = state->stack.base();
-  size_t top = state->stack.top() - base;
-  Vector<JS::ExternalTierFrame, 32, SystemAllocPolicy> run;
-  for (nightrt::AutoEntryFrame* entry = state->entryFrame; entry;
-       entry = entry->prev()) {
-    run.clear();
-    size_t sp = entry->frame() - base;
-    size_t argc = entry->argc();
-    while (sp < top) {
-      JSScript* script = FrameScript(base[sp]);
-      if (!script) {
-        break;
-      }
-      size_t nargs = script->function() ? script->function()->nargs() : 0;
-      size_t vp = sp;
-      if (argc > nargs && ReadsActuals(script)) {
-        vp += argc - nargs;
-      }
-      size_t site = vp + 2 + nargs;
-      if (site >= top) {
-        break;
-      }
-      uint64_t word = base[site].asRawBits();
-      if (!(word & 1)) {
-        break;
-      }
-      uint32_t pc = field(word, pcShift, Night_siteWordPcBits);
-      if (!run.append(
-              JS::ExternalTierFrame{script, pc, entry->activation()})) {
-        break;
-      }
-      size_t offset = field(word, offsetShift, Night_siteWordOffsetBits);
-      if (!(word & 2) || offset == 0) {
-        break;
-      }
-      sp = vp + offset;
-      argc = field(word, argcShift, Night_siteWordArgcBits);
+  size_t end = walked.length() - std::min(skip, walked.length());
+  for (size_t i = end; i-- > 0;) {
+    const nightrt::NightWalkedFrame& w = walked[i];
+    JS::ExternalTierFrame f{
+        FrameScript(base[w.sp]),
+        SiteField(w.word, kSitePcShift, Night_siteWordPcBits),
+        w.entry->activation()};
+    f.index = uint32_t(i);
+    f.saved = w.saved;
+    if (i == 0 || walked[i - 1].entry != w.entry) {
+      w.entry->reportAsyncStack(&f);
     }
-    while (!run.empty()) {
-      if (skip > 0) {
-        skip--;
-        run.popBack();
-        continue;
-      }
-      if (!frame(closure, run.popCopy())) {
-        return;
-      }
+    if (!frame(closure, f)) {
+      return;
     }
+  }
+}
+
+static void SetSavedFrame(JSContext* cx, uint32_t index,
+                          js::SavedFrame* saved) {
+  auto& walked = nightrt::NightStateOf(cx)->walkedFrames;
+  if (index < walked.length()) {
+    walked[index].saved = saved;
   }
 }
 
@@ -276,7 +392,7 @@ JS::ExternalCompilerHooks js::night::gNightHooks = {
     /* sourceAssigned */ SourceAssigned,
     /* minConstructorThisSlots */ 0,
     /* forEachFrame */ ForEachFrame,
-    /* setSavedFrame */ [](JSContext*, uint32_t, js::SavedFrame*) {},
+    /* setSavedFrame */ SetSavedFrame,
     /* regexpMatch */ irregexp::TryNightRegexMatch,
 };
 

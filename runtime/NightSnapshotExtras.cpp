@@ -51,6 +51,9 @@ static const char* const kSelfHosted[] = {
     "String.prototype.slice",          "Map.prototype.forEach",
     "Set.prototype.forEach",           "String.prototype.replace",
     "RegExp.prototype.@@replace",      "%RegExpGlobalReplaceOptFunc%",
+    // Compiled with its caller: it skips itself when it reports a receiver
+    // that isn't a regexp, and the interpreter doesn't know the caller's frame.
+    "%RegExpReplaceSlowPath%",
     "%RegExpLocalReplaceOptSimple%",   "%RegExpGlobalReplaceOptSubst%",
     "Object.prototype.hasOwnProperty", "%Substring%",
     "%RegExpGlobalReplaceOptSimple%",  "RegExp.prototype.@@split",

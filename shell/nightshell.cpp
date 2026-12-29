@@ -27,6 +27,8 @@
 
 #include "js/CallAndConstruct.h"  // JS_CallFunctionName
 #include "js/CallArgs.h"
+#include "js/ContextOptions.h"
+#include "js/Conversions.h"  // JS::ToBoolean
 #include "js/Value.h"
 #include "runtime/Night.h"
 #include "runtime/NightHooks.h"
@@ -97,8 +99,20 @@ static bool NightTierEnabled(JSContext* cx, unsigned argc, JS::Value* vp) {
   return true;
 }
 
+// nightSetAsyncStack(flag): whether promises capture the stack for the async
+// frames of Error.stack. The shell's --no-async-stacks can't be passed in the
+// snapshot flow. A call at the top level is part of the snapshot.
+static bool NightSetAsyncStack(JSContext* cx, unsigned argc, JS::Value* vp) {
+  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+  JS::ContextOptionsRef(cx).setAsyncStack(JS::ToBoolean(args.get(0)));
+  args.rval().setUndefined();
+  return true;
+}
+
 static bool DefineGlobals(JSContext* cx, JS::HandleObject global) {
-  return JS_DefineFunction(cx, global, "nightTierEnabled", NightTierEnabled, 0,
+  return JS_DefineFunction(cx, global, "nightSetAsyncStack", NightSetAsyncStack,
+                           1, 0) &&
+         JS_DefineFunction(cx, global, "nightTierEnabled", NightTierEnabled, 0,
                            0) != nullptr;
 }
 

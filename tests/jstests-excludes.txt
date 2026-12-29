@@ -18,9 +18,3 @@ test262/staging/sm/regress/regress-586482-1.js
 test262/staging/sm/regress/regress-586482-2.js
 test262/staging/sm/regress/regress-586482-3.js
 test262/staging/sm/regress/regress-586482-4.js
-# Error messages from compiled code cannot name the offending expression (no bytecode frame to decompile), so the engine falls back to the value's source.
-non262/extensions/regress-353116.js
-non262/regress/regress-328664.js
-non262/regress/regress-372364.js
-non262/regress/regress-420919.js
-test262/staging/sm/object/toPrimitive.js

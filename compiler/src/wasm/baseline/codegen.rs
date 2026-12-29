@@ -141,6 +141,8 @@ pub(super) struct Gen<'a> {
     /// Property-IC way-address placeholders, with their row offsets
     /// (`Outcome::Compiled::prop_ic_patches`).
     pub(super) prop_ic_patches: Vec<(Value, u32)>,
+    /// Whether the script is the engine's own: only those use intrinsics.
+    self_hosted: bool,
     /// The op being lowered and its entry depth.
     pc: Pc,
     d: u32,
@@ -256,6 +258,7 @@ impl<'a> Gen<'a> {
             gen_dispatch_blk: None,
             body_off_patches: vec![],
             prop_ic_patches: vec![],
+            self_hosted: script.parser().opcodes().any(|op| op == JSOp::GetIntrinsic),
             pc: Pc::new(0),
             d: 0,
         })
@@ -1641,9 +1644,21 @@ impl<'a> Gen<'a> {
             Void => self.push_const(d - 1, UNDEF),
             String => {
                 let a = self.atom(p.next_uint32().unwrap())?;
-                let av = self.i32c(a);
-                let r = self.rt(h.string, &[av]);
-                self.set_slot(d, r);
+                if self.self_hosted {
+                    // The engine looks a self-hosted method up by the atom that
+                    // the method passes to it (`Call*MethodIfWrapped`).
+                    let slot = self.i32c(h.atom_table_slot);
+                    let table = self.load_i32(slot, 0);
+                    let atom = self.load_i32(table, 4 * a);
+                    let payload = self.unop(Operator::I64ExtendI32U, atom, Type::I64);
+                    let tag = self.i64c(TAG_STRING << 32);
+                    let r = self.binop(Operator::I64Or, payload, tag, Type::I64);
+                    self.set_slot(d, r);
+                } else {
+                    let av = self.i32c(a);
+                    let r = self.rt(h.string, &[av]);
+                    self.set_slot(d, r);
+                }
             }
             GetIntrinsic => {
                 let a = self.atom(p.next_uint32().unwrap())?;

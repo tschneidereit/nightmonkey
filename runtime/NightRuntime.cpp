@@ -15,6 +15,7 @@
 #include <stdlib.h>  // malloc/free (regex matcher table)
 #include <string>    // std::string, std::u16string
 #include <string.h>  // memcpy
+#include <string_view>
 #include <unordered_map>  // the add-placement memo
 #include <vector>    // std::vector
 
@@ -38,6 +39,7 @@
 #include "js/experimental/JitInfo.h"  // JSJitInfo::InlinableNative
 #include "js/friend/ErrorMessages.h"  // js::GetErrorMessage, JSMSG_*
 #include "js/friend/WindowProxy.h"    // js::ToWindowIfWindowProxy
+#include "js/Wrapper.h"  // js::IsWrapper
 #include "js/GCAPI.h"               // JS_SetGCParameter, JS::SetGCSliceCallback
 #include "js/GCVector.h"            // JS::RootedValueVector
 #include "js/Id.h"                  // JS_ValueToId
@@ -60,6 +62,7 @@
 #include "runtime/NightOps.h"  // js::night::Night* (bytecode-op engine half)
 #include "runtime/NightOpsInterp.h"  // js::night::NightDirectEval (baseline)
 #include "builtin/MapObject.h"         // MapObject::class_ (the inline map get)
+#include "builtin/WeakMapObject.h"
 #include "runtime/NightRegionShape.h"   // Night_* region shape constants
 #include "runtime/NightRegistration.h"  // js::night::gNightActivated
 #include "runtime/NightRuntimeData.h"  // js::night::NightRuntimeData (regex table)
@@ -100,6 +103,7 @@
 
 #include "vm/ArgumentsObject-inl.h"  // js::ArgumentsObject::setArg/arg
 #include "vm/Interpreter-inl.h"      // HasOwnProperty, ToPropertyKeyOperation
+#include "vm/JSFunction-inl.h"       // js::GetFunctionNameBytes
 #include "vm/JSScript-inl.h"         // JSScript::getRegExp
 #include "vm/NativeObject-inl.h"  // initDenseElement, setDenseInitializedLength
 #include "vm/ObjectOperations-inl.h"  // js::ClassMayResolveId
@@ -2110,22 +2114,22 @@ bool night_runtime_install_env(JSContext* cx,
   return true;
 }
 
-// Resolve `recv` to the object whose property is accessed (boxing primitives;
-// null/undefined throws a TypeError, matching JS semantics).
-static JSObject* ReceiverObject(JSContext* cx, JS::HandleValue recvVal) {
+// Resolve `recv` to the object whose property `key` is accessed. This boxes
+// primitives, and null and undefined throw the interpreter's TypeError.
+static JSObject* ReceiverObject(JSContext* cx, JS::HandleValue recvVal,
+                                JS::HandleValue key) {
   JS::RootedObject obj(cx);
   if (!JS_ValueToObject(cx, recvVal, &obj)) {
     return nullptr;
   }
-  if (!obj) {
-    js::ReportIsNullOrUndefinedForPropertyAccess(cx, recvVal,
-                                                 JSDVG_IGNORE_STACK);
-    return nullptr;
+  if (MOZ_UNLIKELY(!obj)) {
+    return js::ToObjectFromStackForPropertyAccess(cx, recvVal,
+                                                  JSDVG_SEARCH_STACK, key);
   }
   return obj;
 }
 
-// Hot-path variant: builds the atom-name error string only on failure.
+// Like `ReceiverObject`, but takes the name as an atom id.
 static JSObject* ReceiverObjectAtom(JSContext* cx, JS::HandleValue recvVal,
                                     uint32_t atomId) {
   JS::RootedObject obj(cx);
@@ -2135,7 +2139,7 @@ static JSObject* ReceiverObjectAtom(JSContext* cx, JS::HandleValue recvVal,
   if (MOZ_UNLIKELY(!obj)) {
     JS::Rooted<jsid> id(cx, AtomIdChecked(cx, atomId));
     js::ReportIsNullOrUndefinedForPropertyAccess(cx, recvVal,
-                                                 JSDVG_IGNORE_STACK, id);
+                                                 JSDVG_SEARCH_STACK, id);
     return nullptr;
   }
   return obj;
@@ -2358,7 +2362,7 @@ bool night_runtime_set_property(JSContext* cx, uint32_t top, uint64_t recv,
   JS::HandleId id = AtomIdChecked(cx, atomId);
   JS::RootedValue recvv(cx, JS::Value::fromRawBits(recv));
   JS::RootedValue v(cx, JS::Value::fromRawBits(val));
-  JS::RootedObject obj(cx, ReceiverObject(cx, recvv));
+  JS::RootedObject obj(cx, ReceiverObjectAtom(cx, recvv, atomId));
   if (!obj) {
     return false;
   }
@@ -4196,7 +4200,7 @@ bool night_runtime_get_element(JSContext* cx, uint32_t top, uint64_t recv,
   }
   JS::RootedValue recvv(cx, JS::Value::fromRawBits(recv));
   JS::RootedValue keyv(cx, JS::Value::fromRawBits(key));
-  JS::RootedObject obj(cx, ReceiverObject(cx, recvv));
+  JS::RootedObject obj(cx, ReceiverObject(cx, recvv, keyv));
   if (!obj) {
     return false;
   }
@@ -4344,7 +4348,7 @@ bool night_runtime_set_element(JSContext* cx, uint32_t top, uint64_t recv,
   JS::RootedValue recvv(cx, JS::Value::fromRawBits(recv));
   JS::RootedValue keyv(cx, JS::Value::fromRawBits(key));
   JS::RootedValue v(cx, JS::Value::fromRawBits(val));
-  JS::RootedObject obj(cx, ReceiverObject(cx, recvv));
+  JS::RootedObject obj(cx, ReceiverObject(cx, recvv, keyv));
   if (!obj) {
     return false;
   }
@@ -6636,24 +6640,185 @@ bool night_runtime_add(JSContext* cx, uint32_t top, uint64_t a, uint64_t b) {
   return true;
 }
 
+// The name that an error about an incompatible receiver gives the self-hosted
+// method that was called: that of the innermost compiled function, except for
+// the internal functions that `ReportIncompatibleSelfHostedMethod` skips.
+static const char* CompiledSelfHostedName(JSContext* cx,
+                                          JS::UniqueChars* bytes) {
+  static const char* const internalNames[] = {
+      "EnsureTypedArrayWithArrayBuffer",
+      "RegExpSearchSlowPath",
+      "RegExpReplaceSlowPath",
+      "RegExpMatchSlowPath",
+  };
+  JS::RootedVector<JSObject*> funs(cx);
+  js::night::gNightHooks.forEachFrame(
+      cx, 0,
+      [](void* closure, const JS::ExternalTierFrame& f) {
+        JSFunction* fun = f.script->function();
+        auto* out = static_cast<JS::RootedVector<JSObject*>*>(closure);
+        return fun && fun->isSelfHostedBuiltin() && out->append(fun);
+      },
+      &funs);
+  for (size_t i = 0; i < funs.length(); i++) {
+    const char* name =
+        js::GetFunctionNameBytes(cx, &funs[i]->as<JSFunction>(), bytes);
+    if (!name || std::none_of(std::begin(internalNames),
+                              std::end(internalNames), [name](auto* n) {
+                                return strcmp(name, n) == 0;
+                              })) {
+      return name;
+    }
+  }
+  return nullptr;
+}
+
+// Whether the `Call*MethodIfWrapped` native `name` rejects `obj`, for the
+// methods in `kSelfHosted` and those that they use. False for other natives.
+static bool IsWrongReceiver(JSAtom* name, JSObject* obj) {
+#define METHODS(CLASS, OBJECT)                                             \
+  if (js::StringEqualsLiteral(name, "Call" CLASS "MethodIfWrapped")) {     \
+    return !obj->is<js::OBJECT>();                                         \
+  }
+  METHODS("ArrayIterator", ArrayIteratorObject)
+  METHODS("Generator", GeneratorObject)
+  METHODS("IteratorHelper", IteratorHelperObject)
+  METHODS("Map", MapObject)
+  METHODS("MapIterator", MapIteratorObject)
+  METHODS("RegExp", RegExpObject)
+  METHODS("RegExpStringIterator", RegExpStringIteratorObject)
+  METHODS("Set", SetObject)
+  METHODS("SetIterator", SetIteratorObject)
+  METHODS("StringIterator", StringIteratorObject)
+  METHODS("TypedArray", TypedArrayObject)
+  METHODS("WeakMap", WeakMapObject)
+  METHODS("WrapForValidIterator", WrapForValidIteratorObject)
+#undef METHODS
+  return false;
+}
+
+// Whether `fun` is one of the `Call*MethodIfWrapped` natives. A self-hosted
+// method calls one if its receiver is not of its class, to call the method on
+// the target if the receiver is a wrapper, and to throw otherwise.
+static bool IsMethodIfWrapped(JSFunction* fun) {
+  constexpr std::string_view suffix = "MethodIfWrapped";
+  JSAtom* name = fun->isIntrinsic() ? fun->maybePartialExplicitName() : nullptr;
+  if (!name || name->length() <= suffix.size() || !name->hasLatin1Chars()) {
+    return false;
+  }
+  JS::AutoCheckCannotGC nogc;
+  const JS::Latin1Char* end = name->latin1Chars(nogc) + name->length();
+  return std::equal(suffix.begin(), suffix.end(), end - suffix.size());
+}
+
+// Throws the TypeError of such a native if it rejects the receiver in `frame`,
+// and returns whether it did. The engine would look for the frame of the method
+// to name it in the error, doesn't find that of a compiled function, and takes
+// another one for it.
+static bool ThrowIfReceiverRejected(JSContext* cx, JSFunction* fun,
+                                    const JS::Value* frame) {
+  JS::RootedValue thisv(cx, frame[1]);
+  mozilla::Maybe<js::AutoRealm> ar;
+  if (thisv.isObject() && thisv.toObject().is<js::ProxyObject>()) {
+    // The handlers of other proxies throw without looking for a frame.
+    if (!js::IsWrapper(&thisv.toObject()) ||
+        js::Wrapper::wrapperHandler(&thisv.toObject())->hasSecurityPolicy()) {
+      return false;
+    }
+    JSObject* target = js::UncheckedUnwrapWithoutExpose(&thisv.toObject());
+    if (!target->is<js::ProxyObject>() &&
+        !IsWrongReceiver(fun->maybePartialExplicitName(), target)) {
+      return false;
+    }
+    // The engine rejects the target in its realm.
+    thisv.setObject(*target);
+    ar.emplace(cx, target);
+  }
+  JS::UniqueChars bytes;
+  const char* method = CompiledSelfHostedName(cx, &bytes);
+  if (!method) {
+    return false;
+  }
+  JS_ReportErrorNumberUTF8(cx, js::GetErrorMessage, nullptr,
+                           JSMSG_INCOMPATIBLE_METHOD, method, "method",
+                           JS::InformalValueTypeName(thisv));
+  return true;
+}
+
+// Whether a call of `fun` is `RegExpExec(rx, S)` or `RegExpExecForTest(rx, S)`
+// for an object that is neither a regexp nor a wrapper of one.
+static bool IsRegExpExecOfOther(JSFunction* fun, uint32_t argc,
+                                const JS::Value* frame) {
+  if (MOZ_LIKELY(argc != 2 || !frame[2].isObject() || !fun->isIntrinsic() ||
+                 frame[2].toObject().is<js::RegExpObject>())) {
+    return false;
+  }
+  JSAtom* name = fun->maybePartialExplicitName();
+  return name &&
+         (js::StringEqualsLiteral(name, "RegExpExec") ||
+          js::StringEqualsLiteral(name, "RegExpExecForTest")) &&
+         !frame[2].toObject().canUnwrapAs<js::RegExpObject>();
+}
+
+// `js::RegExpExec` for such an object. The engine's reports a missing `exec`
+// by way of the caller's frame, which it doesn't find if the caller is compiled.
+// Afterwards that can't be told from script that was terminated in `exec`.
+static bool RegExpExecOfOther(JSContext* cx, JS::Value* frame, bool forTest) {
+  JS::RootedObject rx(cx, &frame[2].toObject());
+  JS::RootedValue exec(cx);
+  if (!JS_GetProperty(cx, rx, "exec", &exec)) {
+    return false;
+  }
+  if (!js::IsCallable(exec) ||
+      js::IsSelfHostedFunctionWithName(exec,
+                                       cx->names().RegExp_prototype_Exec)) {
+    JS::UniqueChars bytes;
+    const char* method = CompiledSelfHostedName(cx, &bytes);
+    JS_ReportErrorNumberUTF8(cx, js::GetErrorMessage, nullptr,
+                             JSMSG_INCOMPATIBLE_REGEXP_METHOD,
+                             method ? method : "exec",
+                             JS::InformalValueTypeName(frame[2]));
+    return false;
+  }
+  JS::RootedValue thisv(cx, JS::ObjectValue(*rx));
+  JS::RootedValue rval(cx);
+  if (!JS::Call(cx, thisv, exec,
+                JS::HandleValueArray::fromMarkedLocation(1, frame + 3),
+                &rval)) {
+    return false;
+  }
+  if (!rval.isObjectOrNull()) {
+    JS_ReportErrorNumberASCII(cx, js::GetErrorMessage, nullptr,
+                              JSMSG_EXEC_NOT_OBJORNULL);
+    return false;
+  }
+  frame[0] = forTest ? JS::BooleanValue(rval.isObject()) : rval.get();
+  return true;
+}
+
+// Calls `fun`, a native function whose code is `native`, in its realm.
+static bool CallNative(JSContext* cx, JSFunction* fun, JSNative native,
+                       uint32_t argc, JS::Value* frame) {
+  if (MOZ_UNLIKELY(IsRegExpExecOfOther(fun, argc, frame))) {
+    bool forTest = js::StringEqualsLiteral(fun->maybePartialExplicitName(),
+                                           "RegExpExecForTest");
+    return RegExpExecOfOther(cx, frame, forTest);
+  }
+  if (MOZ_UNLIKELY(IsMethodIfWrapped(fun)) &&
+      ThrowIfReceiverRejected(cx, fun, frame)) {
+    return false;
+  }
+  return native(cx, argc, frame);
+}
+
 bool night_runtime_call_iter(JSContext* cx, uint32_t top, uint32_t sp,
                              uint32_t argc) {
   JS::Value* frame = LinMem<JS::Value>(sp);
   if (frame[0].isPrimitive()) {
     SetNightTop(cx, top);
     JS::RootedValue iterable(cx, frame[1]);
-    // No bytecode frame to decompile the expression from; without a
-    // fallback the reporter would source the object itself, which calls a
-    // user-defined `toSource`. Name the class instead.
-    JS::RootedString fallback(cx);
-    if (iterable.isObject()) {
-      fallback = JS_NewStringCopyZ(cx, iterable.toObject().getClass()->name);
-      if (!fallback) {
-        return false;
-      }
-    }
-    js::ReportValueError(cx, JSMSG_NOT_ITERABLE, JSDVG_IGNORE_STACK, iterable,
-                         fallback);
+    // The iterable is the call's `this`, on top of the stack.
+    js::ReportValueError(cx, JSMSG_NOT_ITERABLE, -1, iterable, nullptr);
     return false;
   }
   return night_runtime_call(cx, top, sp, argc);
@@ -6833,7 +6998,7 @@ bool night_runtime_call(JSContext* cx, uint32_t top, uint32_t sp,
       // defineProperty intercept's JS_ValueToId) can GC-move the function.
       fun = &frame[0].toObject().as<JSFunction>();
       js::AutoRealm ar(cx, fun);
-      if (!fun->native()(cx, argc, frame)) {
+      if (!CallNative(cx, fun, fun->native(), argc, frame)) {
         return false;
       }
       WriteNightOut(top, frame[0].asRawBits());
@@ -6953,12 +7118,12 @@ bool night_runtime_native_dispatch(JSContext* cx, uint32_t top, uint32_t sp,
   }
   // A native of this realm (the common case) runs with no realm switch.
   if (MOZ_LIKELY(fun->realm() == cx->realm())) {
-    if (!native(cx, argc, frame)) {
+    if (!CallNative(cx, fun, native, argc, frame)) {
       return false;
     }
   } else {
     js::AutoRealm ar(cx, fun);
-    if (!fun->native()(cx, argc, frame)) {
+    if (!CallNative(cx, fun, native, argc, frame)) {
       return false;
     }
   }

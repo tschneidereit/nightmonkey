@@ -655,7 +655,9 @@ bool NightConstruct(JSContext* cx, void* spPtr, uint32_t argc, uint32_t nSlots,
   // non-constructor here, e.g. `class X extends null` whose super is
   // Function.prototype, is undefined behavior past this point).
   if (!IsConstructor(callee)) {
-    ReportValueError(cx, JSMSG_NOT_CONSTRUCTOR, JSDVG_SEARCH_STACK, callee,
+    // The op's operands are the callee, the `this` marker, the arguments and
+    // `new.target`.
+    ReportValueError(cx, JSMSG_NOT_CONSTRUCTOR, -(int(argc) + 3), callee,
                      nullptr);
     return false;
   }

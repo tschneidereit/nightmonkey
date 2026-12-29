@@ -14,5 +14,5 @@ debug/Frame-onStack-01.js
 jaeger/bug563000/eif-call-newvar.js
 # `fun.arguments` of an active compiled frame reads as null.
 basic/testBug668479.js
-# Decompiled operand names in error messages.
+# The message names an argument of a native.
 heap-analysis/shortestPaths.js
