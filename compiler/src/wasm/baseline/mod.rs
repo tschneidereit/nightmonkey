@@ -56,6 +56,7 @@ pub fn translate_script(
                 iof_cell_patches: vec![],
                 construct_cell_patches: vec![],
                 counter_patches: b.counters.iter().map(|&(_, i, v)| (v, i)).collect(),
+                descriptor_patches: vec![],
                 intrinsic_cell_patches: vec![],
                 prop_ic_patches: b.prop_ic_patches,
                 body_off_patches: b.body_off_patches,

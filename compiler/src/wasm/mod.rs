@@ -907,6 +907,13 @@ pub fn resolve_helpers(
         ta_set_poly: pre.ta_set_poly,
         ic_get_poly: pre.ic_get_poly,
         ic_set_cold: pre.ic_set_cold,
+        prop_set: waffle::entity::EntityRef::invalid(),
+        prop_get_pure: waffle::entity::EntityRef::invalid(),
+        shared_call: waffle::entity::EntityRef::invalid(),
+        shared_new_object: waffle::entity::EntityRef::invalid(),
+        shared_new_array: waffle::entity::EntityRef::invalid(),
+        shared_new_lambda: waffle::entity::EntityRef::invalid(),
+        lit_init: waffle::entity::EntityRef::invalid(),
         elem_mega_get: pre.elem_mega_get,
         elem_mega_set_probe: pre.elem_mega_set_probe,
         call_classify: pre.call_classify,
@@ -1909,6 +1916,7 @@ pub struct TranslateOut {
     pub source_id_to_table_func: HashMap<u32, Func>,
     pub sid_to_index: HashMap<u32, u32>,
     pub counter_patches: Vec<(Func, waffle::Value, u32)>,
+    pub descriptor_patches: Vec<(Func, waffle::Value, u32)>,
     /// The scripts' bodies. The caller finishes them after its last patch.
     pub encoded: encode::Encoded,
     pub regex_entries: Vec<(JsString, u32, u32, u32, u32, u32)>,
@@ -1929,6 +1937,9 @@ pub struct TranslateOut {
     /// number of fixed slots in its low 16 bits.
     pub ctor_allocs: HashMap<ScriptId, u32>,
 }
+
+/// How many functions `translate_all` adds before those of the scripts.
+pub(crate) const SHARED_FUNCTIONS: u32 = 7;
 
 /// The names of the functions that have one, by script.
 pub fn function_names(source: &Source) -> HashMap<u32, String> {
@@ -2014,15 +2025,15 @@ fn translate_for_pipeline(
 /// hooks (debug skip lists, compiled-script bookkeeping; a caller can pass
 /// no-ops). `post_region` supplies the base of the contiguous
 /// post-translation region (prop-IC ways + cell regions), given its total
-/// size and that of the profile's counters (snapshot flow: the fixed
-/// `env.prop_ic_base`; in-process: a caller allocation that also reserves the
-/// counters after an 8-aligned pad).
+/// size, that of the profile's counters and that of the descriptors. Snapshots use the
+/// fixed `env.prop_ic_base`. In-process, the caller allocates it with space for the
+/// counters (after an 8-aligned pad) and the descriptors behind it.
 pub fn translate_all(
     m: &mut Module,
     source: &Source,
     root_id: SourceObjectId,
     opts: &Options,
-    helpers: translate::Helpers,
+    mut helpers: translate::Helpers,
     env: &EnvLayout,
     // The compilation's string table, moved in for the translation phase
     // (`std::mem::take(&mut env.facts.names)` at the call site): codegen
@@ -2033,9 +2044,30 @@ pub fn translate_all(
     mem: waffle::Memory,
     skip: &mut dyn FnMut(SourceObjectId) -> bool,
     on_compiled: &mut dyn FnMut(SourceObjectId, u32),
-    post_region: &mut dyn FnMut(u32, u32) -> Result<u32, String>,
+    post_region: &mut dyn FnMut(u32, u32, u32) -> Result<u32, String>,
 ) -> Result<TranslateOut, String> {
     let mut atoms = translate::AtomTable::new(names);
+    helpers.prop_set = mir::outline::build_prop_set(m, &helpers);
+    let (prop_get_pure, prop_get_pure_body, ic_region) = translate::build_prop_get_pure(m, &helpers);
+    helpers.prop_get_pure = prop_get_pure;
+    let shared_call = mir::outline::build_call(m, &helpers);
+    helpers.shared_call = shared_call.func;
+    helpers.shared_new_object = mir::outline::build_new_literal(m, &helpers, source.host, false);
+    helpers.shared_new_array = mir::outline::build_new_literal(m, &helpers, source.host, true);
+    helpers.shared_new_lambda = mir::outline::build_new_lambda(m, &helpers, source.host);
+    helpers.lit_init = mir::outline::build_lit_init(m, &helpers);
+    let shared: [Func; SHARED_FUNCTIONS as usize] = [
+        helpers.prop_set,
+        helpers.prop_get_pure,
+        helpers.shared_call,
+        helpers.shared_new_object,
+        helpers.shared_new_array,
+        helpers.shared_new_lambda,
+        helpers.lit_init,
+    ];
+    for f in shared {
+        place_in_table(m, f)?;
+    }
 
     // Direct calls: callee source_id -> its compiled `Func` (for the direct
     // `call` target), and the collected per-function placeholders to rewrite once
@@ -2056,12 +2088,19 @@ pub fn translate_all(
     let mut ctor_nslots_patch_sites: Vec<(Func, waffle::Value, u32)> = Vec::new();
     let mut likely_patches: Vec<(Func, waffle::Value, waffle::Value, u32)> = Vec::new();
     let mut call_cell_patches: Vec<(Func, waffle::Value, u32)> = Vec::new();
+    let mir::outline::SharedCall { func, body, body_off, trash_cell } = shared_call;
+    encoded.insert(func, encode::encode(body, &[body_off, trash_cell])?);
+    body_off_patch_sites.push((func, body_off));
+    call_cell_patches.push((func, trash_cell, 0));
     let mut intrinsic_cell_patches: Vec<(Func, waffle::Value, u32)> = Vec::new();
     let mut alloc_cell_patches: Vec<(Func, waffle::Value, u32)> = Vec::new();
     let mut iof_cell_patches: Vec<(Func, waffle::Value, u32)> = Vec::new();
     let mut construct_cell_patches: Vec<(Func, waffle::Value, u32)> = Vec::new();
     let mut counter_patches: Vec<(Func, waffle::Value, u32)> = Vec::new();
+    let mut descriptor_patches: Vec<(Func, waffle::Value, u32)> = Vec::new();
     let mut prop_ic_patches: Vec<(Func, waffle::Value, u32)> = Vec::new();
+    encoded.insert(prop_get_pure, encode::encode(prop_get_pure_body, &[ic_region])?);
+    prop_ic_patches.push((prop_get_pure, ic_region, 0));
     let mut n_compiled = 0usize;
     let mut n_skipped = 0usize;
     let script_ids: Vec<SourceObjectId> = source
@@ -2204,6 +2243,7 @@ pub fn translate_all(
                     iof_cell_patches: icp,
                     construct_cell_patches: xcp,
                     counter_patches: ctp,
+                    descriptor_patches: dsp,
                     intrinsic_cell_patches: gicp,
                     prop_ic_patches: icp2,
                     body_off_patches: bop,
@@ -2232,7 +2272,7 @@ pub fn translate_all(
                     }
                     let f = m.funcs.push(FuncDecl::Compiled(sig, format!("night_script_{}", id.id()), vec![]));
                     let mut patched: Vec<waffle::Value> = lp.iter().flat_map(|&(e, c, _)| [e, c]).collect();
-                    for patches in [&ccp, &acp, &icp, &xcp, &ctp, &gicp, &icp2] {
+                    for patches in [&ccp, &acp, &icp, &xcp, &ctp, &dsp, &gicp, &icp2] {
                         patched.extend(patches.iter().map(|&(v, _)| v));
                     }
                     patched.extend(bop.iter().chain(&cnp).copied());
@@ -2279,6 +2319,9 @@ pub fn translate_all(
                     }
                     for (addr, idx) in ctp {
                         counter_patches.push((f, addr, idx));
+                    }
+                    for (addr, off) in dsp {
+                        descriptor_patches.push((f, addr, off));
                     }
                     for (addr, row) in gicp {
                         intrinsic_cell_patches.push((f, addr, row));
@@ -2593,6 +2636,7 @@ pub fn translate_all(
     let prop_ic_base = post_region(
         u32::try_from(post_total).map_err(|_| "post-translation region exceeds u32".to_string())?,
         u32::try_from(atoms.counters_size()).map_err(|_| "counters exceed u32".to_string())?,
+        u32::try_from(atoms.descriptor_bytes().len()).map_err(|_| "descriptors exceed u32".to_string())?,
     )? as usize;
     // Prop-IC way/row consts were emitted with the layout base already baked
     // (a no-op re-patch there); re-anchor them to the served region base.
@@ -2700,6 +2744,7 @@ pub fn translate_all(
         source_id_to_table_func,
         sid_to_index,
         counter_patches,
+        descriptor_patches,
         encoded,
         regex_entries,
         prop_ic_base,

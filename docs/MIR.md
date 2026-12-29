@@ -1055,7 +1055,12 @@ the helper. Those whose correctness rests on an invariant:
 - *Property gets* probe the IC's first way inline, then the module's
   shared probe (`night_ic_get`), then the miss helper, which fills the
   ways. Rows may hold a proven absence. A primitive receiver is keyed by
-  a pseudo shape, and own-property tests have rows of their own.
+  a pseudo shape, and own-property tests have rows of their own. For
+  `getprop.data`, the probe and the miss helper are one function
+  (`night_prop_get_pure`), because the helper neither runs code nor allocates.
+  In a cold script, reads outside of loops have no inline ways. A script is cold
+  (`policy::Heat::Cold`) if it has known callers, but none that a loop reaches, and
+  no loop itself.
 - *Builtin getters* of sizes and flags (`map.size`, `view.byteLength`,
   `regexp.global`) read a word of the receiver. The runtime finds the engine's
   own getter on a prototype and records the shapes of the receiver and of that
@@ -1068,6 +1073,22 @@ the helper. Those whose correctness rests on an invariant:
   not falsify a class-word bit. A CLOSED receiver goes to the helper.
   Named adds use the site's row, then a global table keyed by shape and
   atom, as `obj[atom] = v` does (`elem_add_arm`).
+- *Shared stores.* Outside of loops (`shares_code`), a property store calls
+  `night_prop_set` (`mir/outline.rs`), which does the work of all these arms and has
+  the barriers. The site passes the address of a descriptor with the atom, the types
+  that the classes predict for the property, and the predicted adds. The call of the
+  runtime after a miss stays at the site, with its rooting.
+- *Shared calls.* Outside of loops, a call of any callee calls `night_call`
+  (`mir/outline.rs`), which classifies the callee, enters its body or calls the native, and
+  returns whether a stamp was demoted or an exception was thrown. The site has the
+  rooting, the direct call of a single likely callee and the arms for the builtins that the
+  callee's property name allows.
+- *Shared allocations.* Outside of loops, literals and closures come from
+  `night_new_object`, `night_new_array` and `night_new_lambda`, which allocate from the
+  site's cell or call the runtime. They may collect, so the site roots what is live first
+  and reloads it afterwards. A literal's properties are defined by `night_lit_init`, which
+  doesn't collect. After a miss, the site calls the runtime. Constructors of hot scripts
+  (`policy::Heat::Loop`) allocate inline, and so do all constructors for their `this`.
 - *Stores* run the incremental pre-barrier and generational
   post-barrier inline and call the runtime only when they fire. The
   pre-barrier depends on the value replaced. It is left out only for a new slot

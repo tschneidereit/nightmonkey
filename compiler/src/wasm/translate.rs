@@ -126,6 +126,19 @@ pub struct Helpers {
     /// the fact-free SetProp cold validation (mega probe + transition
     /// guards), once per module (see `build_ic_set_cold_helper`).
     pub ic_set_cold: Func,
+    /// In-module `night_prop_set` (`mir::outline::build_prop_set`), built by
+    /// `translate_all`.
+    pub prop_set: Func,
+    /// In-module `night_prop_get_pure` (`build_prop_get_pure`), built by `translate_all`.
+    pub prop_get_pure: Func,
+    /// In-module `night_call` (`mir::outline::build_call`), built by `translate_all`.
+    pub shared_call: Func,
+    /// In-module `night_new_object`, `night_new_array`, `night_new_lambda` and
+    /// `night_lit_init` (`mir::outline`), built by `translate_all`.
+    pub shared_new_object: Func,
+    pub shared_new_array: Func,
+    pub shared_new_lambda: Func,
+    pub lit_init: Func,
     /// In-module `night_elem_mega_get(objptr, keyBoxed) -> boxed` (magic
     /// bits = miss): by-value string-keyed element read through the mega-get
     /// table's elem key namespace. Pure leaf.
@@ -875,6 +888,12 @@ pub struct AtomTable {
     /// helper). Base known post-translation; sites bake placeholder consts
     /// mod.rs patches (`construct_cell_patches`).
     construct_cell_count: DenseCounter,
+    /// The descriptors that sites pass to shared functions (`mir::outline`). The
+    /// callers of `translate_all` place them and patch the sites
+    /// (`descriptor_patches`).
+    descriptor_bytes: Vec<u8>,
+    /// The offsets of the descriptors in `descriptor_bytes`.
+    descriptors: HashMap<Vec<u32>, u32>,
     /// Running count of the profile's block counters (`counter_patches`).
     counter_count: DenseCounter,
     /// Which block each counter is for.
@@ -908,6 +927,8 @@ impl AtomTable {
             alloc_cell_count: DenseCounter::default(),
             iof_cell_count: DenseCounter::default(),
             construct_cell_count: DenseCounter::default(),
+            descriptor_bytes: Vec::new(),
+            descriptors: HashMap::default(),
             counter_count: DenseCounter::default(),
             profile: Default::default(),
             intrinsic_cells: HashMap::default(),
@@ -1022,6 +1043,22 @@ impl AtomTable {
     /// Total intrinsic value cells (sizes the region; 8 bytes per cell).
     pub fn intrinsic_cell_count(&self) -> u32 {
         u32::try_from(self.intrinsic_cells.len()).unwrap()
+    }
+
+    /// The offset in `descriptor_bytes` of the words of `desc`, which it adds once.
+    pub(crate) fn descriptor(&mut self, desc: Vec<u32>) -> u32 {
+        if let Some(&at) = self.descriptors.get(&desc) {
+            return at;
+        }
+        let at = u32::try_from(self.descriptor_bytes.len()).unwrap();
+        self.descriptor_bytes.extend(desc.iter().flat_map(|w| w.to_le_bytes()));
+        self.descriptors.insert(desc, at);
+        at
+    }
+
+    /// The bytes of all descriptors, words in little endian.
+    pub fn descriptor_bytes(&self) -> &[u8] {
+        &self.descriptor_bytes
     }
 
     /// Claim the next block counter.
@@ -1436,6 +1473,9 @@ pub enum Outcome {
         /// callers of `translate_all` patch each const to the counters' base
         /// plus `COUNTER_BYTES * index`.
         counter_patches: Vec<(Value, u32)>,
+        /// Descriptor address placeholders: `(addr I32Const, offset)`. The callers of
+        /// `translate_all` add the address of `AtomTable::descriptor_bytes`.
+        descriptor_patches: Vec<(Value, u32)>,
         /// Intrinsic value-cell address placeholders: `(addr I32Const, row)`;
         /// mod.rs patches each const to `intrinsic_cells_base +
         /// INTRINSIC_CELL_BYTES * row`.
@@ -2462,14 +2502,39 @@ impl RawEmit {
 /// Pure leaf: linear-memory reads only, no GC, no engine crossing, so the
 /// caller keeps its facts and its track across the call.
 pub fn build_ic_get_helper(m: &mut Module, mem: Memory, mega_get_base: u32, strlit_slot: u32) -> Func {
-    let sig = m.signatures.push(SignatureData {
-        params: vec![Type::I64, Type::I32, Type::I32],
-        returns: vec![Type::I64],
-    });
+    let (sig, body, _) = build_ic_get(m, mem, mega_get_base, strlit_slot, None);
+    m.funcs.push(FuncDecl::Body(sig, "night_ic_get".to_string(), body))
+}
+
+/// `night_prop_get_pure(cx, recvBoxed, atomId, wayBase) -> boxed`: `night_ic_get` that
+/// asks the runtime's pure lookup `get_prop_pure` after a miss. Magic bits then mean
+/// that the read would run code. Returns the function, its body and the constant to
+/// patch with the address of the property-IC region.
+pub fn build_prop_get_pure(m: &mut Module, h: &Helpers) -> (Func, FunctionBody, Value) {
+    let (sig, body, region) = build_ic_get(m, h.mem, h.mega_get_base, h.strlit_slot, Some(h.get_prop_pure));
+    let func = m.funcs.push(FuncDecl::Compiled(sig, "night_prop_get_pure".to_string(), vec![]));
+    (func, body, region.unwrap())
+}
+
+/// The signature and the body of `night_ic_get`, or of `night_prop_get_pure` with the
+/// constant that `build_prop_get_pure` returns.
+fn build_ic_get(
+    m: &mut Module,
+    mem: Memory,
+    mega_get_base: u32,
+    strlit_slot: u32,
+    get_prop_pure: Option<Func>,
+) -> (Signature, FunctionBody, Option<Value>) {
+    let mut params = vec![Type::I64, Type::I32, Type::I32];
+    if get_prop_pure.is_some() {
+        params.insert(0, Type::I32);
+    }
+    let first = params.len() - 3;
+    let sig = m.signatures.push(SignatureData { params, returns: vec![Type::I64] });
     let mut e = RawEmit::new(m, sig, mem);
-    let recv_boxed = e.param(0);
-    let atom_v = e.param(1);
-    let way_base = e.param(2);
+    let recv_boxed = e.param(first);
+    let atom_v = e.param(first + 1);
+    let way_base = e.param(first + 2);
 
     let miss = e.body.add_block();
     let way0 = e.body.add_block();
@@ -2480,8 +2545,21 @@ pub fn build_ic_get_helper(m: &mut Module, mem: Memory, mega_get_base: u32, strl
     e.condbr(is_obj, obj_blk, prim_blk);
 
     e.cur = miss;
-    let magic = e.i64c(TAG_MAGIC << 32);
-    e.ret(vec![magic]);
+    let mut region_const = None;
+    let missed = match get_prop_pure {
+        None => e.i64c(TAG_MAGIC << 32),
+        Some(f) => {
+            // The runtime takes the site's index in the region of the ways.
+            let cx = e.param(0);
+            let region = e.i32c(crate::wasm::mir::abi::IC_WAY_ADDR_PLACEHOLDER);
+            region_const = Some(region);
+            let off = e.bin(Operator::I32Sub, way_base, region, Type::I32);
+            let stride = e.i32c(crate::region_shape::INLINE_IC_STRIDE);
+            let site = e.bin(Operator::I32DivU, off, stride, Type::I32);
+            e.call(f, &[cx, recv_boxed, atom_v, site], Some(Type::I64))
+        }
+    };
+    e.ret(vec![missed]);
 
     e.cur = obj_blk;
     let oshape = e.ld32(objptr, SHAPE_OFFSET);
@@ -2664,8 +2742,7 @@ pub fn build_ic_get_helper(m: &mut Module, mem: Memory, mega_get_base: u32, strl
     let genc = e.ld32(g, GCHAIN_SLOT_ENC_OFF);
     e.slot_or_absent(holder, genc);
 
-    m.funcs
-        .push(FuncDecl::Body(sig, "night_ic_get".to_string(), e.body))
+    (sig, e.body, region_const)
 }
 
 /// Build the two in-module polymorphic typed-array element helpers, used by
@@ -3999,6 +4076,13 @@ mod tests {
                 ta_set_poly,
                 ic_get_poly,
                 ic_set_cold,
+                prop_set: ic_set_cold,
+                prop_get_pure: ic_set_cold,
+                shared_call: ic_set_cold,
+                shared_new_object: ic_set_cold,
+                shared_new_array: ic_set_cold,
+                shared_new_lambda: ic_set_cold,
+                lit_init: ic_set_cold,
                 elem_mega_get,
                 elem_mega_set_probe,
                 call_classify,

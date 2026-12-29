@@ -8,6 +8,7 @@ pub mod build;
 pub mod helpers;
 pub(crate) mod inline;
 pub mod lower;
+pub mod outline;
 pub mod policy;
 pub(crate) mod stamp;
 
@@ -72,6 +73,7 @@ pub static VIZ_TEXTS: std::sync::Mutex<std::collections::BTreeMap<u32, (String, 
 /// [`translate_script`]. `diag` holds the diagnostic lines it produced, for
 /// the serial back half to print in script order.
 pub struct Prebuilt {
+    pub heat: policy::Heat,
     built: Result<(crate::mir::Module, crate::mir::Func), String>,
     diag: Vec<String>,
     /// What the size cutoff did to the script, and about how many bytes that saves.
@@ -159,7 +161,7 @@ pub fn prebuild(
         }
         Err(_) => Default::default(),
     };
-    Prebuilt { built, diag, verdict, saved, resumes, inline_resumes }
+    Prebuilt { heat, built, diag, verdict, saved, resumes, inline_resumes }
 }
 
 /// Compile `script` as a MIR body plus its baseline body, from its
@@ -268,6 +270,14 @@ pub fn translate_script(
             regexp_builtin: crate::wasm::regexp_builtin_kind(ctx.source, sid),
             is_gen: script.is_generator_or_async,
             uncaught,
+            cold: pre.heat == policy::Heat::Cold,
+            often: pre.heat == policy::Heat::Often,
+            hot_ctors: std::iter::once(sid)
+                .chain(f.inline_frames.iter().map(|fr| fr.script))
+                .zip(0..)
+                .filter(|(s, _)| pre.heat == policy::Heat::Loop && ctx.stamp_ctors_in.contains_key(s))
+                .map(|(_, frame)| frame)
+                .collect(),
             mapped_formals: script.has_mapped_args && script.nargs > 0,
             inline_layouts: f
                 .inline_frames
@@ -347,6 +357,7 @@ pub fn translate_script(
         iof_cell_patches: lowered.iof_cell_patches,
         construct_cell_patches: lowered.construct_cell_patches,
         counter_patches: vec![],
+        descriptor_patches: lowered.descriptor_patches,
         intrinsic_cell_patches: lowered.intrinsic_cell_patches,
         prop_ic_patches: lowered.prop_ic_patches,
         body_off_patches: lowered.body_off_patches,

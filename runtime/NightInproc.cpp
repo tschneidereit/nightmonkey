@@ -94,6 +94,12 @@ static bool InstallAndArm(JSContext* cx, const uint8_t* desc, uint32_t descLen,
   }
   uint32_t descBase = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(desc));
 
+  // The bodies have the absolute addresses of the descriptors.
+  if (uint32_t len = word(3)) {
+    memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(word(4))),
+           desc + word(2), len);
+  }
+
   night::NightEnvDesc env;
 #define NIGHT_INPROC_REGION_WORD(name, kind)                                  \
   env.name =                                                                  \

@@ -88,9 +88,13 @@ struct NightEnvDesc {
 // `NightEnvDescHeaderWords` little-endian u32 words,
 //   0 abiVersion   -- NightAotAbiVersion
 //   1 regionCount  -- NightEnvRegionCount
+//   2 descriptorsOff   -- byte offset of the sites' descriptors in this buffer
+//   3 descriptorsLen   -- their size (0 = none)
+//   4 descriptorsAddr  -- absolute address to copy them to (0 = none)
 // then `regionCount` words in NIGHT_ENV_REGIONS order, then the serialized
-// tables the Table words point into.
-static constexpr uint32_t NightEnvDescHeaderWords = 2;
+// tables the Table words point into. The reader itself copies the descriptors,
+// so NightEnvDesc has no fields for them.
+static constexpr uint32_t NightEnvDescHeaderWords = 5;
 
 // Interpret one in-process region word: a Table word is a byte offset into
 // the env_desc buffer at `descBase`, every other kind is already what it

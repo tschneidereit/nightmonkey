@@ -647,7 +647,7 @@ fn main() -> Result<()> {
         mem_id,
         &mut |_| false,
         &mut |_, _| {},
-        &mut |_, _| Ok(env.prop_ic_base),
+        &mut |_, _, _| Ok(env.prop_ic_base),
     )
     .map_err(|e| anyhow!(e))?;
     if stats {
@@ -660,6 +660,7 @@ fn main() -> Result<()> {
         mut atoms,
         sid_to_index,
         counter_patches,
+        descriptor_patches,
         mut encoded,
         regex_entries,
         prop_ic_base,
@@ -698,8 +699,8 @@ fn main() -> Result<()> {
     let fuse_bytes = serialize_fuse_table(&env, &mut atoms);
     let regex_bytes = serialize_regex_table(&regex_entries);
 
-    // Claim memory after the cell regions for the serialized tables and the
-    // profile's counters. Everything else in the claimed range stays zero
+    // Claim memory after the cell regions for the serialized tables, the
+    // profile's counters and the descriptors. Everything else in the claimed range stays zero
     // (== unarmed cells), so it needs no data segments.
     let mut cursor = u32::try_from(ctor_nslots_base + ctor_nslots_size)
         .context("cell regions exceed 32 bits")?;
@@ -715,6 +716,7 @@ fn main() -> Result<()> {
     let regex_addr = place(regex_bytes.len(), 4, &mut cursor);
     let profile_addr = place(atoms.profile.bytes().len(), 4, &mut cursor);
     let counters_addr = place(atoms.counters_size(), 8, &mut cursor);
+    let descriptors_addr = place(atoms.descriptor_bytes().len(), 4, &mut cursor);
     img.extend_to(cursor as usize);
     img.write_bytes(atom_addr, &atom_bytes)?;
     img.write_bytes(gbind_addr, &gbind_bytes)?;
@@ -722,7 +724,9 @@ fn main() -> Result<()> {
     img.write_bytes(fuse_addr, &fuse_bytes)?;
     img.write_bytes(regex_addr, &regex_bytes)?;
     img.write_bytes(profile_addr, atoms.profile.bytes())?;
+    img.write_bytes(descriptors_addr, atoms.descriptor_bytes())?;
     patch_const(&mut encoded, counter_patches, counters_addr, translate::COUNTER_BYTES);
+    patch_const(&mut encoded, descriptor_patches, descriptors_addr, 1);
     encoded.finish(&mut m);
 
     // Fill the region of what generic constructs allocate.

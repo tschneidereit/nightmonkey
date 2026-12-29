@@ -52,11 +52,12 @@ pub struct InprocOut {
 /// `NIGHT_ENV_REGIONS` in runtime/NightEnv.h): a header of
 /// `ENV_DESC_HEADER_WORDS` little-endian u32 words --
 ///   0 abi_version   1 region_count
+///   2 descriptors_off   3 descriptors_len   4 descriptors_addr (copy dest)
 /// -- then `REGION_COUNT` region words in `RegionWords` order, then the
 /// serialized tables.
 ///
-/// Every `RegionKind::Table` region word is a byte offset into the env_desc
-/// buffer, which the reader rebases onto the buffer's address; `Addr` words are absolute linear-memory addresses inside the
+/// `descriptors_off` and every `RegionKind::Table` region word are byte offsets
+/// into the env_desc buffer, which the reader rebases onto the buffer's address; `Addr` words are absolute linear-memory addresses inside the
 /// caller-allocated regions and `Len` words are byte lengths. (The snapshot
 /// flow's region table has no offsets: there every word is already
 /// absolute.)
@@ -436,6 +437,7 @@ pub fn build_inprocess_batch(
     )?;
 
     let mut counters_base: u32 = 0;
+    let mut descriptors_base: u32 = 0;
     // The string table moves from the analysis output to the translator here.
     let names = std::mem::take(&mut env.facts.names);
     let out = translate_all(
@@ -456,18 +458,21 @@ pub fn build_inprocess_batch(
                 );
             }
         },
-        &mut |cells_total, counters_size| {
-            let cells_padded = if counters_size > 0 {
+        &mut |cells_total, counters_size, descriptors_len| {
+            let cells_padded = if counters_size + descriptors_len > 0 {
                 cells_total.next_multiple_of(8)
             } else {
                 cells_total
             };
-            let base = alloc(cells_padded + counters_size)?;
+            let base = alloc(cells_padded + counters_size + descriptors_len)?;
             if base == 0 || base % 8 != 0 {
                 return Err(format!("bad post-region base {base:#x}"));
             }
             if counters_size > 0 {
                 counters_base = base + cells_padded;
+            }
+            if descriptors_len > 0 {
+                descriptors_base = base + cells_padded + counters_size;
             }
             Ok(base)
         },
@@ -478,6 +483,7 @@ pub fn build_inprocess_batch(
         source_id_to_table_func,
         sid_to_index,
         counter_patches,
+        descriptor_patches,
         mut encoded,
         regex_entries,
         prop_ic_base,
@@ -494,6 +500,7 @@ pub fn build_inprocess_batch(
     } = out;
 
     patch_const(&mut encoded, counter_patches, counters_base, translate::COUNTER_BYTES);
+    patch_const(&mut encoded, descriptor_patches, descriptors_base, 1);
     encoded.finish(&mut m);
 
     // Interned before the atom table serializes (the ids must be in it).
@@ -524,6 +531,7 @@ pub fn build_inprocess_batch(
     let (fuse_off, fuse_len) = place(&fuse_bytes);
     let (regex_off, regex_len) = place(&regex_bytes);
     let (profile_off, profile_len) = place(atoms.profile.bytes());
+    let (descriptors_off, descriptors_len) = place(atoms.descriptor_bytes());
     let regions = RegionWords {
         atomPtr: atom_off,
         atomLen: atom_len,
@@ -564,6 +572,9 @@ pub fn build_inprocess_batch(
     let mut header = [0u32; ENV_DESC_WORDS];
     header[0] = ABI_VERSION;
     header[1] = u32::try_from(REGION_COUNT).unwrap();
+    header[2] = descriptors_off;
+    header[3] = descriptors_len;
+    header[4] = descriptors_base;
     header[ENV_DESC_HEADER_WORDS..].copy_from_slice(&regions.to_words());
     let mut env_desc = Vec::with_capacity(ENV_DESC_WORDS * 4 + body.len());
     for w in header {
@@ -794,6 +805,12 @@ mod tests {
             "night_runtime_check_return" => "i(iij)",
             "night_runtime_builtin_object_cell" => "i(iiii)",
             "night_runtime_binding_value" => "j(ii)",
+            "night_runtime_post_write_barrier" => "v(jij)",
+            "night_runtime_pre_write_barrier" => "v(j)",
+            "night_runtime_get_prop_pure" => "j(ijii)",
+            "night_runtime_new_object" | "night_runtime_new_array" => "i(iiii)",
+            "night_runtime_init_prop" => "i(iijijii)",
+            "night_runtime_lambda" => "i(iijiii)",
             _ => "i(ii)",
         }
     }
@@ -986,11 +1003,12 @@ mod tests {
         assert_eq!(n_allocs, 2, "allocator called exactly twice");
         assert_eq!(out.extern_table_indices.len(), HELPER_NAMES.len());
         assert_eq!(out.extern_table_indices[0], 100);
-        // stub + 2 TA poly helpers + stub2 + the regex stub precede the compiled script's
-        // widened-ABI body (slot PRE_BODIES); the script's dispatched table
-        // entry is its night_abi adapter, appended right after the body.
-        assert_eq!(out.scripts, vec![(0, PRE_BODIES + 1)]);
-        assert!(out.blobs.len() >= PRE_BODIES as usize + 2);
+        // The helpers and the shared functions precede the compiled script's
+        // widened-ABI body. The script's dispatched table entry is its
+        // night_abi adapter, appended right after the body.
+        let before = PRE_BODIES + crate::wasm::SHARED_FUNCTIONS;
+        assert_eq!(out.scripts, vec![(0, before + 1)]);
+        assert!(out.blobs.len() >= before as usize + 2);
         // Blob 0 (the direct-call stub) carries the compiled-body ABI functype: the
         // runner's type section places it at index nextern, where the
         // emitted call_indirect immediates point.
@@ -1013,8 +1031,9 @@ mod tests {
         };
         // gslotsPtr is the fixed-region (first-allocation) base.
         assert_eq!(region("gslotsPtr"), 0x1000_0000);
-        // Every Table word (each followed by its Len) stays inside the
-        // descriptor buffer.
+        // The descriptors and every Table word (each followed by its Len) are
+        // inside the buffer.
+        assert!((word(2) + word(3)) as usize <= out.env_desc.len());
         for (i, kind) in crate::env_regions::REGION_KINDS.iter().enumerate() {
             if *kind != crate::env_regions::RegionKind::Table {
                 continue;

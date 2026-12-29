@@ -3326,6 +3326,8 @@ static void NightCensusTraceSet(uint32_t atomId, uint32_t word,
 // field) keep TYPES, as the inline arms do (`AutoVouchedStore`); the
 // generic set, which may run setters, still drops it.
 static constexpr uint32_t kSetVouchTypes = 2;
+static void NoteSetShape(uint32_t cacheIdx, uint32_t recvShape,
+                         uint32_t slotEnc, uint32_t absSlot);
 uint32_t night_runtime_set_prop_ic_miss(JSContext* cx, uint32_t top,
                                         uint64_t recv, uint32_t atomId,
                                         uint64_t val, uint32_t cacheIdx,
@@ -3337,6 +3339,21 @@ uint32_t night_runtime_set_prop_ic_miss(JSContext* cx, uint32_t top,
   bool vouched = (flags & kSetVouchTypes) ||
                  (rv.isObject() && NightStoreConforms(cx, &rv.toObject(), atomId,
                                                       JS::Value::fromRawBits(val)));
+  // An overwrite of a plain slot with a row in the shared cache, as in
+  // night_runtime_set_property. A site whose value has no known type gets here
+  // for every object whose class predicts one.
+  if (vouched && rv.isObject()) {
+    JSObject* obj = &rv.toObject();
+    uint32_t shape = js::night::NightObjectShape(obj);
+    const MegaSetEntry& e = *MegaSet(cx, shape, atomId);
+    if (e.shape == shape && e.atomId == atomId) {
+      AutoVouchedStore v(true);
+      obj->as<js::NativeObject>().setSlot(e.absSlot,
+                                          JS::Value::fromRawBits(val));
+      NoteSetShape(cacheIdx, e.shape, e.slotEnc, e.absSlot);
+      return kMissClean;
+    }
+  }
   return SetPropIcMiss(cx, top, recv, atomId, val, cacheIdx, flags & 1,
                        vouched);
 }

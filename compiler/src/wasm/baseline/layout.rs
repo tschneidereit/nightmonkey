@@ -131,8 +131,8 @@ impl SiteWord {
     pub const NONE: u64 = 0;
 
     const PC_SHIFT: u32 = 2;
-    const OFFSET_SHIFT: u32 = Self::PC_SHIFT + SITE_WORD_PC_BITS;
-    const ARGC_SHIFT: u32 = Self::OFFSET_SHIFT + SITE_WORD_OFFSET_BITS;
+    pub const OFFSET_SHIFT: u32 = Self::PC_SHIFT + SITE_WORD_PC_BITS;
+    pub const ARGC_SHIFT: u32 = Self::OFFSET_SHIFT + SITE_WORD_OFFSET_BITS;
 
     pub fn encode(self) -> u64 {
         let fits = |v: u32, bits: u32| v >> bits == 0;

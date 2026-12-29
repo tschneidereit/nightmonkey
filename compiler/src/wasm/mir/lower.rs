@@ -167,6 +167,7 @@ pub struct Lowered {
     pub iof_cell_patches: Vec<(Value, u32)>,
     pub construct_cell_patches: Vec<(Value, u32)>,
     pub call_cell_patches: Vec<(Value, u32)>,
+    pub descriptor_patches: Vec<(Value, u32)>,
     pub alloc_cell_patches: Vec<(Value, u32)>,
     pub intrinsic_cell_patches: Vec<(Value, u32)>,
     /// Likely-callee direct calls: the expected-funcidx const, the stub
@@ -191,6 +192,7 @@ impl Lowered {
             + self.call_cell_patches.len()
             + self.alloc_cell_patches.len()
             + self.intrinsic_cell_patches.len()
+            + self.descriptor_patches.len()
             + 2 * self.likely_patches.len()
     }
 }
@@ -636,8 +638,15 @@ struct Lower<'a> {
     /// The blocks that return, normally and with an exception, and how many sites branch
     /// to the last one (`shared_return`).
     returns: [(Vec<Block>, usize); 2],
+    /// `LowerOpts::cold`.
+    cold_script: bool,
+    /// `LowerOpts::often`.
+    often: bool,
+    /// `LowerOpts::hot_ctors`.
+    hot_ctors: BTreeSet<u32>,
     likely_patches: Vec<(Value, Value, u32)>,
     alloc_cell_patches: Vec<(Value, u32)>,
+    descriptor_patches: Vec<(Value, u32)>,
     intrinsic_cell_patches: Vec<(Value, u32)>,
     opsize: BTreeMap<String, (u32, u32)>,
     /// The census helper, when exits are counted (`--mir-exit-census`).
@@ -765,6 +774,16 @@ pub(super) const UNKNOWN_ADD_PREDS: &[(u32, u32)] = &[(0, 0)];
 /// How many blocks may branch to a block that leads to a return.
 const RETURN_FAN_IN: usize = 16;
 
+/// What a site does inline or through a shared function (`shares_code`).
+#[derive(Clone, Copy)]
+enum Work {
+    /// Of a literal, a closure or a literal's property.
+    Allocation,
+    Call,
+    Read,
+    Store,
+}
+
 /// Per-script lowering choices besides the function itself.
 #[derive(Clone, Default)]
 pub struct LowerOpts {
@@ -809,6 +828,13 @@ pub struct LowerOpts {
     /// Each inline frame's callee layout (`FrameLayout::of`); empty for
     /// hand-written MIR, whose inline frames take the full layout.
     pub inline_layouts: Vec<FrameLayout>,
+    /// The script's known callers don't call it in a loop, nor does it have one
+    /// (`policy::Heat::Cold`).
+    pub cold: bool,
+    /// The script ran often, by the profile (`policy::Heat::Often`).
+    pub often: bool,
+    /// The frames of constructors, if the script is hot (`policy::Heat::Loop`).
+    pub hot_ctors: BTreeSet<u32>,
     /// The pcs of [`uncaught_throws`].
     pub uncaught: BTreeSet<Pc>,
 }
@@ -987,8 +1013,12 @@ pub fn lower<'a>(
         construct_cell_patches: vec![],
         call_cell_patches: vec![],
         returns: Default::default(),
+        cold_script: o.cold,
+        often: o.often,
+        hot_ctors: o.hot_ctors,
         likely_patches: vec![],
         alloc_cell_patches: vec![],
+        descriptor_patches: vec![],
         intrinsic_cell_patches: vec![],
         opsize: BTreeMap::new(),
         exit_census: if o.exit_census { h.census } else { None },
@@ -1037,6 +1067,7 @@ pub fn lower<'a>(
         construct_cell_patches: l.construct_cell_patches,
         call_cell_patches: l.call_cell_patches,
         alloc_cell_patches: l.alloc_cell_patches,
+        descriptor_patches: l.descriptor_patches,
         intrinsic_cell_patches: l.intrinsic_cell_patches,
         likely_patches: l.likely_patches,
         opsize: l.opsize,
@@ -4298,6 +4329,10 @@ impl<'a> Lower<'a> {
                 let base = if fid == 0 && k <= nargs { self.sp } else { self.vp };
                 self.store_i64(base, off, v);
             }
+            Opcode::LitNew(n) if self.shares_code(Work::Allocation) => {
+                let (cell, nv) = (self.alloc_cell(), self.i32c(n));
+                self.shared_alloc(inst, self.h.shared_new_object, &[cell, nv], 1)?;
+            }
             Opcode::LitNew(n) => {
                 // As `js.rt.newobject`: the inline nursery allocation from
                 // the site's cell, else the helper (which fills the cell).
@@ -4350,6 +4385,10 @@ impl<'a> Lower<'a> {
                 let cell = self.i32c(CONSTRUCT_CELL_ADDR_PLACEHOLDER);
                 let idx = self.atoms.next_construct_cell();
                 self.construct_cell_patches.push((cell, idx + 1));
+                if self.shares_code(Work::Allocation) {
+                    let (script, i) = (self.script_ptr(), self.i32c(index));
+                    return self.shared_alloc(inst, self.h.shared_new_lambda, &[env, script, i, cell], 1);
+                }
                 let slow = self.body.add_block();
                 let r = self.lambda_inline(cell, env, slow);
                 let t = self.edge(inst, 0, &[r])?;
@@ -5072,6 +5111,15 @@ impl<'a> Lower<'a> {
                     RtOp::DelElem(strict) => {
                         let sv = self.i32c(u32::from(strict));
                         (h.del_elem, vec![a[0], a[1], sv])
+                    }
+                    // The allocation doesn't demote a stamp, so it takes the clean edge.
+                    RtOp::NewObject(n) if self.shares_code(Work::Allocation) => {
+                        let (cell, nv) = (self.alloc_cell(), self.i32c(n));
+                        return self.shared_alloc(inst, self.h.shared_new_object, &[cell, nv], 2);
+                    }
+                    RtOp::NewArray(len) if self.shares_code(Work::Allocation) => {
+                        let (cell, lv) = (self.alloc_cell(), self.i32c(len));
+                        return self.shared_alloc(inst, self.h.shared_new_array, &[lv, cell], 2);
                     }
                     RtOp::NewObject(n) => {
                         let cell = self.alloc_inline(inst, None)?;
@@ -7694,9 +7742,11 @@ impl<'a> Lower<'a> {
     /// a hit; a miss runs the generic get and fills the site's ways.
     fn get_ic(&mut self, inst: mir::Inst, name: mir::entity::AtomId, recv: Value, way_base: Value, cache: u32) -> R<()> {
         let at = self.atom(name);
-        let probe = self.body.add_block();
-        self.get_ic_ways(inst, recv, way_base, cache * INLINE_IC_STRIDE, probe)?;
-        self.cur = probe;
+        if !self.shares_code(Work::Read) {
+            let probe = self.body.add_block();
+            self.get_ic_ways(inst, recv, way_base, cache * INLINE_IC_STRIDE, probe)?;
+            self.cur = probe;
+        }
         let r = self.call(self.h.ic_get_poly, &[recv, at, way_base], &[Type::I64]);
         let tag = self.tag_of(r);
         let miss = self.tag_is(tag, TAG_MAGIC as u32);
@@ -7772,19 +7822,12 @@ impl<'a> Lower<'a> {
     /// would run code or throw) takes `fail`.
     fn get_ic_pure(&mut self, inst: mir::Inst, name: mir::entity::AtomId, recv: Value, way_base: Value, cache: u32) -> R<()> {
         let at = self.atom(name);
-        let probe = self.body.add_block();
-        self.get_ic_ways(inst, recv, way_base, cache * INLINE_IC_STRIDE, probe)?;
-        self.cur = probe;
-        let r = self.call(self.h.ic_get_poly, &[recv, at, way_base], &[Type::I64]);
-        let tag = self.tag_of(r);
-        let miss = self.tag_is(tag, TAG_MAGIC as u32);
-        let slow = self.body.add_block();
-        let t = self.edge(inst, 0, &[r])?;
-        self.cond_br(miss, Self::to(slow), t);
-        self.cur = slow;
-        self.slow_census(inst);
-        let c = self.i32c(cache);
-        let r = self.call(self.h.get_prop_pure, &[self.cx, recv, at, c], &[Type::I64]);
+        if !self.shares_code(Work::Read) {
+            let probe = self.body.add_block();
+            self.get_ic_ways(inst, recv, way_base, cache * INLINE_IC_STRIDE, probe)?;
+            self.cur = probe;
+        }
+        let r = self.call(self.h.prop_get_pure, &[self.cx, recv, at, way_base], &[Type::I64]);
         let tag = self.tag_of(r);
         let fail = self.tag_is(tag, TAG_MAGIC as u32);
         let t = self.edge(inst, 0, &[r])?;
@@ -7801,6 +7844,15 @@ impl<'a> Lower<'a> {
         let at = self.atom(name);
         let cache = self.atoms.next_prop_cache();
         let way = self.ic_addr(cache * INLINE_IC_STRIDE);
+        if self.shares_code(Work::Store) {
+            let code = self.prop_set(inst, name, recv, val, way)?;
+            let two = self.i32c(2);
+            let vouch = self.bin(Operator::I32And, code, two, Type::I32);
+            // Bit 0 of `code` is set, which is the flag for strict code.
+            let flags = if strict { code } else { vouch };
+            let c = self.i32c(cache);
+            return self.js_call(inst, self.h.set_prop_ic_miss, &[recv, at, val, c, flags], false);
+        }
         let (trans, slow) = (self.body.add_block(), self.body.add_block());
         self.set_ic_ways(inst, at, recv, val, way, trans, slow)?;
         self.cur = trans;
@@ -7870,6 +7922,66 @@ impl<'a> Lower<'a> {
         r
     }
 
+    /// Whether the current site calls a shared function (`mir::outline`) for `work` instead of
+    /// doing it inline.
+    fn shares_code(&self, work: Work) -> bool {
+        let in_loop = self.scc_top.contains_key(&self.cur_mblock);
+        match work {
+            // Reads are too frequent to call a function for each, unless the script is cold.
+            Work::Read => self.cold_script && !in_loop,
+            Work::Store | Work::Call => !in_loop && !self.often,
+            Work::Allocation => !in_loop && !self.often && !self.hot_ctors.contains(&self.cur_frame),
+        }
+    }
+
+    /// An allocation through the shared function `f`, which takes `args` after `cx` and `top`
+    /// and may collect. `err` is the number of the edge for an exception.
+    fn shared_alloc(&mut self, inst: mir::Inst, f: Func, args: &[Value], err: usize) -> R<()> {
+        let live = self.live_across(inst);
+        self.root(&live)?;
+        let top = self.add_off(self.vp, self.top_off(live.len()));
+        let mut full = vec![self.cx, top];
+        full.extend_from_slice(args);
+        let obj = self.call1(f, &full, Type::I64);
+        self.after_gc(&live);
+        let ok = self.edge(inst, 0, &[obj])?;
+        let threw = self.edge(inst, err, &[])?;
+        let none = self.un(Operator::I64Eqz, obj, Type::I32);
+        self.cond_br(none, threw, ok);
+        Ok(())
+    }
+
+    /// The address of a new inline-alloc cell.
+    fn alloc_cell(&mut self) -> Value {
+        let cell = self.i32c(ALLOC_CELL_ADDR_PLACEHOLDER);
+        let idx = self.atoms.next_alloc_cell();
+        self.alloc_cell_patches.push((cell, idx));
+        cell
+    }
+
+    /// A property store through `night_prop_set`: takes `ok_clean` if it stored, and
+    /// continues with its code if not.
+    fn prop_set(&mut self, inst: mir::Inst, name: mir::entity::AtomId, recv: Value, val: Value, way: Value) -> R<Value> {
+        let atom = self.atoms.intern_chars(self.mm.atoms[name].chars());
+        let (types, complete) = match self.f.insts[inst].attach.map(|a| &self.f.attachments[a]) {
+            Some(at) => {
+                let types = at.field_types.iter().map(|&(k, m)| (k, mir::func::decode_tags(m))).collect();
+                (types, at.field_types_complete)
+            }
+            None => (vec![], false),
+        };
+        let adds = self.add_preds.get(&name).cloned().unwrap_or_default();
+        let desc = self.atoms.descriptor(super::outline::store_desc(atom, &types, complete, &adds));
+        let addr = self.i32c(IC_WAY_ADDR_PLACEHOLDER);
+        self.descriptor_patches.push((addr, desc));
+        let code = self.call1(self.h.prop_set, &[self.cx, recv, val, way, addr], Type::I32);
+        let miss = self.body.add_block();
+        let stored = self.edge(inst, 0, &[])?;
+        self.cond_br(code, Self::to(miss), stored);
+        self.cur = miss;
+        Ok(code)
+    }
+
     /// `setprop.data`'s inline cache: `set_ic`'s way and add-transition
     /// replay taking `ok_clean` (they demote no claim MIR reads), then the
     /// runtime's set, which fails where it would run code, and reports a
@@ -7878,6 +7990,17 @@ impl<'a> Lower<'a> {
         let at = self.atom(name);
         let cache = self.atoms.next_prop_cache();
         let way = self.ic_addr(cache * INLINE_IC_STRIDE);
+        if self.shares_code(Work::Store) {
+            let code = self.prop_set(inst, name, recv, val, way)?;
+            self.slow_census(inst);
+            let two = self.i32c(2);
+            let vouch = self.bin(Operator::I32And, code, two, Type::I32);
+            let c = self.i32c(cache);
+            let live = self.live_across(inst);
+            let (r, _) = self.gc_call(self.h.set_prop_pure, &[recv, at, val, c, vouch], &live)?;
+            self.epoch_same = None;
+            return self.store_codes(inst, r);
+        }
         let (trans, slow) = (self.body.add_block(), self.body.add_block());
         self.set_ic_ways(inst, at, recv, val, way, trans, slow)?;
         self.cur = trans;
@@ -9936,6 +10059,12 @@ impl<'a> Lower<'a> {
         });
         let may_be = |names: &[&str]| name.as_deref().map_or(!scripted, |n| names.contains(&n));
         let named = |s: &Self, n: &str| name.as_deref().map_or_else(|| s.names_atom(n), |m| m == n);
+        // Outside of loops, only the arms for the name that was read stay at the site.
+        let next = ops.len() <= 3 && self.names_atom("next") && name.as_deref().is_none_or(|n| n == "next");
+        let math = matches!(ops.len(), 3 | 4) && name.as_deref().is_some_and(|n| MATH_ARMS.contains(&n));
+        let shared = self.shares_code(Work::Call) && !iter && !next && !math && name.as_deref() != Some("call");
+        let may_be = |names: &[&str]| if shared { name.as_deref().is_some_and(|n| names.contains(&n)) } else { may_be(names) };
+        let named = |s: &Self, n: &str| if shared { name.as_deref() == Some(n) } else { named(s, n) };
         if ops.len() == 3 && !iter && may_be(&["charCodeAt", "charAt", "fromCharCode"]) {
             let call = self.body.add_block();
             self.char_arms(inst, ops, call)?;
@@ -9960,6 +10089,9 @@ impl<'a> Lower<'a> {
             let call = self.body.add_block();
             self.pop_arm(inst, ops, call)?;
             self.cur = call;
+        }
+        if shared {
+            return self.js_call_shared(inst, ops);
         }
         // A leaf: nothing to root yet.
         let (funcidx, script, native, cell) = self.classify_native(ops[0]);
@@ -10169,6 +10301,85 @@ impl<'a> Lower<'a> {
         let post = self.epoch();
         let same = self.bin(Operator::I32Eq, call_pre, post, Type::I32);
         self.clean_or_dirty(inst, ok, same, &[result])
+    }
+
+    /// The static call of the site's likely callee `sid`, if the site's `cell` has it, with
+    /// `night_call`'s code for `join`. Continues with any other callee.
+    fn likely_call(&mut self, callee: Value, cell: Value, sid: u32, frame: u32, argc: u32, join: Block) {
+        const HEADROOM: u32 = 64 * 1024;
+        let (likely_b, other_b) = (self.body.add_block(), self.body.add_block());
+        let cached = self.load_i64(cell, 0);
+        let hit = self.bin(Operator::I64Eq, callee, cached, Type::I32);
+        let funcidx = self.load_i32(cell, CALL_CELL_FUNCIDX);
+        let expected = self.i32c(u32::MAX);
+        let is_likely = self.bin(Operator::I32Eq, funcidx, expected, Type::I32);
+        let top = self.add_off(self.vp, frame + 8 * (argc + 2));
+        let fits = self.stack_fits(top, HEADROOM);
+        let ok = self.bin(Operator::I32And, hit, is_likely, Type::I32);
+        let ok = self.bin(Operator::I32And, ok, fits, Type::I32);
+        self.cond_br(ok, Self::to(likely_b), Self::to(other_b));
+        self.cur = likely_b;
+        let before = self.epoch();
+        self.set_call_site(frame, argc);
+        let base = self.add_off(self.vp, frame);
+        let argc_v = self.i32c(argc);
+        let script = self.load_i32(cell, CALL_CELL_SCRIPT);
+        let undef = self.i64c(UNDEF);
+        let args = self.body.arg_pool.from_iter([self.cx, base, argc_v, top, script, undef].into_iter());
+        let tys = self.body.type_pool.from_iter([Type::I32, Type::I32].into_iter());
+        let op = Operator::Call { function_index: self.h.direct_call_stub2 };
+        let call = self.push_val(ValueDef::Operator(op, args, tys));
+        self.likely_patches.push((expected, call, sid));
+        let err = self.push_val(ValueDef::PickOutput(call, 0, Type::I32));
+        let after = self.epoch();
+        let moved = self.bin(Operator::I32Ne, before, after, Type::I32);
+        let two = self.i32c(2);
+        let code = self.select(Type::I32, two, moved, err);
+        self.terminate(Terminator::Br { target: BlockTarget { block: join, args: vec![code] } });
+        self.cur = other_b;
+    }
+
+    /// `js_call_op` through `night_call`.
+    fn js_call_shared(&mut self, inst: mir::Inst, ops: &[Value]) -> R<()> {
+        let live = self.live_across(inst);
+        self.root(&live)?;
+        let frame = self.top_off(live.len());
+        for (k, &v) in ops.iter().enumerate() {
+            self.store_i64(self.vp, frame + 8 * u32::try_from(k).unwrap(), v);
+        }
+        let argc = u32::try_from(ops.len() - 2).unwrap();
+        let fid = self.cur_frame as usize;
+        let vp = self.add_off(self.vp, self.frame_voff[fid]);
+        let callee_frame = self.i32c(frame - self.frame_voff[fid]);
+        let site = self.i32c(self.frame_layouts[fid].site());
+        let argc_v = self.i32c(self.argc_with_use(inst, argc));
+        let cell = self.i32c(CALL_CELL_ADDR_PLACEHOLDER);
+        let row = self.atoms.next_call_cell() + 1;
+        self.call_cell_patches.push((cell, row));
+        let likely: Vec<u32> = self.f.insts[inst]
+            .attach
+            .map(|a| self.f.attachments[a].targets.iter().map(|k| k.get()).collect())
+            .unwrap_or_default();
+        let join = self.body.add_block();
+        let code = self.body.add_blockparam(join, Type::I32);
+        if let [sid] = likely[..] {
+            self.likely_call(ops[0], cell, sid, frame, argc, join);
+        }
+        let c = self.call1(self.h.shared_call, &[self.cx, vp, callee_frame, site, argc_v, cell], Type::I32);
+        self.terminate(Terminator::Br { target: BlockTarget { block: join, args: vec![c] } });
+        self.cur = join;
+        self.after_gc(&live);
+        let result = self.load_i64(self.vp, frame + 8 * (argc + 2));
+        let other = self.body.add_block();
+        let clean = self.edge(inst, 0, &[result])?;
+        self.cond_br(code, Self::to(other), clean);
+        self.cur = other;
+        let one = self.i32c(1);
+        let moved = self.bin(Operator::I32Eq, code, one, Type::I32);
+        let dirty = self.edge(inst, 1, &[result])?;
+        let err = self.edge(inst, 2, &[])?;
+        self.cond_br(moved, dirty, err);
+        Ok(())
     }
 
     /// `js.apply_fwd` (`apply`, `target`, `this`): if `apply` is the builtin
@@ -10543,9 +10754,7 @@ impl<'a> Lower<'a> {
     /// (an array's elements inline, empty), taking `ok_clean`. Returns the
     /// cell, for the helper that fills it, with `cur` on the miss.
     fn alloc_inline(&mut self, inst: mir::Inst, array_len: Option<u32>) -> R<Value> {
-        let cell = self.i32c(ALLOC_CELL_ADDR_PLACEHOLDER);
-        let idx = self.atoms.next_alloc_cell();
-        self.alloc_cell_patches.push((cell, idx));
+        let cell = self.alloc_cell();
         let slow = self.body.add_block();
         let tenured = self.body.add_block();
         let init = self.body.add_block();
@@ -10693,6 +10902,13 @@ impl<'a> Lower<'a> {
         let slow = self.body.add_block();
         let obj = self.un(Operator::I32WrapI64, objv, Type::I32);
         let row = self.ic_addr(cache * INLINE_IC_STRIDE + IC_TRANS_ROW_OFF);
+        if !check_claims && self.shares_code(Work::Allocation) {
+            let miss = self.call1(self.h.lit_init, &[objv, val, row], Type::I32);
+            let t = self.edge(inst, 0, &[])?;
+            self.cond_br(miss, Self::to(slow), t);
+            self.cur = slow;
+            return Ok(cache);
+        }
         if check_claims {
             let word = self.load_i32(obj, OBJ_CLASS_IDX_OFFSET);
             let claims = self.i32c(CLASS_WORD_SLOTS | CLASS_WORD_CLOSED | CLASS_WORD_SHALLOW);
