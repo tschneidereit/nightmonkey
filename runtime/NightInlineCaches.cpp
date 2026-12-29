@@ -604,13 +604,22 @@ bool NightPopulateInlineSetIC(JSContext* cx, JSObject* obj, jsid id,
     return false;
   }
   NativeObject* nobj = &obj->as<NativeObject>();
-  if (js::Watchtower::watchesPropertyValueChange(nobj)) {
+  // An object with an ObjectFuse is only cached if no other object has its shape
+  // (dictionary mode), and for a property that the fuse has marked as not
+  // constant.
+  bool isWatched = js::Watchtower::watchesPropertyValueChange(nobj);
+  if (isWatched && !nobj->inDictionaryMode()) {
     *reasonOut = 2;
     return false;
   }
   mozilla::Maybe<PropertyInfo> prop = nobj->lookupPure(id);
   if (prop.isNothing()) {
     *reasonOut = 3;
+    return false;
+  }
+  if (isWatched && js::Watchtower::canOptimizeSetSlot(cx, nobj, id, *prop) !=
+                       js::SetSlotOptimizable::Yes) {
+    *reasonOut = 2;
     return false;
   }
   if (!prop->isDataProperty() || !prop->hasSlot() || !prop->writable()) {

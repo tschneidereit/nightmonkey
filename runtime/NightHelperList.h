@@ -181,6 +181,7 @@
   NIGHT_RUNTIME_HELPER(night_runtime_new_this)                    \
   NIGHT_RUNTIME_HELPER(night_runtime_new_this_init)               \
   NIGHT_RUNTIME_HELPER(night_runtime_method_arm)                  \
+  NIGHT_RUNTIME_HELPER(night_runtime_path_arm)                    \
   NIGHT_RUNTIME_HELPER(night_runtime_regex_ci_compare)
 
 namespace js {

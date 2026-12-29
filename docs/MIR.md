@@ -235,7 +235,12 @@ fences kill them like any other type.
   value fuse is armed), and for a write it is writable. `load_gname` and
   `store_gname` consume it. An unresolvable binding exits: once a
   syntactic global is resolved, the check holds. A read whose value fuse
-  is armed takes the value from the fuse's cell.
+  is armed takes the value from the fuse's cell. The module declares
+  whether the binding is `lexical`, which means a top-level `let`, `const`
+  or `class` initializes it. Its slot is then in the global lexical
+  environment, and the check exits if the runtime resolved the name to the
+  global object, or the reverse. A lexical binding isn't resolved before
+  it is initialized, and a constant isn't writable.
 - `BindingFn(id)`, a subtype of `Binding(id)`: from `check.binding.fn`.
   The binding holds a compiled function of the script the analysis
   predicts (`gname_fns`), so `load_gname` through it is that function,
@@ -413,6 +418,28 @@ whose value is exactly one scripted function.
   receiver is guarded to that claim first, exiting before the read. The
   inlined method is then built for a typed `this` with no guard of its
   own (`ThisObj`).
+- `path.load` reads a path of one to four properties from a global
+  (`A.b.c`) at once, from a cell that holds the value at its end. The
+  cells follow the method cells in their region (`collect_paths`
+  allocates them, and reads of the same path share one). A hit doesn't
+  read the global or any object on the path. On a miss, the runtime may
+  arm the cell (`night_runtime_path_arm`), and failing that, the global
+  and each property are read as usual.
+- A path cell is armed while the global's value fuse (`gGlobalVals`) is,
+  and while each property on the path is an own data property that its
+  object's `ObjectFuse` tracks as constant. A write to the global unarms
+  the cell in the runtime (`UnarmPathsFrom`), so compiled stores to such
+  a global (`path_roots`) always call it if the value changes. The
+  `ObjectFuse`s unarm it like a method cell, and a major GC zeroes it.
+- An `ObjectFuse` makes writes to its object slower. A cell is therefore
+  only armed if nothing in the objects on the path has changed over 100
+  reads. When it is armed, each of these objects gets a shape that no
+  other object has. A store to one of them can then be cached by shape
+  once its `ObjectFuse` has the property marked as not constant
+  (`NightPopulateInlineSetIC`).
+- A path through an object with a class word isn't cached, since typed
+  stores to it check that word and not the shape. An object literal with
+  properties usually has one.
 
 ### 4.4 GC
 
@@ -777,7 +804,7 @@ anything observable; those that can throw have `err`.
   `guard.layout`, `guard.ctor`, `guard.singleton`, `guard.script`,
   `guard.range`, `int.to_i32`, `f64.to_int_exact`, `check.fuse`,
   `check.binding`, `check.binding.write`, `check.binding.fn`,
-  `check.native`, `method.load`, `accessor.probe`.
+  `check.native`, `method.load`, `path.load`, `accessor.probe`.
 - **Control (T):** `jump`, `br`, `switch`, `switch.str`, `return`, `exit`,
   `exit.throw`, `exit.inline`, `gen.suspend`, `unreachable`.
 - **Numeric:** `i32.{add,sub,mul,rem}.ovf` (T; `mul` fails on -0, `rem` on
@@ -797,8 +824,8 @@ anything observable; those that can throw have `err`.
   also append), `load_ta`/`store_ta` (T), `length.{array,string,ta}`,
   `object.lit`.
 - **Globals and environments:** `load_gname`, `store_gname`,
-  `global.object`, `env.current`, `env.parent`, `env.load`, `env.store`,
-  `env.set`, `env.pop`, `env.callee`.
+  `global.object`, `global.lexical`, `env.current`, `env.parent`,
+  `env.load`, `env.store`, `env.set`, `env.pop`, `env.callee`.
 - **Frames, arguments, iteration:** `frame.store`, `frame.callee`,
   `frame.new_target`, `inline.enter`, `args.*`, `iter.*`.
 - **Calls (T):** `call`, `call.iter`, `call.eval`, `construct`,
@@ -1011,8 +1038,8 @@ A loop containing a static fence keeps its post-fence guard in the loop.
 
 `opt::fold_unbox` folds `unbox(box x)` to `x`, through `weaken`s.
 `opt::sink_to_exits` makes a value that only exits use (a `box` whose
-type no fence can weaken, or `global.object`) in those exits, so the hot
-path does not.
+type no fence can weaken, `global.object` or `global.lexical`) in those
+exits, so the hot path does not.
 
 ### 10.5 Memory: forwarding, RLE, DSE
 

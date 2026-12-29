@@ -729,6 +729,7 @@ mod tests {
         "night_runtime_new_this",
         "night_runtime_new_this_init",
         "night_runtime_method_arm",
+        "night_runtime_path_arm",
         "night_runtime_bigint",
         "night_runtime_non_syntactic_global_this",
         "night_runtime_set_intrinsic",

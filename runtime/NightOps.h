@@ -43,11 +43,15 @@ uint32_t NightResolveGlobalSlot(JSContext* cx, JS::PropertyKey id);
 void NightSetGlobalSlot(JSContext* cx, JS::PropertyKey id, uint64_t valBits);
 
 // Guarded variant for an arbitrary `GetGName` operand, where resolution may
-// fail: the encoded entry ONLY for an own plain data slot of the global not
-// shadowed by a global lexical, with the global's shape word (the inline
-// read's guard) to *shapeOut; else 0 ("not cacheable").
+// fail. Returns the encoded entry for an initialized global lexical binding
+// (`Night_bindingEntryLexical` set) or an own plain data slot of the global not
+// shadowed by one, with the global's shape word (the inline read's guard) in
+// *shapeOut. Returns 0 if the binding isn't cacheable.
 uint32_t NightResolveGlobalSlotGuarded(JSContext* cx, JS::PropertyKey id,
                                        uint32_t* shapeOut);
+
+// The address of the global lexical environment.
+uint32_t NightGlobalLexicalEnv(JSContext* cx);
 
 // Global binding `id`'s current (tenured-only) value bits, for the
 // per-binding fuse cell.

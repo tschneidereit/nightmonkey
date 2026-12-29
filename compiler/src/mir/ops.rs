@@ -109,8 +109,10 @@ impl UnboxKind {
 /// What a `check.binding` proves of its binding.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum BindingCheck {
-    /// Its slot is resolved against the global object's live shape (or
-    /// its value fuse is armed): `load_gname` may read it.
+    /// Its slot is resolved against the global object's live shape, in the
+    /// global lexical environment if `BindingDef::lexical` is set and on the
+    /// global object if not (or its value fuse is armed): `load_gname` may
+    /// read it.
     Read,
     /// That, and the slot is a writable data property: `store_gname` may
     /// write it.
@@ -489,6 +491,10 @@ impl PrimOp {
     }
 }
 
+/// The property names of a `path.load`, in order, padded with `None`.
+pub type PathNames = [Option<AtomId>; PATH_NAMES_MAX];
+pub const PATH_NAMES_MAX: usize = 4;
+
 /// An opcode with its immediates. Operands are `InstData::args`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Opcode {
@@ -546,6 +552,12 @@ pub enum Opcode {
     /// ok: that function; fail: the receiver is not CLOSED, or the cell is
     /// not armed for its prototype and the runtime could not arm it.
     MethodLoad { cell: u32, atom: AtomId, script: ScriptId },
+    /// Reads property `names[0]` of the global binding in row `root`, property
+    /// `names[1]` of that value, and so on, from the path cell at `cell`. The
+    /// cell is armed while each of them and the binding are constant. It takes
+    /// `ok` with the last value. It takes `fail` if the cell isn't armed and the
+    /// runtime can't arm it.
+    PathLoad { cell: u32, root: u32, names: PathNames },
     /// An f64 that is exactly an int32 (not -0) becomes an `I32`.
     F64ToIntExact,
     /// An `int` known to be int32 (T: fails outside int32's range).
@@ -800,6 +812,9 @@ pub enum Opcode {
     StoreGName(BindingId),
     /// The global object (the realm's, fixed for the program) -> object.
     GlobalObject,
+    /// The realm's global lexical environment, which holds the bindings of
+    /// top-level `let`, `const` and `class` -> object.
+    GlobalLexicalEnv,
     EnvCurrent,
     /// The callee of the function environment `hops` links up the frame's
     /// chain (`EnvCallee`, `super` in an arrow or eval) -> object.
@@ -947,6 +962,7 @@ impl Opcode {
             | GuardSingleton(_)
             | GuardScript(_)
             | MethodLoad { .. }
+            | PathLoad { .. }
             | F64ToIntExact
             | IntToI32
             | GuardRange(_)
@@ -991,7 +1007,8 @@ impl Opcode {
             | IterMore | IterIsDone | IterEnd | IterOptimizable | ActualArg | ActualArgOr(..)
             | JsIsBuiltin(..) | FrameStore(..) | LoadSlot(..) | StoreSlot(..) | PublishLayout
             | NewObject(..) | NewArray | LengthArray | LengthString | LengthTa | ElementsPtr
-            | LoadGName(..) | StoreGName(..) | GlobalObject | EnvCurrent | EnvCallee(..)
+            | LoadGName(..) | StoreGName(..) | GlobalObject | GlobalLexicalEnv | EnvCurrent
+            | EnvCallee(..)
             | ObjectLit(..) | EnvSet | EnvPop | EnvParent | EnvLoad(..) | EnvStore(..)
             | FnIsCtor | ObjEmulatesUndef | Restamp(..) | StampFresh(..) | CtorStamp(..)
             | CtorPublish(..) => vec![],
@@ -1542,6 +1559,10 @@ pub fn signature(op: &Opcode, args: &[Type], m: &Module) -> SigResult {
                 want(!has, || format!("method.load: layout L{k} has the name"))?;
             }
             Sig::output(Type::Obj(ObjInfo::kind(ObjKind::Function(Some(*script)))))
+        }
+        PathLoad { .. } => {
+            arity(args, 0)?;
+            Sig::output(Type::VAL_TOP)
         }
         IntToI32 => {
             arity(args, 1)?;
@@ -2372,7 +2393,7 @@ pub fn signature(op: &Opcode, args: &[Type], m: &Module) -> SigResult {
                 Sig::none()
             }
         }
-        GlobalObject => {
+        GlobalObject | GlobalLexicalEnv => {
             arity(args, 0)?;
             Sig::result(Type::val(TagSet::OBJECT))
         }
@@ -2797,7 +2818,7 @@ pub fn effects(op: &Opcode, args: &[Type], m: &Module) -> Effects {
         StrCharCodeAt => fx.may_gc = true,
         LoadGName(b) => fx.reads = vec![Region::Global(*b)],
         // Its cell, which the runtime arms and unarms.
-        MethodLoad { .. } => fx.reads = vec![Region::Unknown],
+        MethodLoad { .. } | PathLoad { .. } => fx.reads = vec![Region::Unknown],
         StoreGName(b) => {
             fx.writes = vec![Region::Global(*b)];
             fx.kill = KillPattern::of(store_gname_kills(*b, m));
@@ -2827,7 +2848,8 @@ pub fn effects(op: &Opcode, args: &[Type], m: &Module) -> Effects {
         | I32Wrap(..) | IntArith(..) | F64Arith(..) | F64Neg | I32Bit(..) | I32Ushr | ToInt32
         | Cmp(..) | Math(..) | JsTypeof | JsTypeofEq(..) | JsConstantStrictEq(..) | JsToBool
         | ArgsLength | FrameNewTarget | FrameCallee | IterIsDone | ActualArg | ActualArgOr(..)
-        | JsIsBuiltin(..) | FrameStore(..) | LengthString | GlobalObject | ObjectLit(..)
+        | JsIsBuiltin(..) | FrameStore(..) | LengthString | GlobalObject | GlobalLexicalEnv
+        | ObjectLit(..)
         | EnvParent | FnIsCtor | ObjEmulatesUndef => {}
     }
     fx

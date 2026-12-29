@@ -12,6 +12,7 @@
  */
 
 #include "runtime/NightOps.h"
+#include "runtime/NightRegionShape.h"  // Night_bindingEntryLexical
 #include "runtime/NightObjectWord.h"
 #include "runtime/NightOpsInterp.h"
 #include "vm/Opcodes.h"
@@ -104,33 +105,55 @@ uint32_t NightResolveGlobalSlot(JSContext* cx, JS::PropertyKey id) {
   return 1u | (isDynamic << 1) | (writable << 2) | (idx << 3);
 }
 
+// Find the data slot of global binding `id`: in the global lexical environment
+// for a top-level `let`, `const` or `class`, which shadows the global object's
+// properties, else on the global object. Returns the object that holds it, or
+// null for an uninitialized lexical binding, an accessor and an undeclared name.
+// Once a lexical binding is initialized, it can't be removed or uninitialized.
+static NativeObject* GlobalBindingHolder(
+    GlobalObject* global, JS::PropertyKey id,
+    mozilla::Maybe<PropertyInfo>* prop) {
+  NativeObject* lexical = &global->lexicalEnvironment();
+  *prop = lexical->lookupPure(id);
+  if (prop->isSome()) {
+    return lexical->getSlot((*prop)->slot()).isMagic() ? nullptr : lexical;
+  }
+  *prop = global->lookupPure(id);
+  if (prop->isNothing() || !(*prop)->isDataProperty() || !(*prop)->hasSlot()) {
+    return nullptr;
+  }
+  return global;
+}
+
 // The guarded variant for syntactically-collected (no-TI) bindings: `id` is an
-// arbitrary `GetGName` operand, so failure is normal. Cacheable iff the name is
-// an own plain data slot of the global OBJECT and is not shadowed by a global
-// LEXICAL binding (`GetNameOperation` consults the lexical environment first;
-// for the single analyzed script all lexicals are instantiated before any
-// bytecode read runs, so shadowing is decided once, here). `*shapeOut` gets the
-// global's shape word: the inline read guards it, so any later reshape
-// (delete / redefine-as-accessor / property add) misses and re-resolves. TDZ,
-// typeof-of-undeclared, and everything unresolved stay on the generic path.
+// arbitrary `GetGName` operand, so failure is normal. `*shapeOut` gets the
+// global's shape word: the inline read guards it, so any later reshape of the
+// global (delete / redefine-as-accessor / property add) misses and re-resolves.
+// A lexical binding added later is reported by the engine
+// (`night_runtime_global_lexical_shadow_added`). TDZ, typeof-of-undeclared, and
+// everything unresolved stay on the generic path.
 uint32_t NightResolveGlobalSlotGuarded(JSContext* cx, JS::PropertyKey id,
                                        uint32_t* shapeOut) {
   *shapeOut = 0;
   GlobalObject* global = cx->global();
-  if (global->lexicalEnvironment().lookupPure(id).isSome()) {
-    return 0;
-  }
-  mozilla::Maybe<PropertyInfo> prop = global->lookupPure(id);
-  if (prop.isNothing() || !prop->isDataProperty() || !prop->hasSlot()) {
+  mozilla::Maybe<PropertyInfo> prop;
+  NativeObject* holder = GlobalBindingHolder(global, id, &prop);
+  if (!holder) {
     return 0;
   }
   uint32_t slot = prop->slot();
-  uint32_t nfixed = global->numFixedSlots();
+  uint32_t nfixed = holder->numFixedSlots();
   uint32_t isDynamic = (slot >= nfixed) ? 1u : 0u;
   uint32_t idx = isDynamic ? (slot - nfixed) : slot;
   uint32_t writable = prop->writable() ? 1u : 0u;
+  uint32_t lexical = holder != global ? Night_bindingEntryLexical : 0;
   *shapeOut = uint32_t(reinterpret_cast<uintptr_t>(global->shape()));
-  return 1u | (isDynamic << 1) | (writable << 2) | (idx << 3);
+  return 1u | (isDynamic << 1) | (writable << 2) | (idx << 3) | lexical;
+}
+
+uint32_t NightGlobalLexicalEnv(JSContext* cx) {
+  return uint32_t(
+      reinterpret_cast<uintptr_t>(&cx->global()->lexicalEnvironment()));
 }
 
 // Unary `-x` slow path: NegOperation (ToNumeric + negate), exactly CASE(Neg).
@@ -222,16 +245,17 @@ size_t* NightEmulatesUndefinedFuseWord(JSContext* cx) {
 // values only move under a compacting major GC, which zeroes the cache region).
 bool NightTryBindingValue(JSContext* cx, JS::PropertyKey id, uint64_t* valOut,
                           bool* nurseryOut) {
-  JSObject* compiled = NightData(cx).global;
-  if (!compiled) {
+  JSObject* global = NightData(cx).global;
+  if (!global) {
     return false;
   }
-  GlobalObject* global = &compiled->as<GlobalObject>();
-  mozilla::Maybe<PropertyInfo> prop = global->lookupPure(id);
-  if (prop.isNothing() || !prop->isDataProperty() || !prop->hasSlot()) {
+  mozilla::Maybe<PropertyInfo> prop;
+  NativeObject* holder =
+      GlobalBindingHolder(&global->as<GlobalObject>(), id, &prop);
+  if (!holder) {
     return false;
   }
-  const Value& v = global->getSlot(prop->slot());
+  const Value& v = holder->getSlot(prop->slot());
   if (v.isGCThing() && gc::IsInsideNursery(v.toGCThing())) {
     // A caller that can re-write the cell when the nursery moves the
     // value takes the bits and the flag; every other caller is refused.

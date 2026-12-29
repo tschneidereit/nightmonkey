@@ -1774,7 +1774,7 @@ pub fn sink_to_exits(f: &mut Func) -> usize {
         for i in f.blocks[b].insts.clone() {
             let d = f.insts[i].clone();
             let sinkable = match d.op {
-                Opcode::GlobalObject => true,
+                Opcode::GlobalObject | Opcode::GlobalLexicalEnv => true,
                 Opcode::Box => d
                     .args
                     .iter()
@@ -1828,6 +1828,7 @@ fn gvn_op(op: &Opcode) -> bool {
         op,
         Opcode::EnvCurrent
             | Opcode::GlobalObject
+            | Opcode::GlobalLexicalEnv
             | Opcode::EnvCallee(_)
             | Opcode::EnvParent
             | Opcode::EnvLoad(_)

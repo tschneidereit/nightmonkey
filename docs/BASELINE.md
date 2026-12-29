@@ -176,6 +176,11 @@ interpreter's inline int32 case.
   the megamorphic table). A miss calls `night_runtime_get_prop_ic_miss`,
   which does the generic get and fills the site's ways. The cache is
   runtime state, but only as a memo of the generic lookup.
+- **`GetGName`** reads the binding's value cell (MIR.md §3) while its fuse is
+  armed. The helper does the generic read otherwise, and arms the cell if it
+  can.
+- **`SetProp`** is a helper call. `night_runtime_set_property` tries the
+  caches that all stores share before the engine's generic store.
 - **`SetElem`** is a helper call. `night_runtime_set_element` has an arm
   for an in-bounds overwrite of a non-hole, non-frozen dense element.
   Inlining it would need the GC barriers in Wasm, which is not worth it

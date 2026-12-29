@@ -772,7 +772,8 @@ impl<'a> Verifier<'a> {
                 | Opcode::ConstBool(_)
                 | Opcode::ConstObj(_)
                 | Opcode::ConstStr(_)
-                | Opcode::GlobalObject => true,
+                | Opcode::GlobalObject
+                | Opcode::GlobalLexicalEnv => true,
                 Opcode::StampFresh(_) => fresh.contains(&f.insts[i].args[0]),
                 _ => false,
             });

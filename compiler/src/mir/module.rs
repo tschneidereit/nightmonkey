@@ -70,6 +70,10 @@ pub struct BindingDef {
     pub claim: Type,
     /// The runtime's binding row (its syntactic global id, `syn_gnames`).
     pub slot: u32,
+    /// Whether the binding is expected in the global lexical environment (a
+    /// top-level `let`, `const` or `class`) instead of on the global object. A
+    /// check fails if it isn't there.
+    pub lexical: bool,
     /// The script whose function the analysis predicts the binding holds
     /// (`gname_fns`): `check.binding.fn` tests that it does, and a read
     /// under that check is the function, typed.

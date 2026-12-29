@@ -152,6 +152,11 @@ impl Maps {
                 atom: self.atom(atom),
                 script,
             },
+            PathLoad { cell, root, names } => PathLoad {
+                cell,
+                root,
+                names: names.map(|n| n.map(|a| self.atom(a))),
+            },
             JsRt(r) => JsRt(r.map_atoms(|a| self.atom(a))),
             Restamp(i) => Restamp(self.restamp_base + i),
             ConstObj(_) | GuardSingleton(_) | CallNative(_) => {

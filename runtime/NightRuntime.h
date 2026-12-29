@@ -447,6 +447,13 @@ uint32_t night_runtime_new_this_init(JSContext* cx, uint32_t top,
 NIGHT_RUNTIME_EXPORT(night_runtime_method_arm)
 int32_t night_runtime_method_arm(uint64_t recvBits, uint32_t cellAddr,
                                  uint32_t atomId, uint32_t scriptAddr);
+// `path.load`'s miss: arm the path cell at `cellAddr`, for the path from the
+// global in binding row `root` through the names `atom0` to `atom3` (UINT32_MAX
+// if unused). 1 = armed; 0 = not. A leaf.
+NIGHT_RUNTIME_EXPORT(night_runtime_path_arm)
+int32_t night_runtime_path_arm(uint32_t cellAddr, uint32_t root,
+                               uint32_t atom0, uint32_t atom1, uint32_t atom2,
+                               uint32_t atom3);
 NIGHT_RUNTIME_EXPORT(night_runtime_set_prop_pure)
 uint32_t night_runtime_set_prop_pure(JSContext* cx, uint32_t top,
                                      uint64_t recv, uint32_t atomId,

@@ -551,6 +551,10 @@ const DATA_GETS: bool = true;
 /// it proves (`fuse_test`).
 const NARROW_TESTS: bool = true;
 
+/// Paths of properties from a global (`A.b.c`) read through a cell
+/// (`path.load`).
+const PATH_CELLS: bool = true;
+
 /// A global the analysis predicts holds one function (`gname_fns`) is
 /// read as that function behind its value fuse's predicted state
 /// (`check.binding.fn`).
@@ -1167,6 +1171,9 @@ struct Run<'s, 'a> {
     /// Values read from a global by name, and the Math functions read off
     /// `Math` (`math_call`).
     gname_vals: BTreeMap<mir::Value, mir::entity::AtomId>,
+    /// Values read by a path of data properties from a global: its binding row
+    /// and the names.
+    path_vals: BTreeMap<mir::Value, (u32, Vec<mir::entity::AtomId>)>,
     math_fns: BTreeMap<mir::Value, MathFn>,
     /// The element op being built is at an `elem_poly_sites` site.
     ta_poly_site: bool,
@@ -1245,6 +1252,7 @@ impl<'s, 'a> Run<'s, 'a> {
             next_pc: None,
             likely_targets: vec![],
             gname_vals: BTreeMap::new(),
+            path_vals: BTreeMap::new(),
             math_fns: BTreeMap::new(),
             ta_poly_site: false,
             store_mask: None,
@@ -1431,6 +1439,7 @@ impl<'s, 'a> Run<'s, 'a> {
             name,
             claim: MType::VAL_TOP,
             slot,
+            lexical: self.s.ctx.lexical_gnames.contains(&slot),
             pred,
         })
     }
@@ -3264,6 +3273,114 @@ impl<'s, 'a> Run<'s, 'a> {
             })
     }
 
+    /// The value class of the property read at `pc`, whose result is on top
+    /// of the stack, hinted.
+    fn hint_class(&mut self, pc: Pc) {
+        if let Some(&(lo, hi)) = self.s.ctx.facts.field_cls_sites.get(&self.site(pc)) {
+            if lo == hi {
+                let v = self.top().v;
+                self.val_cls.insert(v, lo.get());
+            }
+        }
+    }
+
+    /// The path cell of the read at `pc`, the last one of the path `names`. None
+    /// if the read isn't of a path from a global (`path_sites_in`), has a
+    /// predicted layout, or if some name may be an accessor's.
+    fn path_cell(&mut self, pc: Pc, names: &[mir::entity::AtomId]) -> Option<u32> {
+        let cell = *self.s.ctx.path_sites_in.get(&self.site(pc))?;
+        let ok = PATH_CELLS
+            && names.len() <= mir::ops::PATH_NAMES_MAX
+            && names.iter().all(|&a| self.data_get_ok(a))
+            && self.typed_site(pc, *names.last()?).is_none();
+        ok.then_some(cell)
+    }
+
+    /// Reads the path `names` from the binding in row `root` through `cell`
+    /// (`path.load`). Goes on with the miss, whose value must be passed to the
+    /// returned block, the start of what follows.
+    fn path_load(&mut self, cell: u32, root: u32, names: &[mir::entity::AtomId]) -> (mir::Block, mir::Value) {
+        let mut path = [None; mir::ops::PATH_NAMES_MAX];
+        for (p, &a) in path.iter_mut().zip(names) {
+            *p = Some(a);
+        }
+        let (miss, join) = (self.new_block(), self.new_block());
+        let result = self.f.add_param(join, MType::VAL_TOP);
+        self.term(
+            Opcode::PathLoad { cell, root, names: path },
+            vec![],
+            vec![
+                Edge {
+                    block: join,
+                    args: vec![EdgeArg::Out(0)],
+                },
+                Self::goto(miss),
+            ],
+        );
+        self.at(miss);
+        (join, result)
+    }
+
+    /// After both arms of a `path_load`: pushes the value of the read at `pc`.
+    fn push_path(&mut self, pc: Pc, root: u32, names: Vec<mir::entity::AtomId>, join: mir::Block, value: mir::Value) {
+        self.at(join);
+        self.exit_blk = None;
+        self.throw_blk = None;
+        self.push(value, Ty::Val(TagSet::ALL));
+        self.hint_class(pc);
+        let next = pc + JSOp::GetProp.len();
+        self.next_pc = Some(next);
+        let claim = self.s.ctx.facts.field_sites.get(&self.site(pc)).copied();
+        self.guard_result(claim.unwrap_or_default(), next, false);
+        self.path_vals.insert(self.top().v, (root, names));
+    }
+
+    /// At `ops[0]`, a `GetGName`: if the `GetProp`s after it read a path with a
+    /// cell, builds them all as one read. Returns how many `GetProp`s it built.
+    fn gname_path(&mut self, ops: &[Op]) -> R<usize> {
+        let index = self.s.imms(ops[0].pc).next_uint32().unwrap();
+        let Some(&root) = self.s.syn_bids.get(&index).filter(|_| TYPED_GNAMES && !self.s.fused.contains_key(&index)) else {
+            return Ok(0);
+        };
+        let gets: Vec<Pc> = ops[1..]
+            .iter()
+            .take(mir::ops::PATH_NAMES_MAX)
+            .take_while(|o| o.op == JSOp::GetProp && !self.s.leaders.contains(&o.pc))
+            .map(|o| o.pc)
+            .collect();
+        let Some(&last) = gets.last() else { return Ok(0) };
+        let names = gets
+            .iter()
+            .map(|&pc| self.atom(self.s.imms(pc).next_uint32().unwrap()))
+            .collect::<R<Vec<_>>>()?;
+        let Some(cell) = self.path_cell(last, &names) else { return Ok(0) };
+        let (join, value) = self.path_load(cell, root, &names);
+        self.op(JSOp::GetGName)?;
+        for (&pc, &a) in gets.iter().zip(&names) {
+            self.pc = pc;
+            self.f.cur_pc = pc.get() + 1;
+            self.pre = self.st.clone();
+            self.renames.clear();
+            self.exit_blk = None;
+            self.throw_blk = None;
+            let x = self.pop();
+            let x = self.boxed(x);
+            let v = self.data_get(a, x);
+            self.push(v, Ty::Val(TagSet::ALL));
+        }
+        let v = self.pop().v;
+        self.term(
+            Opcode::Jump,
+            vec![],
+            vec![Edge {
+                block: join,
+                args: vec![EdgeArg::Value(v)],
+            }],
+        );
+        self.push_path(last, root, names, join, value);
+        Ok(gets.len())
+    }
+
     /// `x.a` as a data read (`getprop.data`, MIR-MEMORY.md §9): ok with
     /// the value; a lookup that would run code or throw exits here, before
     /// the op, for baseline to do it.
@@ -5088,21 +5205,25 @@ impl<'s, 'a> Run<'s, 'a> {
                 self.renames.clear();
                 self.exit_blk = None;
                 self.throw_blk = None;
-                self.op(op)?;
+                let built = if op == JSOp::GetGName { self.gname_path(&ops[i..])? } else { 0 };
+                i += built;
+                if built == 0 {
+                    self.op(op)?;
+                }
+                if self.live && built == 0 && op == JSOp::GetGName {
+                    let root = self.s.imms(pc).next_uint32().and_then(|n| self.s.syn_bids.get(&n).copied());
+                    if let Some(root) = root {
+                        self.path_vals.insert(self.top().v, (root, vec![]));
+                    }
+                }
                 if self.live {
                     self.local_restamp(pc);
                     if op == JSOp::FunctionThis {
                         let v = self.top().v;
                         self.this_vals.insert(v);
                     }
-                    // A property read's value class, hinted.
                     if matches!(op, JSOp::GetProp | JSOp::GetElem) {
-                        if let Some(&(lo, hi)) = self.s.ctx.facts.field_cls_sites.get(&self.site(pc)) {
-                            if lo == hi {
-                                let v = self.top().v;
-                                self.val_cls.insert(v, lo.get());
-                            }
-                        }
+                        self.hint_class(pc);
                     }
                 }
             }
@@ -6305,18 +6426,21 @@ impl<'s, 'a> Run<'s, 'a> {
                 let index = p.next_uint32().unwrap();
                 let a = self.atom(index)?;
                 if let Some(&slot) = self.s.syn_bids.get(&index).filter(|_| TYPED_GNAMES) {
-                    // The target of an assignment to a syntactic global:
-                    // while the binding is the global's writable data
-                    // property (the check the store makes, which then
-                    // folds into this one), the global object; else exit
-                    // here.
+                    // The target of an assignment to a syntactic global is
+                    // the object that holds it, if the binding is writable
+                    // (the check the store makes, which then folds into this
+                    // one). If it isn't, exit here.
                     let b = self.binding(a, slot);
                     self.guard(
                         Opcode::CheckBinding(b, BindingCheck::Write),
                         vec![],
                         MType::Fact(mir::types::FactKind::Binding(b)),
                     );
-                    let r = self.inst(Opcode::GlobalObject, vec![], Some(MType::val(TagSet::OBJECT)));
+                    let holder = match self.mm.bindings[b].lexical {
+                        true => Opcode::GlobalLexicalEnv,
+                        false => Opcode::GlobalObject,
+                    };
+                    let r = self.inst(holder, vec![], Some(MType::val(TagSet::OBJECT)));
                     self.push(r, Ty::Val(TagSet::OBJECT));
                     return Ok(());
                 }
@@ -6593,7 +6717,31 @@ impl<'s, 'a> Run<'s, 'a> {
             GetProp => {
                 let a = self.atom(p.next_uint32().unwrap())?;
                 let recv = self.pop();
+                let path = self.path_vals.get(&recv.v).cloned().map(|(root, mut names)| {
+                    names.push(a);
+                    (root, names)
+                });
+                if let Some((root, names)) = &path {
+                    if let Some(cell) = self.path_cell(pc, names) {
+                        let (join, value) = self.path_load(cell, *root, names);
+                        let x = self.boxed(recv);
+                        let v = self.data_get(a, x);
+                        self.term(
+                            Opcode::Jump,
+                            vec![],
+                            vec![Edge {
+                                block: join,
+                                args: vec![EdgeArg::Value(v)],
+                            }],
+                        );
+                        self.push_path(pc, *root, names.clone(), join, value);
+                        return Ok(());
+                    }
+                }
                 self.get_prop_op(pc, pc + op.len(), a, recv)?;
+                if let Some(path) = path.filter(|_| self.live && self.data_get_ok(a)) {
+                    self.path_vals.insert(self.top().v, path);
+                }
             }
             SetProp | StrictSetProp => {
                 let a = self.atom(p.next_uint32().unwrap())?;

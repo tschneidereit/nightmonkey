@@ -634,10 +634,10 @@ fn collect_fused_gnames(
     out
 }
 
-/// No-TI (global-slot guarded): every unique `GetGName` operand name across
-/// the
-/// compiled scripts, in first-appearance order -- the binding-id table for the
-/// shape-guarded inline gname read. (Global writes keep the generic helper.)
+/// No-TI (global-slot guarded): every global name that a compiled script reads
+/// or writes by a `GetGName`, `SetGName` or `StrictSetGName`, in
+/// first-appearance order -- the binding-id table for the shape-guarded inline
+/// accesses.
 fn collect_syntactic_gnames(source: &Source, names: &mut Names) -> Vec<NameId> {
     use crate::bytecode::OpcodeVisitor;
     struct Scan<'a> {
@@ -647,8 +647,8 @@ fn collect_syntactic_gnames(source: &Source, names: &mut Names) -> Vec<NameId> {
         seen: &'a mut HashSet<NameId>,
         names: &'a mut Names,
     }
-    impl OpcodeVisitor for Scan<'_> {
-        fn get_g_name(&mut self, name_index: u32) {
+    impl Scan<'_> {
+        fn add(&mut self, name_index: u32) {
             let Some(&gc) = self.script.gcthings.get(name_index as usize) else {
                 return;
             };
@@ -659,6 +659,17 @@ fn collect_syntactic_gnames(source: &Source, names: &mut Names) -> Vec<NameId> {
             if self.seen.insert(id) {
                 self.out.push(id);
             }
+        }
+    }
+    impl OpcodeVisitor for Scan<'_> {
+        fn get_g_name(&mut self, name_index: u32) {
+            self.add(name_index);
+        }
+        fn set_g_name(&mut self, name_index: u32) {
+            self.add(name_index);
+        }
+        fn strict_set_g_name(&mut self, name_index: u32) {
+            self.add(name_index);
         }
     }
     let mut out = Vec::new();
@@ -676,6 +687,125 @@ fn collect_syntactic_gnames(source: &Source, names: &mut Names) -> Vec<NameId> {
         });
     }
     out
+}
+
+/// The rows of `syn_gnames` whose name some script declares with a top-level
+/// `let`, `const` or `class`. Each such declaration has an `InitGLexical`.
+fn collect_lexical_gnames(source: &Source, syn_gnames: &HashMap<NameId, u32>, names: &Names) -> HashSet<u32> {
+    use crate::bytecode::OpcodeVisitor;
+    struct Scan<'a> {
+        source: &'a Source,
+        script: &'a crate::bytecode::Script,
+        syn_gnames: &'a HashMap<NameId, u32>,
+        names: &'a Names,
+        out: &'a mut HashSet<u32>,
+    }
+    impl OpcodeVisitor for Scan<'_> {
+        fn init_g_lexical(&mut self, name_index: u32) {
+            let Some(&gc) = self.script.gcthings.get(name_index as usize) else {
+                return;
+            };
+            if let SourceObject::String(s) = self.source.object(gc) {
+                let id = self.names.lookup(s.chars());
+                self.out.extend(id.and_then(|n| self.syn_gnames.get(&n)));
+            }
+        }
+    }
+    let mut out = HashSet::default();
+    for (_, obj) in source.objects() {
+        if let SourceObject::Script(script) = obj {
+            let out = &mut out;
+            script.parser().visit(Scan { source, script, syn_gnames, names, out });
+        }
+    }
+    out
+}
+
+/// The reads of a path of one to `PATH_NAMES_MAX` properties from a global
+/// (`A.b.c`): the index of each one's path cell, by the site of its last
+/// `GetProp`, the number of cells, and the globals. Reads of one path share a
+/// cell. Not from `Math`, whose functions calls recognize by the read.
+fn collect_paths(source: &Source) -> (HashMap<Site, u32>, u32, HashSet<&JsString>) {
+    use crate::bytecode::{JSOp, OpcodeVisitor};
+    use crate::ids::Pc;
+    struct Scan<'s, 'a> {
+        source: &'s Source,
+        sid: ScriptId,
+        script: &'s crate::bytecode::Script,
+        cells: &'a mut HashMap<Vec<&'s JsString>, u32>,
+        sites: &'a mut HashMap<Site, u32>,
+        pc: Pc,
+        /// The global and the properties read so far, if the value of the last
+        /// one is on top of the stack.
+        path: Vec<&'s JsString>,
+        /// Whether `path` has no cell yet. It needs one if the next op doesn't
+        /// extend it.
+        pending: bool,
+    }
+    impl<'s> Scan<'s, '_> {
+        fn name(&self, index: u32) -> Option<&'s JsString> {
+            match self.source.object(*self.script.gcthings.get(index as usize)?) {
+                SourceObject::String(s) => Some(s),
+                _ => None,
+            }
+        }
+        fn flush(&mut self) {
+            if std::mem::take(&mut self.pending) {
+                let n = u32::try_from(self.cells.len()).unwrap();
+                let i = *self.cells.entry(self.path.clone()).or_insert(n);
+                self.sites.insert(Site::new(self.sid, self.pc), i);
+            }
+        }
+    }
+    impl OpcodeVisitor for Scan<'_, '_> {
+        fn before_op(&mut self, pc: Pc, op: JSOp, _nuses: usize, _ndefs: usize) {
+            if op != JSOp::GetProp {
+                self.flush();
+                if op != JSOp::Dup {
+                    self.path.clear();
+                }
+            }
+            self.pc = pc;
+        }
+        fn get_g_name(&mut self, name_index: u32) {
+            let name = self.name(name_index);
+            self.path.extend(name.filter(|n| !n.chars().iter().copied().eq("Math".encode_utf16())));
+        }
+        fn get_prop(&mut self, name_index: u32) {
+            if self.path.is_empty() {
+                return;
+            }
+            match self.name(name_index) {
+                Some(n) if self.path.len() <= crate::mir::ops::PATH_NAMES_MAX => {
+                    self.path.push(n);
+                    self.pending = true;
+                }
+                _ => {
+                    self.path.clear();
+                    self.pending = false;
+                }
+            }
+        }
+    }
+    let (mut cells, mut sites) = (HashMap::default(), HashMap::default());
+    for (id, obj) in source.objects() {
+        let SourceObject::Script(script) = obj else {
+            continue;
+        };
+        let mut scan = script.parser().visit(Scan {
+            source,
+            sid: ScriptId::new(id.id()),
+            script,
+            cells: &mut cells,
+            sites: &mut sites,
+            pc: Pc::new(0),
+            path: vec![],
+            pending: false,
+        });
+        scan.flush();
+    }
+    let n = u32::try_from(cells.len()).unwrap();
+    (sites, n, cells.keys().map(|path| path[0]).collect())
 }
 
 /// The in-module pieces every Helpers needs regardless of environment.
@@ -945,6 +1075,7 @@ pub fn resolve_helpers(
         new_this: resolve(m, "night_runtime_new_this")?,
         new_this_init: resolve(m, "night_runtime_new_this_init")?,
         method_arm: resolve(m, "night_runtime_method_arm")?,
+        path_arm: resolve(m, "night_runtime_path_arm")?,
     })
 }
 
@@ -954,6 +1085,11 @@ pub fn resolve_helpers(
 pub struct EnvLayout {
     pub syn_gname_names: Vec<NameId>,
     pub syn_gnames: HashMap<NameId, u32>,
+    /// The binding rows expected in the global lexical environment
+    /// (`collect_lexical_gnames`).
+    pub lexical_gnames: HashSet<u32>,
+    /// The rows of `syn_gnames` that a path cell's path starts from.
+    pub path_roots: HashSet<u32>,
     /// Per binding row, the script of the function the analysis predicts
     /// it holds (`gname_fns`) and that script's address: the runtime arms
     /// the binding's value fuse to its predicted state (3) only while the
@@ -964,6 +1100,9 @@ pub struct EnvLayout {
     pub method_sites_tx: HashMap<Site, translate::MethodSiteIn>,
     pub method_cells_base: u32,
     pub method_cells_len: u32,
+    /// The path cells, which follow the method cells in their region
+    /// (`collect_paths`).
+    pub path_sites_tx: HashMap<Site, u32>,
     pub closed_layouts_tx: HashSet<u32>,
     /// The analysis output, carried whole: every table the translator reads
     /// unchanged lives here rather than as a renamed copy below.
@@ -1079,6 +1218,12 @@ pub fn layout_env(
         .iter()
         .enumerate()
         .map(|(i, &n)| (n, u32::try_from(i).unwrap()))
+        .collect();
+    let lexical_gnames = collect_lexical_gnames(source, &syn_gnames, &names);
+    let (path_sites, path_cells, roots) = collect_paths(source);
+    let path_roots = roots
+        .into_iter()
+        .filter_map(|n| syn_gnames.get(&names.lookup(n.chars())?).copied())
         .collect();
     // The live global's own property names join the string table here, ahead
     // of the analysis: their ids (and so the table's numbering) are fixed
@@ -1573,7 +1718,13 @@ pub fn layout_env(
         .iter()
         .filter_map(|k| ctor_layout_id.get(k).copied())
         .collect();
-    let method_cells_len = shape::METHOD_CELL_BYTES * u32::try_from(method_cell_of.len()).unwrap();
+    // Path cells follow in the same region.
+    let path_cells_base = method_cells_base + shape::METHOD_CELL_BYTES * u32::try_from(method_cell_of.len()).unwrap();
+    let path_sites_tx = path_sites
+        .into_iter()
+        .map(|(site, i)| (site, path_cells_base + shape::PATH_CELL_BYTES * i))
+        .collect();
+    let method_cells_len = path_cells_base + shape::PATH_CELL_BYTES * path_cells - method_cells_base;
     if opts.diagnostics.stats {
         crate::diag_line!(
             "night: {} predicted-method site(s), {} cell(s)",
@@ -1602,10 +1753,13 @@ pub fn layout_env(
     Ok(EnvLayout {
         syn_gname_names,
         syn_gnames,
+        lexical_gnames,
+        path_roots,
         binding_preds,
         method_sites_tx,
         method_cells_base,
         method_cells_len,
+        path_sites_tx,
         closed_layouts_tx,
         facts,
         likely_class_layouts,
@@ -1810,6 +1964,8 @@ pub fn translate_all(
         source,
         opts,
         syn_gnames: &env.syn_gnames,
+        lexical_gnames: &env.lexical_gnames,
+        path_roots: &env.path_roots,
         binding_preds: &env.binding_preds,
         facts: &env.facts,
         this_layouts_in: &env.this_layouts_tx,
@@ -1824,6 +1980,7 @@ pub fn translate_all(
         lit_nslots_in: &env.lit_nslots_tx,
         prop_sites_in: &env.prop_sites_tx,
         method_sites_in: &env.method_sites_tx,
+        path_sites_in: &env.path_sites_tx,
         closed_layouts_in: &env.closed_layouts_tx,
         layout_field_types_in: &env.layout_field_types_tx,
         fused_gnames: &env.fused_gnames_tx,

@@ -569,6 +569,32 @@ uint32_t HeapKindOf(JSObject* obj) {
   return 0;
 }
 
+// Add the initialized `let`, `const` and `class` bindings of `global`'s scripts to
+// `props`, instead of the properties of the global that they shadow.
+void AddGlobalLexicalBindings(
+    GlobalObject* global, std::vector<std::pair<JSAtom*, JS::Value>>* props) {
+  NativeObject& lexical = global->lexicalEnvironment();
+  std::vector<std::pair<JSAtom*, JS::Value>> bindings;
+  std::set<JSAtom*> names;
+  for (ShapePropertyIter<NoGC> iter(lexical.shape()); !iter.done(); iter++) {
+    if (!iter->isDataProperty() || !iter->key().isAtom()) {
+      continue;
+    }
+    JSAtom* name = iter->key().toAtom();
+    names.insert(name);
+    const JS::Value& v = lexical.getSlot(iter->slot());
+    if (!v.isMagic()) {
+      bindings.emplace_back(name, v);
+    }
+  }
+  props->erase(
+      std::remove_if(props->begin(), props->end(),
+                     [&](const auto& p) { return names.count(p.first) != 0; }),
+      props->end());
+  // The iteration is most-recent-first.
+  props->insert(props->end(), bindings.rbegin(), bindings.rend());
+}
+
 }  // namespace
 
 void js::night::NightReleaseSelfHostedRoots() {
@@ -646,7 +672,8 @@ bool js::NightSnapshotCaptureHeap(JSContext* cx) {
   std::vector<JSObject*> worklist;
 
   // The global is not itself Plain-classed, but it is a property bag like
-  // one: its own properties are the `Global(name)` bindings.
+  // one: its own properties are the `Global(name)` bindings. Its entry also has
+  // the initialized bindings of the global lexical environment.
   auto kindOf = [&](JSObject* obj) {
     return obj == global ? kHeapKindPlain : HeapKindOf(obj);
   };
@@ -730,6 +757,10 @@ bool js::NightSnapshotCaptureHeap(JSContext* cx) {
       // ShapePropertyIter runs most-recent-first; the reader wants
       // definition order (it is also the slot order for shared shapes).
       std::reverse(entry.props.begin(), entry.props.end());
+      if (obj == global) {
+        slotsExact = false;
+        AddGlobalLexicalBindings(global, &entry.props);
+      }
       if (slotsExact) {
         std::reverse(propSlots.begin(), propSlots.end());
         for (size_t i = 0; i < propSlots.length(); i++) {

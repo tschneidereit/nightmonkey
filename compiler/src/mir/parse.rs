@@ -850,13 +850,14 @@ impl Parser {
                     } else {
                         0
                     };
+                    let lexical = self.eat_word("lexical");
                     let pred = if self.eat_word("pred") {
                         self.expect_punct("=")?;
                         Some(self.script()?)
                     } else {
                         None
                     };
-                    self.m.bindings.push(BindingDef { name, claim, slot, pred });
+                    self.m.bindings.push(BindingDef { name, claim, slot, lexical, pred });
                 }
                 "native" => {
                     self.decl_id("N", "native", self.m.natives.len())?;
@@ -1348,6 +1349,22 @@ impl Parser {
                 let script = self.script()?;
                 MethodLoad { cell, atom, script }
             }
+            PathLoad { .. } => {
+                let cell = self.int()?;
+                self.expect_punct(",")?;
+                let root = self.int()?;
+                self.expect_punct(",")?;
+                self.expect_punct("[")?;
+                let mut names = [None; PATH_NAMES_MAX];
+                for n in &mut names {
+                    if self.at_punct("]") {
+                        break;
+                    }
+                    *n = Some(self.atom()?);
+                }
+                self.expect_punct("]")?;
+                PathLoad { cell, root, names }
+            }
             CheckFuse(_) => CheckFuse(FuseId::from_u32(self.prefixed("F", "a fuse")?)),
             CheckBinding(_, w) => CheckBinding(BindingId::from_u32(self.prefixed("G", "a binding")?), w),
             LoadGName(_) => LoadGName(BindingId::from_u32(self.prefixed("G", "a binding")?)),
@@ -1620,6 +1637,11 @@ fn template(mn: &str) -> Option<Opcode> {
             atom: AtomId::from_u32(0),
             script: ScriptId::new(0),
         },
+        PathLoad {
+            cell: 0,
+            root: 0,
+            names: [None; PATH_NAMES_MAX],
+        },
         F64ToIntExact,
         IntToI32,
         GuardRange(IRange::I32),
@@ -1784,6 +1806,7 @@ fn template(mn: &str) -> Option<Opcode> {
         LoadGName(BindingId::from_u32(0)),
         StoreGName(BindingId::from_u32(0)),
         GlobalObject,
+        GlobalLexicalEnv,
         EnvCurrent,
         EnvParent,
         EnvLoad(EnvSlot::new(0)),

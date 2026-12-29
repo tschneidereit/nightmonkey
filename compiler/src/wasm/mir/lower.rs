@@ -57,7 +57,7 @@ use crate::mir::ops::{
     NumRepr, Opcode, UnboxKind,
 };
 use crate::mir::types::{FactKind, Machine, ObjKind, TagSet, Type as MType};
-use crate::region_shape::BINDING_FUSE_PREDICTED;
+use crate::region_shape::{self, BINDING_FUSE_PREDICTED};
 use crate::opsem::{
     Prims, PRIM_BIGINT, PRIM_BOOLEAN, PRIM_DOUBLE, PRIM_INT32, PRIM_NULL, PRIM_STRING, PRIM_SYMBOL,
     PRIM_UNDEFINED,
@@ -608,6 +608,11 @@ struct Lower<'a> {
     /// The syntactic global binding (`TranslateCtx::syn_gnames`) each
     /// global name read names, for its inline arms.
     gname_bids: BTreeMap<mir::entity::AtomId, u32>,
+    /// The bindings expected in the global lexical environment
+    /// (`TranslateCtx::lexical_gnames`).
+    lexical_gnames: &'a rustc_hash::FxHashSet<u32>,
+    /// The binding rows that path cells depend on (`TranslateCtx::path_roots`).
+    path_roots: &'a rustc_hash::FxHashSet<u32>,
     /// Each global name with a fused literal (`fused_gnames`), which an
     /// inline write must keep.
     gname_fused: BTreeMap<mir::entity::AtomId, crate::wasm::translate::FusedGname>,
@@ -730,6 +735,8 @@ pub fn lower<'a>(
     layout: FrameLayout,
     o: LowerOpts,
     gname_bids: BTreeMap<mir::entity::AtomId, u32>,
+    lexical_gnames: &'a rustc_hash::FxHashSet<u32>,
+    path_roots: &'a rustc_hash::FxHashSet<u32>,
     gname_fused: BTreeMap<mir::entity::AtomId, crate::wasm::translate::FusedGname>,
     add_preds: BTreeMap<mir::entity::AtomId, Vec<(u32, u32)>>,
 ) -> R<Lowered> {
@@ -836,6 +843,8 @@ pub fn lower<'a>(
         mapped_formals: o.mapped_formals,
         inline_layouts: o.inline_layouts.clone(),
         gname_bids,
+        lexical_gnames,
+        path_roots,
         gname_fused,
         add_preds,
     };
@@ -2769,7 +2778,8 @@ impl<'a> Lower<'a> {
                     | Opcode::GuardUnbox(..) | Opcode::GuardTags(..) | Opcode::GuardKind(..)
                     | Opcode::GuardLayout { .. } | Opcode::GuardCtor { .. }
                     | Opcode::GuardSingleton(..) | Opcode::GuardScript(..)
-                    | Opcode::MethodLoad { .. } | Opcode::F64ToIntExact | Opcode::IntToI32
+                    | Opcode::MethodLoad { .. } | Opcode::PathLoad { .. }
+                    | Opcode::F64ToIntExact | Opcode::IntToI32
                     | Opcode::GuardRange(..) | Opcode::CheckFuse(..) | Opcode::CheckBinding(..)
                     | Opcode::CheckNative(..) | Opcode::AccessorProbe(..) | Opcode::Jump
                     | Opcode::Br | Opcode::Switch(..) | Opcode::SwitchStr(..) | Opcode::Return
@@ -2797,7 +2807,8 @@ impl<'a> Lower<'a> {
                     | Opcode::StoreElem(..) | Opcode::LoadTa | Opcode::StoreTa
                     | Opcode::LengthArray | Opcode::LengthString | Opcode::LengthTa
                     | Opcode::ElementsPtr | Opcode::StrCharCodeAt | Opcode::LoadGName(..)
-                    | Opcode::StoreGName(..) | Opcode::GlobalObject | Opcode::EnvCurrent
+                    | Opcode::StoreGName(..) | Opcode::GlobalObject | Opcode::GlobalLexicalEnv
+                    | Opcode::EnvCurrent
                     | Opcode::EnvCallee(..) | Opcode::ObjectLit(..) | Opcode::EnvSet
                     | Opcode::EnvPop | Opcode::EnvParent | Opcode::EnvLoad(..)
                     | Opcode::EnvStore(..) | Opcode::Call | Opcode::CallIter
@@ -3631,10 +3642,14 @@ impl<'a> Lower<'a> {
             // slot, which the fresh entry (or baseline, before an onramp)
             // set, and which is rooted with the frame.
             Opcode::GlobalObject => {
-                let realm = self.load_i32(self.cx, JSCONTEXT_REALM_OFFSET);
-                let global = self.load_i32(realm, REALM_GLOBAL_OFFSET);
+                let global = self.global_object();
                 let g = self.box_tagged(TAG_OBJECT, global);
                 self.def(inst, g);
+            }
+            Opcode::GlobalLexicalEnv => {
+                let env = self.global_lexical_env();
+                let e = self.box_tagged(TAG_OBJECT, env);
+                self.def(inst, e);
             }
             Opcode::EnvCurrent => {
                 let env = self.frame_env();
@@ -5038,6 +5053,32 @@ impl<'a> Lower<'a> {
                 let f = self.load_i32(c, crate::region_shape::METHOD_CELL_FN_OFF);
                 self.guard(inst, ok, &[f])?;
             }
+            Opcode::PathLoad { cell, root, names } => {
+                // An armed cell holds the value, which isn't +0.0 (bits 0). The
+                // others hold 0 there. A cell with state 0 may be armed.
+                let c = self.i32c(cell);
+                let v = self.load_i64(c, crate::region_shape::PATH_CELL_VALUE_OFF);
+                let z64 = self.i64c(0);
+                let armed = self.bin(Operator::I64Ne, v, z64, Type::I32);
+                let (miss, arm) = (self.body.add_block(), self.body.add_block());
+                let t = self.edge(inst, 0, &[v])?;
+                self.cond_br(armed, t, Self::to(miss));
+                self.cur = miss;
+                let state = self.load_i32(c, 0);
+                let fail = self.edge(inst, 1, &[])?;
+                self.cond_br(state, fail, Self::to(arm));
+                self.cur = arm;
+                let mut args = vec![c, self.i32c(root)];
+                for n in names {
+                    args.push(match n {
+                        Some(n) => self.atom(n),
+                        None => self.i32c(u32::MAX),
+                    });
+                }
+                let ok = self.call1(self.h.path_arm, &args, Type::I32);
+                let v = self.load_i64(c, crate::region_shape::PATH_CELL_VALUE_OFF);
+                self.guard(inst, ok, &[v])?;
+            }
             Opcode::CheckBinding(b, BindingCheck::Fn) => {
                 // The value fuse in its predicted state: the binding holds
                 // a compiled function of its predicted script. A cell a
@@ -5059,7 +5100,7 @@ impl<'a> Lower<'a> {
                 self.guard(inst, ok, &[])?;
             }
             Opcode::CheckBinding(b, k) => {
-                let slot = self.mm.bindings[b].slot;
+                let mir::module::BindingDef { slot, lexical, .. } = self.mm.bindings[b];
                 let write = k == BindingCheck::Write;
                 if !write {
                     // A read of a binding whose value fuse is armed
@@ -5078,26 +5119,25 @@ impl<'a> Lower<'a> {
                     self.cond_br(armed, t, Self::to(chk));
                     self.cur = chk;
                 } else {
-                    // An armed value fuse says the binding is still the
-                    // global's own data property (a redefinition, delete or
-                    // lexical shadow blows it), and a resolved row whether
-                    // it is writable (bit 2; a major GC zeroes the row,
-                    // which the full test below resolves again).
+                    // While the value fuse is armed, the binding is an
+                    // initialized lexical one or the global's own data
+                    // property (a redefinition, delete or lexical shadow
+                    // blows it). A resolved row has its slot and whether it
+                    // is writable. A major GC zeroes the row, which the full
+                    // test below resolves again.
                     let vals = self.i32c(self.h.global_vals_base + 16 * slot);
                     let fw = self.load_i32(vals, 8);
                     let base = self.i32c(self.h.global_slots_base);
                     let entry = self.load_i32(base, 8 * slot);
-                    let two = self.i32c(2);
-                    let armed4 = self.bin(Operator::I32Shl, fw, two, Type::I32);
-                    let both = self.bin(Operator::I32And, armed4, entry, Type::I32);
-                    let four = self.i32c(4);
-                    let fast = self.bin(Operator::I32And, both, four, Type::I32);
+                    let armed = self.fuse_armed(fw);
+                    let usable = self.entry_usable(entry, lexical, true);
+                    let fast = self.bin(Operator::I32And, armed, usable, Type::I32);
                     let chk = self.body.add_block();
                     let t = self.edge(inst, 0, &[])?;
                     self.cond_br(fast, t, Self::to(chk));
                     self.cur = chk;
                 }
-                let ok = self.binding_ok(slot, write);
+                let ok = self.binding_ok(slot, lexical, write);
                 self.guard(inst, ok, &[])?;
             }
             Opcode::LoadGName(b) => {
@@ -5141,7 +5181,7 @@ impl<'a> Lower<'a> {
                     target: BlockTarget { block: join, args: vec![v] },
                 });
                 self.cur = miss;
-                let addr = self.binding_addr(slot);
+                let addr = self.binding_slot(slot, self.mm.bindings[b].lexical).0;
                 let v = self.load_i64(addr, 0);
                 self.terminate(Terminator::Br {
                     target: BlockTarget { block: join, args: vec![v] },
@@ -5151,10 +5191,10 @@ impl<'a> Lower<'a> {
             }
             Opcode::StoreGName(b) => {
                 let def = &self.mm.bindings[b];
-                let (slot, name) = (def.slot, def.name);
+                let (slot, name, lexical) = (def.slot, def.name, def.lexical);
                 let fused = self.gname_fused.get(&name).copied();
                 let gc_free = value_tags(&self.ty(d.args[1])).subset_of(GC_FREE_TAGS);
-                self.binding_store(slot, a[1], gc_free, fused);
+                self.binding_store(slot, lexical, a[1], gc_free, fused);
             }
             Opcode::LoadField(name) => self.field_op(inst, name, a[0], None)?,
             Opcode::LoadSlot(name) => {
@@ -5908,26 +5948,16 @@ impl<'a> Lower<'a> {
     /// the binding's value-fuse cell while armed; else its cached slot row
     /// while the global's shape is the one the row was resolved against;
     /// else the resolve leaf (no GC) and the slot. Falls through to the
-    /// generic helper when the binding is not cacheable (lexicals, TDZ).
+    /// generic helper when the binding is not cacheable (accessors, TDZ).
     /// `check.binding` (§3): binding row `slot` resolved against the
     /// global object's live shape (writable too, for `write`), re-resolved
     /// by the leaf when it is not. The row then says where the slot is.
-    fn binding_ok(&mut self, slot: u32, write: bool) -> Value {
+    fn binding_ok(&mut self, slot: u32, lexical: bool, write: bool) -> Value {
         let base = self.i32c(self.h.global_slots_base);
         let entry0 = self.load_i32(base, 8 * slot);
         let shape0 = self.load_i32(base, 8 * slot + 4);
-        // Resolved (bit 0), and for a write writable (bit 2).
-        let usable = |l: &mut Self, e: Value| {
-            let m = l.i32c(if write { 5 } else { 1 });
-            let r = l.bin(Operator::I32And, e, m, Type::I32);
-            if !write {
-                return r;
-            }
-            l.bin(Operator::I32Eq, r, m, Type::I32)
-        };
-        let u0 = usable(self, entry0);
-        let realm = self.load_i32(self.cx, JSCONTEXT_REALM_OFFSET);
-        let global = self.load_i32(realm, REALM_GLOBAL_OFFSET);
+        let u0 = self.entry_usable(entry0, lexical, write);
+        let global = self.global_object();
         let live = self.load_i32(global, SHAPE_OFFSET);
         let same = self.bin(Operator::I32Eq, shape0, live, Type::I32);
         let hit = self.bin(Operator::I32And, u0, same, Type::I32);
@@ -5938,7 +5968,7 @@ impl<'a> Lower<'a> {
         self.cur = resolve_b;
         let b = self.i32c(slot);
         let entry1 = self.call1(self.h.resolve_global_slot_guarded, &[self.cx, b], Type::I32);
-        let u1 = usable(self, entry1);
+        let u1 = self.entry_usable(entry1, lexical, write);
         self.terminate(Terminator::Br {
             target: BlockTarget { block: join, args: vec![u1] },
         });
@@ -5946,19 +5976,71 @@ impl<'a> Lower<'a> {
         ok
     }
 
-    /// The address of binding row `slot`'s global slot, the row resolved
-    /// (bit 1 of the entry selects the dynamic slots; `entry & !7` is the
-    /// byte offset from that base, past the fixed-slot header when fixed).
-    fn binding_addr(&mut self, slot: u32) -> Value {
-        self.binding_slot(slot).0
+    /// The realm's global object.
+    fn global_object(&mut self) -> Value {
+        let realm = self.load_i32(self.cx, JSCONTEXT_REALM_OFFSET);
+        self.load_i32(realm, REALM_GLOBAL_OFFSET)
     }
 
-    /// Binding row `slot`'s global slot, the binding checked: its address,
-    /// the global object, the row's entry and whether the slot is dynamic
-    /// (`binding_addr`). A major GC since the check zeroes the row (its
-    /// shape word may dangle): resolved again first, to the same slot (the
-    /// check's binding is a data property that cannot move).
-    fn binding_slot(&mut self, slot: u32) -> (Value, Value, Value, Value) {
+    /// The realm's global lexical environment. The runtime stores its address
+    /// when it resolves a row to a slot in it, so only valid after that.
+    fn global_lexical_env(&mut self) -> Value {
+        let slot = self.i32c(self.h.strlit_slot + region_shape::STRLIT_GLOBAL_LEXICAL_OFF);
+        self.load_i32(slot, 0)
+    }
+
+    /// Whether row entry `entry` is resolved (bit 0) to a slot of the expected
+    /// object and, for `write`, writable (bit 2).
+    fn entry_usable(&mut self, entry: Value, lexical: bool, write: bool) -> Value {
+        let holder = region_shape::BINDING_ENTRY_LEXICAL;
+        let flags = if write { 5 } else { 1 };
+        let mask = self.i32c(holder | flags);
+        let want = self.i32c(if lexical { holder | flags } else { flags });
+        let bits = self.bin(Operator::I32And, entry, mask, Type::I32);
+        self.bin(Operator::I32Eq, bits, want, Type::I32)
+    }
+
+    /// The slot that usable row entry `entry` names: its address, the object
+    /// that holds it, its index and whether it is a dynamic slot. Bit 1 of the
+    /// entry is set for a dynamic slot, and the index within the fixed or
+    /// dynamic slots starts at bit 3.
+    fn entry_slot(&mut self, entry: Value, lexical: bool) -> (Value, Value, Value, Value) {
+        let holder = if lexical { self.global_lexical_env() } else { self.global_object() };
+        let one = self.i32c(1);
+        let sh = self.bin(Operator::I32ShrU, entry, one, Type::I32);
+        let dynamic = self.bin(Operator::I32And, sh, one, Type::I32);
+        let m = self.i32c(!(region_shape::BINDING_ENTRY_LEXICAL | 7));
+        let idx8 = self.bin(Operator::I32And, entry, m, Type::I32);
+        let z = self.i32c(0);
+        let fb = self.i32c(FIXED_SLOTS_BASE);
+        let add = self.select(Type::I32, z, fb, dynamic);
+        let off = self.bin(Operator::I32Add, idx8, add, Type::I32);
+        let slots = self.load_i32(holder, NATIVE_SLOTS_OFFSET);
+        let slot_base = self.select(Type::I32, slots, holder, dynamic);
+        let addr = self.bin(Operator::I32Add, slot_base, off, Type::I32);
+        let three = self.i32c(3);
+        let idx = self.bin(Operator::I32ShrU, idx8, three, Type::I32);
+        (addr, holder, idx, dynamic)
+    }
+
+    /// Slot `idx` of `holder` (`entry_slot`) counted from its first fixed slot,
+    /// as the write barrier takes it.
+    fn absolute_slot(&mut self, holder: Value, idx: Value, dynamic: Value) -> Value {
+        let shape = self.load_i32(holder, SHAPE_OFFSET);
+        let flags = self.load_i32(shape, SHAPE_IMMUTABLE_FLAGS_OFFSET);
+        let fs = self.i32c(SHAPE_FIXED_SLOTS_SHIFT);
+        let nf = self.bin(Operator::I32ShrU, flags, fs, Type::I32);
+        let fm = self.i32c(SHAPE_FIXED_SLOTS_MASK_BITS);
+        let nfixed = self.bin(Operator::I32And, nf, fm, Type::I32);
+        let idx_plus = self.bin(Operator::I32Add, idx, nfixed, Type::I32);
+        self.select(Type::I32, idx_plus, idx, dynamic)
+    }
+
+    /// Binding row `slot`'s slot (`entry_slot`), the binding checked. A major
+    /// GC since the check zeroes the row (its shape word may dangle): resolved
+    /// again first, to the same slot (the check's binding is a data property
+    /// that cannot move).
+    fn binding_slot(&mut self, slot: u32, lexical: bool) -> (Value, Value, Value, Value) {
         let base = self.i32c(self.h.global_slots_base);
         let entry0 = self.load_i32(base, 8 * slot);
         let one = self.i32c(1);
@@ -5973,21 +6055,7 @@ impl<'a> Lower<'a> {
             target: BlockTarget { block: join, args: vec![entry1] },
         });
         self.cur = join;
-        let realm = self.load_i32(self.cx, JSCONTEXT_REALM_OFFSET);
-        let global = self.load_i32(realm, REALM_GLOBAL_OFFSET);
-        let one = self.i32c(1);
-        let sh = self.bin(Operator::I32ShrU, entry, one, Type::I32);
-        let dynamic = self.bin(Operator::I32And, sh, one, Type::I32);
-        let m = self.i32c(!7);
-        let idx8 = self.bin(Operator::I32And, entry, m, Type::I32);
-        let z = self.i32c(0);
-        let fb = self.i32c(FIXED_SLOTS_BASE);
-        let add = self.select(Type::I32, z, fb, dynamic);
-        let off = self.bin(Operator::I32Add, idx8, add, Type::I32);
-        let slots = self.load_i32(global, NATIVE_SLOTS_OFFSET);
-        let slot_base = self.select(Type::I32, slots, global, dynamic);
-        let addr = self.bin(Operator::I32Add, slot_base, off, Type::I32);
-        (addr, global, entry, dynamic)
+        self.entry_slot(entry, lexical)
     }
 
     /// `store_gname` (§3): the resolved, writable slot of binding row
@@ -5995,14 +6063,21 @@ impl<'a> Lower<'a> {
     /// as the syntactic global store keeps them, and a
     /// fused literal's fuse (`gname_set_arms`' tail). `gc_free`: the value
     /// is no GC thing, by its type.
-    fn binding_store(&mut self, slot: u32, val: Value, gc_free: bool, fused: Option<crate::wasm::translate::FusedGname>) {
-        let (addr, global, entry, dynamic) = self.binding_slot(slot);
+    fn binding_store(
+        &mut self,
+        slot: u32,
+        lexical: bool,
+        val: Value,
+        gc_free: bool,
+        fused: Option<crate::wasm::translate::FusedGname>,
+    ) {
+        let (addr, holder, idx, dynamic) = self.binding_slot(slot, lexical);
         self.pre_barrier(addr, 0);
         self.store_i64(addr, 0, val);
         if !gc_free {
-            // The generational post-barrier: the global object is tenured,
-            // so a nursery GC thing is recorded, by the slot's index (its
-            // shape's fixed slots first), which only that path computes.
+            // The generational post-barrier: the holder is tenured, so a
+            // nursery GC thing is recorded, by the slot's index, which only
+            // that path computes.
             let cont = self.body.add_block();
             let tag = self.tag_of(val);
             let min = self.i32c(VAL_GCTHING_TAG_MIN);
@@ -6017,17 +6092,8 @@ impl<'a> Lower<'a> {
             let record = self.body.add_block();
             self.cond_br(sb, Self::to(record), Self::to(cont));
             self.cur = record;
-            let three = self.i32c(3);
-            let idx = self.bin(Operator::I32ShrU, entry, three, Type::I32);
-            let live = self.load_i32(global, SHAPE_OFFSET);
-            let flags = self.load_i32(live, SHAPE_IMMUTABLE_FLAGS_OFFSET);
-            let fs = self.i32c(SHAPE_FIXED_SLOTS_SHIFT);
-            let nf = self.bin(Operator::I32ShrU, flags, fs, Type::I32);
-            let fm = self.i32c(SHAPE_FIXED_SLOTS_MASK_BITS);
-            let nfixed = self.bin(Operator::I32And, nf, fm, Type::I32);
-            let idx_plus = self.bin(Operator::I32Add, idx, nfixed, Type::I32);
-            let abs = self.select(Type::I32, idx_plus, idx, dynamic);
-            let owner = self.box_tagged(TAG_OBJECT, global);
+            let abs = self.absolute_slot(holder, idx, dynamic);
+            let owner = self.box_tagged(TAG_OBJECT, holder);
             self.call(self.h.post_write_barrier, &[owner, abs, val], &[]);
             self.terminate(Terminator::Br { target: Self::to(cont) });
             self.cur = cont;
@@ -6054,7 +6120,10 @@ impl<'a> Lower<'a> {
         self.cond_br(blow, Self::to(blow_b), Self::to(cont));
         self.cur = blow_b;
         let (gc_b, plain_b) = (self.body.add_block(), self.body.add_block());
-        if gc_free {
+        if self.path_roots.contains(&bid) {
+            // The runtime unarms the path cells that depend on the binding.
+            self.terminate(Terminator::Br { target: Self::to(gc_b) });
+        } else if gc_free {
             self.terminate(Terminator::Br { target: Self::to(plain_b) });
         } else {
             let tag = self.tag_of(val);
@@ -6099,7 +6168,6 @@ impl<'a> Lower<'a> {
     fn gname_fast_arms(&mut self, inst: mir::Inst, bid: u32) -> R<()> {
         let vals = self.i32c(self.h.global_vals_base + 16 * bid);
         let fw = self.load_i32(vals, 8);
-        let one = self.i32c(1);
         let armed = self.fuse_armed(fw);
         let (hit_b, slots_b) = (self.body.add_block(), self.body.add_block());
         self.cond_br(armed, Self::to(hit_b), Self::to(slots_b));
@@ -6109,12 +6177,12 @@ impl<'a> Lower<'a> {
         self.terminate(Terminator::Br { target: t });
 
         self.cur = slots_b;
+        let lexical = self.lexical_gnames.contains(&bid);
         let base = self.i32c(self.h.global_slots_base);
         let entry0 = self.load_i32(base, 8 * bid);
         let shape0 = self.load_i32(base, 8 * bid + 4);
-        let resolved0 = self.bin(Operator::I32And, entry0, one, Type::I32);
-        let realm = self.load_i32(self.cx, JSCONTEXT_REALM_OFFSET);
-        let global = self.load_i32(realm, REALM_GLOBAL_OFFSET);
+        let resolved0 = self.entry_usable(entry0, lexical, false);
+        let global = self.global_object();
         let live = self.load_i32(global, SHAPE_OFFSET);
         let same = self.bin(Operator::I32Eq, shape0, live, Type::I32);
         let hit = self.bin(Operator::I32And, resolved0, same, Type::I32);
@@ -6126,25 +6194,12 @@ impl<'a> Lower<'a> {
         self.cur = resolve_b;
         let b = self.i32c(bid);
         let entry1 = self.call1(self.h.resolve_global_slot_guarded, &[self.cx, b], Type::I32);
-        let resolved1 = self.bin(Operator::I32And, entry1, one, Type::I32);
+        let resolved1 = self.entry_usable(entry1, lexical, false);
         let slow = self.body.add_block();
         self.cond_br(resolved1, BlockTarget { block: use_b, args: vec![entry1] }, Self::to(slow));
 
-        // The entry: bit 1 selects the dynamic slots, `entry & !7` is the
-        // byte offset from that base (past the fixed-slot header when
-        // fixed).
         self.cur = use_b;
-        let sh = self.bin(Operator::I32ShrU, entry, one, Type::I32);
-        let dynamic = self.bin(Operator::I32And, sh, one, Type::I32);
-        let m = self.i32c(!7);
-        let idx8 = self.bin(Operator::I32And, entry, m, Type::I32);
-        let z = self.i32c(0);
-        let fb = self.i32c(FIXED_SLOTS_BASE);
-        let add = self.select(Type::I32, z, fb, dynamic);
-        let off = self.bin(Operator::I32Add, idx8, add, Type::I32);
-        let slots = self.load_i32(global, NATIVE_SLOTS_OFFSET);
-        let slot_base = self.select(Type::I32, slots, global, dynamic);
-        let addr = self.bin(Operator::I32Add, slot_base, off, Type::I32);
+        let addr = self.entry_slot(entry, lexical).0;
         let v = self.load_i64(addr, 0);
         let t = self.edge(inst, 0, &[v])?;
         self.terminate(Terminator::Br { target: t });
@@ -6155,16 +6210,15 @@ impl<'a> Lower<'a> {
     /// The inline arm of binding syntactic global name `bid`:
     /// with the binding's slot row resolved
     /// against the global's live shape (or re-resolved by the leaf), the
-    /// binding object is the global object, taking `ok_clean`. Falls
-    /// through to the helper otherwise.
+    /// binding object is the one that holds the slot, taking `ok_clean`.
+    /// Falls through to the helper otherwise.
     fn gname_bind_arms(&mut self, inst: mir::Inst, bid: u32) -> R<()> {
         let base = self.i32c(self.h.global_slots_base);
         let entry0 = self.load_i32(base, 8 * bid);
         let shape0 = self.load_i32(base, 8 * bid + 4);
-        let one = self.i32c(1);
-        let resolved0 = self.bin(Operator::I32And, entry0, one, Type::I32);
-        let realm = self.load_i32(self.cx, JSCONTEXT_REALM_OFFSET);
-        let global = self.load_i32(realm, REALM_GLOBAL_OFFSET);
+        let lexical = self.lexical_gnames.contains(&bid);
+        let resolved0 = self.entry_usable(entry0, lexical, false);
+        let global = self.global_object();
         let live = self.load_i32(global, SHAPE_OFFSET);
         let same = self.bin(Operator::I32Eq, shape0, live, Type::I32);
         let hit = self.bin(Operator::I32And, resolved0, same, Type::I32);
@@ -6173,10 +6227,11 @@ impl<'a> Lower<'a> {
         self.cur = resolve_b;
         let b = self.i32c(bid);
         let entry1 = self.call1(self.h.resolve_global_slot_guarded, &[self.cx, b], Type::I32);
-        let resolved1 = self.bin(Operator::I32And, entry1, one, Type::I32);
+        let resolved1 = self.entry_usable(entry1, lexical, false);
         self.cond_br(resolved1, Self::to(hit_b), Self::to(slow));
         self.cur = hit_b;
-        let g = self.box_tagged(TAG_OBJECT, global);
+        let holder = if lexical { self.global_lexical_env() } else { global };
+        let g = self.box_tagged(TAG_OBJECT, holder);
         let t = self.edge(inst, 0, &[g])?;
         self.terminate(Terminator::Br { target: t });
         self.cur = slow;
@@ -6189,7 +6244,7 @@ impl<'a> Lower<'a> {
     /// re-resolved by the leaf) and writable, store `val` with barriers,
     /// then keep the binding's value fuse, the bind epoch and a fused
     /// literal's fuse as the generic store would. Falls through to the
-    /// helper otherwise (accessors, lexicals, read-only, undeclared).
+    /// helper otherwise (accessors, TDZ, read-only, undeclared).
     fn gname_set_arms(
         &mut self,
         inst: mir::Inst,
@@ -6200,17 +6255,9 @@ impl<'a> Lower<'a> {
         let base = self.i32c(self.h.global_slots_base);
         let entry0 = self.load_i32(base, 8 * bid);
         let shape0 = self.load_i32(base, 8 * bid + 4);
-        let one = self.i32c(1);
-        let two = self.i32c(2);
-        let writable = |l: &mut Self, e: Value| {
-            let r = l.bin(Operator::I32And, e, one, Type::I32);
-            let sh = l.bin(Operator::I32ShrU, e, two, Type::I32);
-            let w = l.bin(Operator::I32And, sh, one, Type::I32);
-            l.bin(Operator::I32And, r, w, Type::I32)
-        };
-        let rw0 = writable(self, entry0);
-        let realm = self.load_i32(self.cx, JSCONTEXT_REALM_OFFSET);
-        let global = self.load_i32(realm, REALM_GLOBAL_OFFSET);
+        let lexical = self.lexical_gnames.contains(&bid);
+        let rw0 = self.entry_usable(entry0, lexical, true);
+        let global = self.global_object();
         let live = self.load_i32(global, SHAPE_OFFSET);
         let same = self.bin(Operator::I32Eq, shape0, live, Type::I32);
         let hit = self.bin(Operator::I32And, rw0, same, Type::I32);
@@ -6221,36 +6268,16 @@ impl<'a> Lower<'a> {
         self.cur = resolve_b;
         let b = self.i32c(bid);
         let entry1 = self.call1(self.h.resolve_global_slot_guarded, &[self.cx, b], Type::I32);
-        let rw1 = writable(self, entry1);
+        let rw1 = self.entry_usable(entry1, lexical, true);
         let slow = self.body.add_block();
         self.cond_br(rw1, BlockTarget { block: use_b, args: vec![entry1] }, Self::to(slow));
 
         self.cur = use_b;
-        // Entry: bit 1 selects the dynamic slots, `entry & !7` is the byte
-        // offset from that base, `entry >> 3` the slot index within it.
-        let sh = self.bin(Operator::I32ShrU, entry, one, Type::I32);
-        let dynamic = self.bin(Operator::I32And, sh, one, Type::I32);
-        let m = self.i32c(!7);
-        let idx8 = self.bin(Operator::I32And, entry, m, Type::I32);
-        let z = self.i32c(0);
-        let fb = self.i32c(FIXED_SLOTS_BASE);
-        let add = self.select(Type::I32, z, fb, dynamic);
-        let off = self.bin(Operator::I32Add, idx8, add, Type::I32);
-        let slots = self.load_i32(global, NATIVE_SLOTS_OFFSET);
-        let slot_base = self.select(Type::I32, slots, global, dynamic);
-        let addr = self.bin(Operator::I32Add, slot_base, off, Type::I32);
+        let (addr, holder, idx, dynamic) = self.entry_slot(entry, lexical);
         self.pre_barrier(addr, 0);
         self.store_i64(addr, 0, val);
-        let three = self.i32c(3);
-        let idx = self.bin(Operator::I32ShrU, entry, three, Type::I32);
-        let flags = self.load_i32(live, SHAPE_IMMUTABLE_FLAGS_OFFSET);
-        let fs = self.i32c(SHAPE_FIXED_SLOTS_SHIFT);
-        let nf = self.bin(Operator::I32ShrU, flags, fs, Type::I32);
-        let fm = self.i32c(SHAPE_FIXED_SLOTS_MASK_BITS);
-        let nfixed = self.bin(Operator::I32And, nf, fm, Type::I32);
-        let idx_plus = self.bin(Operator::I32Add, idx, nfixed, Type::I32);
-        let abs = self.select(Type::I32, idx_plus, idx, dynamic);
-        self.post_barrier(self.h.post_write_barrier, global, abs, val);
+        let abs = self.absolute_slot(holder, idx, dynamic);
+        self.post_barrier(self.h.post_write_barrier, holder, abs, val);
         self.binding_fuses(bid, val, false, fused);
         let t = self.edge(inst, 0, &[])?;
         self.terminate(Terminator::Br { target: t });

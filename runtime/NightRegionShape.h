@@ -124,6 +124,10 @@ namespace night {
   _(strlitStrCountAddrOff, 8)                                                  \
   _(strlitGchainAddrOff, 12)                                                   \
   _(strlitMapClassOff, 16)                                                     \
+  _(strlitGlobalLexicalOff, 24)                                                \
+  /* A binding row's entry has this bit if the slot is in the global       */  \
+  /* lexical environment, whose address the strlit block then holds.       */  \
+  _(bindingEntryLexical, 2147483648)                                           \
   /* The guarded-chain GET table (its address in the strlit block):        */  \
   /* (shape, atom)-hashed as the mega table, rows [shape @0, atomId @4,     */  \
   /* nHops @8, slotEnc @12, protoPtr[4] @16, protoShape[4] @32]; a hit      */  \
@@ -200,7 +204,14 @@ namespace night {
   /* 1 not armable until a GC.                                             */  \
   _(methodCellBytes, 16)                                                       \
   _(methodCellFnOff, 8)                                                        \
-  _(methodCellPoison, 1)
+  _(methodCellPoison, 1)                                                       \
+  /* Path cells, which follow in the same region: [state u32 @0][misses    */  \
+  /* u32 @4][value bits u64 @8]. State 0 is unarmed, 2 not armable until a */  \
+  /* major GC, 3 armed. The value is 0 if the cell isn't armed.            */  \
+  _(pathCellBytes, 16)                                                         \
+  _(pathCellValueOff, 8)                                                       \
+  _(pathCellOff, 2)                                                            \
+  _(pathCellArmed, 3)
 
 #define NIGHT_REGION_SHAPE_CONST(name, value) \
   static constexpr uint32_t Night_##name = (value);

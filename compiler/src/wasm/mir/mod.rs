@@ -205,6 +205,8 @@ pub fn translate_script(
                 .collect(),
         },
         gname_bids,
+        ctx.lexical_gnames,
+        ctx.path_roots,
         gname_fused,
         add_preds,
     ) {

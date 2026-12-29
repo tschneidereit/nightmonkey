@@ -319,6 +319,7 @@ pub fn mnemonic(op: &Opcode) -> String {
         GuardSingleton(_) => "guard.singleton".into(),
         GuardScript(_) => "guard.script".into(),
         MethodLoad { .. } => "method.load".into(),
+        PathLoad { .. } => "path.load".into(),
         F64ToIntExact => "f64.to_int_exact".into(),
         IntToI32 => "int.to_i32".into(),
         GuardRange(_) => "guard.range".into(),
@@ -497,6 +498,7 @@ pub fn mnemonic(op: &Opcode) -> String {
         LoadGName(_) => "load_gname".into(),
         StoreGName(_) => "store_gname".into(),
         GlobalObject => "global.object".into(),
+        GlobalLexicalEnv => "global.lexical".into(),
         EnvCurrent => "env.current".into(),
         EnvSet => "env.set".into(),
         EnvCallee(_) => "env.callee".into(),
@@ -584,6 +586,10 @@ fn immediates(m: &Module, op: &Opcode) -> Option<String> {
         }
         GuardScript(s) => format!("s{s}"),
         MethodLoad { cell, atom: a, script } => format!("{cell}, {}, s{script}", atom(Some(m), *a)),
+        PathLoad { cell, root, names } => {
+            let names: Vec<_> = names.iter().flatten().map(|&a| atom(Some(m), a)).collect();
+            format!("{cell}, {root}, [{}]", names.join(" "))
+        }
         CheckFuse(f) => f.to_string(),
         CheckBinding(b, _) | LoadGName(b) | StoreGName(b) => b.to_string(),
         CheckNative(n) | CallNative(n) => n.to_string(),
@@ -738,6 +744,9 @@ pub fn print_module(m: &Module) -> String {
                 d.slot
             )
             .unwrap();
+            if d.lexical {
+                write!(out, " lexical").unwrap();
+            }
             if let Some(k) = d.pred {
                 write!(out, " pred={k}").unwrap();
             }

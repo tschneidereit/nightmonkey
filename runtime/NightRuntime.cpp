@@ -992,6 +992,10 @@ static void MaybeGnameFuseArmAfterStore(JSContext* cx, uint32_t atomId,
     return;
   }
   JS::PropertyKey id = (*RtNames(cx).ids)[atomId].get();
+  // A global lexical binding shadows the property.
+  if (cx->global()->lexicalEnvironment().lookupPure(id).isSome()) {
+    return;
+  }
   js::NativeObject* holder = nullptr;
   js::PropertyResult prop;
   if (js::LookupPropertyPure(cx, global, id, &holder, &prop) &&
@@ -1008,6 +1012,8 @@ static void MaybeGnameFuseArmAfterStore(JSContext* cx, uint32_t atomId,
 // the pre-interned keys). A blown fuse's read arm is a slower continuation,
 // so a program that writes many computed-key globals at startup would
 // otherwise pay that cost everywhere.
+// An unarmed fuse stays unarmed: arming checks the binding, and a script
+// compiled before its top level runs declares its globals after activation.
 static void BlowGnameFuseKey(JS::PropertyKey id) {
   JSContext* cx = CurrentNightContext();
   if (!RtNames(cx).ids) {
@@ -1015,7 +1021,10 @@ static void BlowGnameFuseKey(JS::PropertyKey id) {
   }
   for (const GnameFuse& f : RtNames(cx).fuses) {
     if ((*RtNames(cx).ids)[f.atom] == id) {
-      *GnameFuseCell(cx, f.cell) = 2;
+      uint32_t* cell = GnameFuseCell(cx, f.cell);
+      if (*cell == 1) {
+        *cell = 2;
+      }
       return;
     }
   }
@@ -1287,6 +1296,8 @@ static uint32_t* BindingFuseCell(JSContext* cx, uint32_t bindingId) {
   return LinMem<uint32_t>(RtState(cx).globalValsBase + 16 * bindingId);
 }
 
+static void UnarmPathsFrom(JSContext* cx, uint32_t root);
+
 static void BlowBindingFuseId(uint32_t bindingId) {
   JSContext* cx = CurrentNightContext();
   if (!RtState(cx).globalValsBase) {
@@ -1295,6 +1306,7 @@ static void BlowBindingFuseId(uint32_t bindingId) {
   uint32_t* cell = BindingFuseCell(cx, bindingId);
   if (cell[2] & 1) {
     cell[2] = js::night::Night_bindingFuseBlown;
+    UnarmPathsFrom(cx, bindingId);
   }
 }
 
@@ -1313,6 +1325,7 @@ static void MaybeBlowBindingFuseId(uint32_t bindingId, uint64_t newBits) {
   uint32_t* cell = BindingFuseCell(cx, bindingId);
   if ((cell[2] & 1) && *reinterpret_cast<uint64_t*>(cell) != newBits) {
     cell[2] = 0;
+    UnarmPathsFrom(cx, bindingId);
   }
 }
 
@@ -2949,12 +2962,13 @@ uint32_t night_runtime_set_prop_ic_miss(JSContext* cx, uint32_t top,
                        vouched);
 }
 
-// Whether a set of `id` on `obj` runs no code and calls back into nothing:
-// a native object (not the global, not a typed array, no Watchtower
-// watch: a prototype, a fuse's holder) with `id` an own writable data
-// property (or a writable array length); or extensible, with no hook that could resolve or observe the
-// add, and `id` on no prototype but as a writable data property of an
-// ordinary native object (`PlainStore`, beyond plain objects).
+// Whether a set of `id` on `obj` runs no code and calls back into nothing: a
+// native object (not the global, not a typed array, no Watchtower watch other
+// than by an ObjectFuse, which only unarms cells) that either has `id` as an
+// own writable data property (or a writable array length), or is extensible,
+// with no hook that could resolve or observe the add, and `id` on no prototype
+// but as a writable data property of an ordinary native object (`PlainStore`,
+// beyond plain objects).
 static bool NoCodeStore(JSContext* cx, JSObject* obj, JS::HandleId id) {
   if (!obj->is<js::NativeObject>() || obj->is<js::GlobalObject>() ||
       obj->is<js::TypedArrayObject>() || obj->getOpsSetProperty() ||
@@ -2963,7 +2977,8 @@ static bool NoCodeStore(JSContext* cx, JSObject* obj, JS::HandleId id) {
   }
   js::NativeObject* nobj = &obj->as<js::NativeObject>();
   if (js::Watchtower::watchesPropertyAdd(nobj) ||
-      js::Watchtower::watchesPropertyValueChange(nobj)) {
+      nobj->hasAnyFlag({js::ObjectFlag::HasRealmFuseProperty,
+                        js::ObjectFlag::UseWatchtowerTestingLog})) {
     return false;
   }
   mozilla::Maybe<js::PropertyInfo> prop = nobj->lookupPure(id);
@@ -3613,12 +3628,38 @@ static void RefreshBindingCells() {
 // `NightObjectFuseInvalidated`, which unarms the cells that
 // depend on it. A major GC zeroes every cell (the BaseShape or the function may
 // die).
+// A path cell depends on several properties, and with a null `fuse` on the global
+// in binding row `slot`.
 struct MethodDep {
   js::ObjectFuse* fuse;
   uint32_t slot;
   uint32_t cell;
 };
 static std::vector<MethodDep>& RtMethodDeps(JSContext* cx);
+// Path cells: the binding rows that armed ones depend on, and the hash of the
+// objects on the path at the last try to arm each cell.
+static std::vector<bool>& RtPathRoots(JSContext* cx);
+static std::unordered_map<uint32_t, mozilla::HashNumber>& RtPathHashes(
+    JSContext* cx);
+
+// Unarm the method and path cells that depend on what `fuse` tracks for `slot`,
+// or for all slots (UINT32_MAX), or on binding row `slot` if `fuse` is null.
+static void UnarmDependentCells(JSContext* cx, js::ObjectFuse* fuse,
+                                uint32_t slot) {
+  std::vector<MethodDep>& deps = RtMethodDeps(cx);
+  bool unarmed = false;
+  for (const MethodDep& d : deps) {
+    if (d.fuse == fuse && (slot == UINT32_MAX || d.slot == slot)) {
+      ZeroRegion(d.cell, js::night::Night_methodCellBytes);
+      unarmed = true;
+    }
+  }
+  if (unarmed) {
+    std::erase_if(deps, [](const MethodDep& d) {
+      return *LinMem<uint32_t>(d.cell) == 0;
+    });
+  }
+}
 
 static void ZeroMethodCells() {
   JSContext* cx = CurrentNightContext();
@@ -3626,6 +3667,8 @@ static void ZeroMethodCells() {
     ZeroRegion(RtEnv(cx).methodCellsPtr, RtEnv(cx).methodCellsLen);
   }
   RtMethodDeps(cx).clear();
+  RtPathRoots(cx).clear();
+  RtPathHashes(cx).clear();
 }
 
 // A cell found not armable stays so (poisoned) until the next GC: one
@@ -3717,23 +3760,145 @@ int32_t night_runtime_method_arm(uint64_t recvBits, uint32_t cellAddr,
   return 1;
 }
 
+// --- Path cells --------------------------------------------------------------
+//
+// A read of a path of properties from a global (`A.b.c`, `path.load`) takes its
+// value from a cell (Night_pathCell*) while each object on the path holds the
+// next one in a constant own data property. As with method cells, the objects'
+// ObjectFuses unarm it, and a major GC zeroes it. The global has no ObjectFuse.
+// The cell is only armed while the binding's value fuse is, and
+// `UnarmPathsFrom` unarms it when that is blown or unarmed.
+//
+// An ObjectFuse makes writes to its object slower, so a cell is only armed if
+// nothing in the objects on the path has changed between two of its misses
+// that are `kPathCellInterval` apart. After `kPathCellTries` of these it isn't
+// armed until a major GC.
+static constexpr uint32_t kPathCellInterval = 100;
+static constexpr uint32_t kPathCellTries = 8;
+
+struct PathObject : public js::NativeObject {
+  // Protected in the engine. After it, no other object has `obj`'s shape.
+  using js::NativeObject::toDictionaryMode;
+};
+
+// The global in binding row `root` may change: unarm the path cells that depend
+// on it.
+static void UnarmPathsFrom(JSContext* cx, uint32_t root) {
+  std::vector<bool>& roots = RtPathRoots(cx);
+  if (root >= roots.size() || !roots[root]) {
+    return;
+  }
+  roots[root] = false;
+  UnarmDependentCells(cx, nullptr, root);
+}
+
+int32_t night_runtime_path_arm(uint32_t cellAddr, uint32_t root,
+                               uint32_t atom0, uint32_t atom1, uint32_t atom2,
+                               uint32_t atom3) {
+  JSContext* cx = CurrentNightContext();
+  uint32_t* c = LinMem<uint32_t>(cellAddr);
+  if (!cx || !RtNames(cx).ids || !RtState(cx).globalValsBase || c[0] != 0) {
+    return 0;
+  }
+  uint32_t misses = c[1]++;
+  if (misses % kPathCellInterval != 0) {
+    return 0;
+  }
+  if (misses / kPathCellInterval > kPathCellTries) {
+    c[0] = js::night::Night_pathCellOff;
+    return 0;
+  }
+
+  uint32_t* binding = BindingFuseCell(cx, root);
+  if (!(binding[2] & js::night::Night_bindingFuseArmed)) {
+    return 0;
+  }
+  constexpr size_t kMax = 4;
+  uint32_t atoms[kMax] = {atom0, atom1, atom2, atom3};
+  js::NativeObject* holders[kMax];
+  size_t n = 0;
+  mozilla::HashNumber hash = 0;
+  JS::Value v = JS::Value::fromRawBits(*reinterpret_cast<uint64_t*>(binding));
+  for (; n < kMax && atoms[n] != UINT32_MAX; n++) {
+    if (!v.isObject() || js::gc::IsInsideNursery(&v.toObject()) ||
+        !(v.toObject().is<js::PlainObject>() ||
+          v.toObject().is<JSFunction>()) ||
+        atoms[n] >= RtNames(cx).ids->size()) {
+      return 0;
+    }
+    js::NativeObject* obj = &v.toObject().as<js::NativeObject>();
+    // Typed stores to an object with a class word check that word and not the
+    // shape, and compiled code may already rely on it.
+    if (obj->externalWord() & ~js::night::kWordAdvIneligible) {
+      return 0;
+    }
+    mozilla::Maybe<js::PropertyInfo> prop =
+        obj->lookupPure((*RtNames(cx).ids)[atoms[n]].get());
+    if (!prop || !prop->isDataProperty()) {
+      return 0;
+    }
+    hash = mozilla::AddToHash(hash, obj->shape());
+    for (uint32_t i = 0; i < obj->slotSpan(); i++) {
+      hash = mozilla::AddToHash(hash, obj->getSlot(i).asRawBits());
+    }
+    holders[n] = obj;
+    v = obj->getSlot(prop->slot());
+  }
+  if ((v.isGCThing() && js::gc::IsInsideNursery(v.toGCThing())) ||
+      v.asRawBits() == 0) {
+    return 0;
+  }
+  auto [seen, isFirst] = RtPathHashes(cx).insert({cellAddr, hash});
+  if (isFirst || seen->second != hash) {
+    seen->second = hash;
+    return 0;
+  }
+
+  MethodDep deps[kMax];
+  js::gc::AutoSuppressGC nogc(cx);
+  for (size_t i = 0; i < n; i++) {
+    JS::Rooted<js::NativeObject*> obj(cx, holders[i]);
+    JS::PropertyKey id = (*RtNames(cx).ids)[atoms[i]].get();
+    js::ObjectFuse* fuse = nullptr;
+    if ((obj->hasObjectFuse() || js::NativeObject::setHasObjectFuse(cx, obj)) &&
+        (obj->isUsedAsPrototype() || obj->inDictionaryMode() ||
+         PathObject::toDictionaryMode(cx, obj))) {
+      fuse = cx->zone()->objectFuses.getOrCreate(cx, obj);
+    }
+    if (!fuse) {
+      cx->recoverFromOutOfMemory();
+      return 0;
+    }
+    // The object has another shape now, with the same properties.
+    mozilla::Maybe<js::PropertyInfo> prop = obj->lookupPure(id);
+    if (!prop || !fuse->tryOptimizeConstantProperty(id, *prop)) {
+      c[0] = js::night::Night_pathCellOff;
+      return 0;
+    }
+    deps[i] = {fuse, prop->slot(), cellAddr};
+  }
+  for (size_t i = 0; i < n; i++) {
+    RtMethodDeps(cx).push_back(deps[i]);
+  }
+  RtMethodDeps(cx).push_back({nullptr, root, cellAddr});
+  std::vector<bool>& roots = RtPathRoots(cx);
+  if (root >= roots.size()) {
+    roots.resize(root + 1);
+  }
+  roots[root] = true;
+  *reinterpret_cast<uint64_t*>(c + js::night::Night_pathCellValueOff / 4) =
+      v.asRawBits();
+  c[0] = js::night::Night_pathCellArmed;
+  return 1;
+}
+
 // The engine invalidated constant-property assumptions about `fuse`'s
 // object: the property in `slot`, or every one (UINT32_MAX). Unarm the
 // cells resting on them; they re-arm at their next miss if they still can.
 extern "C++" {
 void js::night::NightObjectFuseInvalidated(js::ObjectFuse* fuse,
                                            uint32_t slot) {
-  JSContext* cx = CurrentNightContext();
-  for (size_t i = 0; i < RtMethodDeps(cx).size();) {
-    const MethodDep& d = RtMethodDeps(cx)[i];
-    if (d.fuse == fuse && (slot == UINT32_MAX || d.slot == slot)) {
-      ZeroRegion(d.cell, js::night::Night_methodCellBytes);
-      RtMethodDeps(cx)[i] = RtMethodDeps(cx).back();
-      RtMethodDeps(cx).pop_back();
-    } else {
-      i++;
-    }
-  }
+  UnarmDependentCells(CurrentNightContext(), fuse, slot);
 }
 }  // extern "C++"
 
@@ -3953,9 +4118,9 @@ static void NightNurseryEndCallback(JSContext* cx,
 
 // A global lexical binding now shadows `id`: zero the binding's resolved
 // gGlobalSlots row (entry + shape guard word; the next read/write
-// re-resolves, sees the shadow via the lexical lookup in NightResolveGlobal-
-// Slot*, and stays generic) and blow the name's value/gname fuses. Rare
-// (global-script declaration instantiation), so linear scans are fine.
+// re-resolves to the lexical binding, once that is initialized) and blow the
+// name's value/gname fuses. Rare (global-script declaration instantiation), so
+// linear scans are fine.
 extern "C" void night_runtime_global_lexical_shadow_added(uintptr_t idBits) {
   JSContext* cx = CurrentNightContext();
   JS::PropertyKey id = JS::PropertyKey::fromRawBits(idBits);
@@ -3985,6 +4150,8 @@ bool night_runtime_get_gname(JSContext* cx, uint32_t top, uint32_t atomId,
     return false;
   }
   WriteNightOut(top, res.get().asRawBits());
+  // The compiled read tries the binding's value cell first.
+  MaybeRearmBindingFuseAtom(cx, atomId);
   return true;
 }
 
@@ -4033,6 +4200,7 @@ void night_runtime_binding_written(uint32_t bindingId) {
       bindingId >= RtNames(cx).bindingKeys->size()) {
     return;
   }
+  UnarmPathsFrom(cx, bindingId);
   if (RtState(cx).bindingFlips.size() < RtNames(cx).bindingKeys->size()) {
     RtState(cx).bindingFlips.resize(RtNames(cx).bindingKeys->size(), 0);
   }
@@ -4060,6 +4228,16 @@ uint32_t night_runtime_resolve_global_slot_guarded(JSContext* cx,
   JS::PropertyKey id = (*RtNames(cx).bindingKeys)[bindingId].get();
   uint32_t shape = 0;
   uint32_t entry = js::night::NightResolveGlobalSlotGuarded(cx, id, &shape);
+  if (entry & js::night::Night_bindingEntryLexical) {
+    if (!RtState(cx).strLitBase) {
+      return 0;
+    }
+    // Compiled code adds the slot's offset to this address. A GC that moves the
+    // environment also zeroes the rows, so it is stored again with the row.
+    *LinMem<uint32_t>(RtState(cx).strLitBase +
+                      js::night::Night_strlitGlobalLexicalOff) =
+        js::night::NightGlobalLexicalEnv(cx);
+  }
   uint32_t* row = LinMem<uint32_t>(RtEnv(cx).gslotsPtr + 8 * bindingId);
   row[0] = entry;
   row[1] = shape;
@@ -6452,14 +6630,13 @@ bool night_runtime_del_elem(JSContext* cx, uint32_t top, uint64_t val,
   // (see BlowGnameFuseKey).
   if (v.isObject() && IsActiveGlobal(&v.toObject())) {
     JS::RootedId did(cx);
-    if (JS_ValueToId(cx, k, &did)) {
-      BlowGnameFuseKey(did);
-      BlowBindingFuseKey(did);
-    } else {
-      JS_ClearPendingException(cx);
-      BlowAllGnameFuses();
-      BlowAllBindingFuses();
+    if (!JS_ValueToId(cx, k, &did)) {
+      return false;
     }
+    BlowGnameFuseKey(did);
+    BlowBindingFuseKey(did);
+    // The conversion can run script, so the delete must not repeat it.
+    k = js::IdToValue(did);
   }
   bool ok = strict ? js::DelElemOperation<true>(cx, v, k, &res)
                    : js::DelElemOperation<false>(cx, v, k, &res);
@@ -7061,14 +7238,13 @@ bool night_runtime_call(JSContext* cx, uint32_t top, uint32_t sp,
           IsActiveGlobal(&frame[2].toObject())) {
         JS::RootedId defId(cx);
         JS::RootedValue defKey(cx, frame[3]);
-        if (JS_ValueToId(cx, defKey, &defId)) {
-          BlowBindingFuseKey(defId);
-          BlowGnameFuseKey(defId);
-        } else {
-          JS_ClearPendingException(cx);
-          BlowAllBindingFuses();
-          BlowAllGnameFuses();
+        if (!JS_ValueToId(cx, defKey, &defId)) {
+          return false;
         }
+        BlowBindingFuseKey(defId);
+        BlowGnameFuseKey(defId);
+        // The conversion can run script, so the function must not repeat it.
+        frame[3] = js::IdToValue(defId);
       } else if (argc >= 3 && frame[2].isObject() && frame[3].isString() &&
                  frame[3].toString()->isAtom() &&
                  frame[0].asRawBits() ==
@@ -8301,6 +8477,8 @@ struct js::night::NightRuntimeState {
   alignas(16) GChainEntry gchain[kGChainSize] = {};
   uintptr_t noExtra[kNoExtraCacheN * 5] = {};
   std::vector<MethodDep> methodDeps;
+  std::vector<bool> pathRoots;
+  std::unordered_map<uint32_t, mozilla::HashNumber> pathHashes;
   std::vector<NightSlotTable> slotTables;
   NightAddMemo addMemo;
   NightCensusState census;
@@ -8330,6 +8508,13 @@ static GChainEntry* RtGChain(JSContext* cx) { return Rt(cx).gchain; }
 static uintptr_t* RtNoExtra(JSContext* cx) { return Rt(cx).noExtra; }
 static std::vector<MethodDep>& RtMethodDeps(JSContext* cx) {
   return Rt(cx).methodDeps;
+}
+static std::vector<bool>& RtPathRoots(JSContext* cx) {
+  return Rt(cx).pathRoots;
+}
+static std::unordered_map<uint32_t, mozilla::HashNumber>& RtPathHashes(
+    JSContext* cx) {
+  return Rt(cx).pathHashes;
 }
 static std::vector<NightSlotTable>& RtSlotTables(JSContext* cx) {
   return Rt(cx).slotTables;

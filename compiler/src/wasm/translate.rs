@@ -723,6 +723,10 @@ pub struct Helpers {
     /// -> i32` (leaf): arm a predicted-method cell for the receiver's
     /// prototype (`method.load`'s miss).
     pub method_arm: Func,
+    /// `night_runtime_path_arm(cell i32, root i32, atom0 i32, .., atom3 i32)
+    /// -> i32` (leaf): arm a path cell (`path.load`'s miss). Unused atoms are
+    /// `u32::MAX`.
+    pub path_arm: Func,
     /// `night_runtime_set_fun_name(cx, top, fun i64, name i64, prefixKind i32) -> ok`:
     /// `JSOp::SetFunName` -- set the inferred name on an anonymous function.
     /// Leaves `fun` on the stack (no out-slot).
@@ -1868,6 +1872,10 @@ pub struct TranslateCtx<'a> {
     pub source: &'a Source,
     pub opts: &'a Options,
     pub syn_gnames: &'a HashMap<NameId, u32>,
+    /// `EnvLayout::lexical_gnames`.
+    pub lexical_gnames: &'a HashSet<u32>,
+    /// The rows of `syn_gnames` that a path cell's path starts from.
+    pub path_roots: &'a HashSet<u32>,
     /// Per binding row, its predicted function's script and address
     /// (`EnvLayout::binding_preds`).
     pub binding_preds: &'a HashMap<u32, (ScriptId, u32)>,
@@ -1906,6 +1914,8 @@ pub struct TranslateCtx<'a> {
     pub lit_nslots_in: &'a HashMap<Site, u32>,
     pub prop_sites_in: &'a HashMap<Site, PropSiteIn>,
     pub method_sites_in: &'a HashMap<Site, MethodSiteIn>,
+    /// The path cells' addresses, by the site of the path's last `GetProp`.
+    pub path_sites_in: &'a HashMap<Site, u32>,
     /// The layout ids a stamp may make CLOSED (`closed_layouts`).
     pub closed_layouts_in: &'a HashSet<u32>,
     /// Same keying, each field's full predicted type (`ClassFieldFacts::
@@ -2718,6 +2728,8 @@ mod tests {
             source,
             opts,
             syn_gnames: empty_syn_gnames(),
+            lexical_gnames: empty_lexical_gnames(),
+            path_roots: empty_path_roots(),
             binding_preds: empty_binding_preds(),
             facts: empty_facts(),
             this_layouts_in: empty_this_layouts(),
@@ -2732,6 +2744,7 @@ mod tests {
             lit_nslots_in: empty_lit_stamps(),
             prop_sites_in: empty_prop_sites(),
             method_sites_in: empty_method_sites(),
+            path_sites_in: empty_path_sites(),
             closed_layouts_in: empty_closed_layouts(),
             layout_field_types_in: empty_layout_field_types(),
             fused_gnames: empty_fused_gnames(),
@@ -2782,6 +2795,9 @@ mod tests {
     empty_table!(empty_ctor_nslots, HashMap<ScriptId, u32>);
     empty_table!(empty_layout_field_types, HashMap<StampKey, HashMap<NameId, Claim>>);
     empty_table!(empty_syn_gnames, HashMap<NameId, u32>);
+    empty_table!(empty_lexical_gnames, HashSet<u32>);
+    empty_table!(empty_path_roots, HashSet<u32>);
+    empty_table!(empty_path_sites, HashMap<Site, u32>);
     empty_table!(empty_binding_preds, HashMap<u32, (ScriptId, u32)>);
     fn op_byte(o: JSOp) -> u8 {
         o as u16 as u8
@@ -3694,6 +3710,11 @@ mod tests {
             returns: vec![Type::I32],
         });
         let method_arm = stub(&mut m, ma_sig, true, "night_runtime_method_arm");
+        let pa_sig = m.signatures.push(SignatureData {
+            params: vec![Type::I32; 6],
+            returns: vec![Type::I32],
+        });
+        let path_arm = stub(&mut m, pa_sig, true, "night_runtime_path_arm");
         // math_unary: (kind i32, x f64) -> f64; math_pow: (x f64, y f64) -> f64.
         let mu_sig = m.signatures.push(SignatureData {
             params: vec![Type::I32, Type::F64],
@@ -4018,6 +4039,7 @@ mod tests {
                 new_this,
                 new_this_init,
                 method_arm,
+                path_arm,
             },
         )
     }
@@ -4422,6 +4444,8 @@ mod tests {
                         ..Default::default()
                     },
                     Default::default(),
+                    &Default::default(),
+                    &Default::default(),
                     Default::default(),
                     Default::default(),
                 )

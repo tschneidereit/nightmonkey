@@ -598,6 +598,16 @@ impl<'a> Gen<'a> {
         self.load_i32(low, FUNC_SCRIPT_SLOT_OFFSET)
     }
 
+    /// The id of the global binding that gcthing `name_index` names, if it has
+    /// a value cell.
+    fn binding(&self, name_index: u32) -> Option<u32> {
+        let &gc = self.script.gcthings.get(usize::try_from(name_index).unwrap())?;
+        match self.ctx.source.object(gc) {
+            SourceObject::String(s) => self.ctx.syn_gnames.get(&self.atoms.names.lookup(s)?).copied(),
+            _ => None,
+        }
+    }
+
     fn atom(&mut self, name_index: u32) -> R<u32> {
         let gc = *self
             .script
@@ -2064,11 +2074,33 @@ impl<'a> Gen<'a> {
                 self.rt(h.global_decl_instantiation, &[script, iv]);
             }
             GetGName => {
-                let a = self.atom(p.next_uint32().unwrap())?;
+                let index = p.next_uint32().unwrap();
+                let a = self.atom(index)?;
                 let for_typeof = self.next_is_typeof(op);
-                let (av, tv) = (self.i32c(a), self.i32c(u32::from(for_typeof)));
-                let r = self.rt_value(h.get_gname, &[av, tv]);
-                self.set_slot(d, r);
+                let slow = |g: &mut Self| {
+                    let (av, tv) = (g.i32c(a), g.i32c(u32::from(for_typeof)));
+                    let r = g.rt_value(h.get_gname, &[av, tv]);
+                    g.set_slot(d, r);
+                };
+                match self.binding(index).filter(|_| self.emits(FastPaths::CallsAndElements)) {
+                    // While the binding's value fuse is armed, its cell has the
+                    // value (docs/MIR.md §3).
+                    Some(b) => {
+                        let cell = self.i32c(h.global_vals_base + 16 * b);
+                        let fuse = self.load_i32(cell, crate::region_shape::BINDING_CELL_FUSE_OFF);
+                        let one = self.i32c(1);
+                        let armed = self.binop(Operator::I32And, fuse, one, Type::I32);
+                        self.fast_path(
+                            armed,
+                            |g, _| {
+                                let v = g.load_i64(cell, 0);
+                                g.set_slot(d, v);
+                            },
+                            slow,
+                        );
+                    }
+                    None => slow(self),
+                }
             }
             BindUnqualifiedGName => {
                 let a = self.atom(p.next_uint32().unwrap())?;
