@@ -26,7 +26,7 @@ option(NIGHT_DEBUG_ENV "Read the NIGHT_* debugging environment variables at acti
 set(NIGHT_CARGO "cargo" CACHE STRING "cargo executable")
 set(NIGHT_STACK_SIZE "67108864" CACHE STRING "linear-memory stack size of the shells, in bytes")
 set(NIGHT_CARGO_TARGET_DIR "" CACHE PATH "cargo target directory (default: <build>/cargo; share it between build trees)")
-set(NIGHT_ENGINE_VERSION "ff147" CACHE STRING
+set(NIGHT_ENGINE_VERSION "ff153" CACHE STRING
     "engine version the compiler is built for: a checked-in opcode table compiler/src/opcodes/<version>.rs and the cargo feature of the same name")
 
 if(NOT SPIDERMONKEY_DIST)

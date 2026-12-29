@@ -127,7 +127,7 @@ runner); `-DNIGHT_DEBUG=ON` turns on the runtime diagnostics and
 the crash-on-failure of the in-process lane; `-DNIGHT_DEBUG_ENV=ON` makes
 activation read `NIGHT_GC_STATS` and `NIGHT_CENSUS_TRACE` from the
 environment; `-DNIGHT_CHECK_TYPES=ON` checks field types at run time
-(see "Checking field types" below); `-DNIGHT_ENGINE_VERSION=ff147`
+(see "Checking field types" below); `-DNIGHT_ENGINE_VERSION`
 selects the engine version (below).
 
 Plain `cargo build` works for the Rust crates.
@@ -138,13 +138,14 @@ The compiler's opcode table (`JSOp`, opcode lengths and stack effects)
 is generated from the engine's `vm/Opcodes.h` by
 `scripts/gen_opcodes.py` and checked in under `compiler/src/opcodes/`,
 one file per supported engine version, each recording a digest of the
-header it came from. A cargo feature named after the version (e.g.,
-`ff147`) selects the table a build targets, and the lowerings
-feature-guard any per-version differences. The CMake build checks that
+header it came from. A cargo feature named after the version selects the
+table a build targets, and the lowerings feature-guard any per-version
+differences. The default is `ff153`. The Rust crates also build with `ff147`,
+but the runtime only builds against Firefox 153. The CMake build checks that
 the selected table is what the engine being built against generates:
 
 ```
-scripts/gen_opcodes.py check ff147 /path/to/firefox/obj-nightmonkey-sm/dist/include-private/vm/Opcodes.h
+scripts/gen_opcodes.py check ff153 /path/to/firefox/obj-nightmonkey-sm/dist/include-private/vm/Opcodes.h
 ```
 
 so an engine whose bytecode differs from the table, in shape or in

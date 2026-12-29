@@ -9,7 +9,7 @@ license.workspace = true
 [features]
 # The engine version whose opcode table (compiler/src/opcodes/<version>.rs)
 # the compiler is built for: exactly one.
-default = ["ff147"]
+default = ["ff153"]
 ff147 = []
 ff153 = []
 # Calls the runtime's check of TYPES at layout guards (`NIGHT_CHECK_TYPES`).
