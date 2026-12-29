@@ -204,6 +204,9 @@ static_assert(sizeof(PropertyIndex) == 4, "NI_INDEX_BYTES");
 static_assert(sizeof(GCPtr<Shape*>) == 4, "NI_PROTO_SHAPE_BYTES");
 static_assert(Shape::offsetOfCachePtr() == 12, "SHAPE_CACHE_OFFSET");
 static_assert(RegExpObject::offsetOfLastIndex() == 16, "REGEXP_LAST_INDEX_OFFSET");
+static_assert(RegExpObject::offsetOfFlags() == 32, "REGEXP_FLAGS_OFFSET");
+static_assert((JS::RegExpFlag::Global | JS::RegExpFlag::Sticky) == 0b1010,
+              "REGEXP_GLOBAL_OR_STICKY");
 static_assert(RegExpObject::offsetOfShared() == 40, "REGEXP_SHARED_OFFSET");
 static_assert(sizeof(ShapeCachePtr) == sizeof(uintptr_t), "SHAPE_CACHE_OFFSET");
 

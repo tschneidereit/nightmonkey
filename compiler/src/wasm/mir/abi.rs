@@ -194,9 +194,13 @@ pub(crate) const SHAPE_CACHE_TAG_MASK: u32 = 3;
 pub(crate) const SHAPE_CACHE_ITERATOR: u32 = 3;
 
 // --- RegExpObject: the regexp arm's run of a matcher --------------------
-/// `RegExpObject::offsetOfLastIndex()` and `offsetOfShared()` (fixed slots
-/// 0 and 3; the shared a private GC-thing value, its pointer the low word).
+/// `RegExpObject::offsetOfLastIndex()`, `offsetOfFlags()` and
+/// `offsetOfShared()` (fixed slots 0, 2 and 3; the shared a private GC-thing
+/// value, its pointer the low word).
 pub(crate) const REGEXP_LAST_INDEX_OFFSET: u32 = 16;
+pub(crate) const REGEXP_FLAGS_OFFSET: u32 = 32;
+/// `JS::RegExpFlag::Global | JS::RegExpFlag::Sticky`.
+pub(crate) const REGEXP_GLOBAL_OR_STICKY: u32 = 0b1010;
 pub(crate) const REGEXP_SHARED_OFFSET: u32 = 40;
 
 // --- MapObject and atoms: the inline Map.prototype.get -------------------

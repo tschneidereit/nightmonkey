@@ -2,8 +2,8 @@
  * vim: set ts=8 sts=2 et sw=2 tw=80: */
 
 // Snapshot-registration extras, shared with the in-process batch: the
-// self-hosted allowlist resolution and the regex literal program capture
-// (forced irregexp bytecode compilation), plus their serialization into the
+// self-hosted allowlist resolution and the regexp program capture (forced
+// irregexp bytecode compilation), plus their serialization into the
 // registration block for the external `nightmonkey` transform.
 
 #include "runtime/NightSnapshotExtras.h"
@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "irregexp/RegExpShim.h"  // ByteArrayData::data (inline)
+#include "gc/AllocKind.h"
 #include "js/GCVector.h"
 #include "runtime/Night.h"
 #include "runtime/NightEnv.h"
@@ -28,6 +29,8 @@
 #include "vm/ArrayObject.h"
 #include "vm/EnvironmentObject.h"
 #include "vm/GlobalObject.h"
+#include "vm/BytecodeUtil.h"
+#include "vm/JSAtomUtils.h"
 #include "vm/JSContext.h"
 #include "vm/JSFunction.h"
 #include "vm/JSScript.h"
@@ -38,6 +41,7 @@
 #include "vm/StringType.h"
 #include "vm/TypedArrayObject.h"
 
+#include "gc/GC-inl.h"
 #include "vm/JSObject-inl.h"
 #include "vm/JSScript-inl.h"
 #include "vm/NativeObject-inl.h"
@@ -62,28 +66,38 @@ static const char* const kSelfHosted[] = {
     "String.prototype.substr",         "Number.isNaN",
 };
 
-// NightRegexProgram is declared in NightSnapshotExtras.h.
+// One collected regexp program (both subject encodings).
+struct NightRegexProgram {
+  std::u16string pattern;
+  uint32_t flags = 0;
+  // The string that the regexp matches, if it only matches that string. It
+  // then has no bytecode.
+  std::u16string atom;
+  std::vector<uint8_t> latin1;
+  std::vector<uint8_t> twobyte;
+  uint32_t numRegisters = 0;
+  uint32_t pairCount = 0;
+};
 
-// Force irregexp BYTECODE compilation of a regex literal for both subject
+static std::u16string AtomChars(JSAtom* atom) {
+  JS::AutoCheckCannotGC nogc;
+  if (atom->hasLatin1Chars()) {
+    const JS::Latin1Char* c = atom->latin1Chars(nogc);
+    return std::u16string(c, c + atom->length());
+  }
+  return std::u16string(atom->twoByteChars(nogc), atom->length());
+}
+
+// Force irregexp BYTECODE compilation of a regexp for both subject
 // encodings. Any failure just skips the regex (it stays on the interpreter
 // at runtime). May GC.
 static void CollectOneRegex(JSContext* cx, JS::Handle<RegExpObject*> reobj,
                             std::set<std::pair<std::u16string, uint32_t>>& seen,
-                            std::vector<night::NightRegexProgram>& out) {
+                            std::vector<NightRegexProgram>& out) {
   JS::Rooted<JSAtom*> pattern(cx, reobj->getSource());
   uint32_t flagsVal = reobj->getFlags().value();
 
-  std::u16string pat;
-  {
-    JS::AutoCheckCannotGC nogc;
-    if (pattern->hasLatin1Chars()) {
-      const JS::Latin1Char* c = pattern->latin1Chars(nogc);
-      pat.assign(c, c + pattern->length());
-    } else {
-      const char16_t* c = pattern->twoByteChars(nogc);
-      pat.assign(c, c + pattern->length());
-    }
-  }
+  std::u16string pat = AtomChars(pattern);
   if (!seen.insert({pat, flagsVal}).second) {
     return;
   }
@@ -118,8 +132,17 @@ static void CollectOneRegex(JSContext* cx, JS::Handle<RegExpObject*> reobj,
     }
     return;
   }
-  if (shared->kind() != RegExpShared::Kind::RegExp) {
-    // Atom-kind patterns use the plain string matcher; nothing to compile.
+  if (shared->kind() == RegExpShared::Kind::Atom) {
+    // The matchers for plain strings don't implement these flags.
+    JS::RegExpFlags flags = shared->getFlags();
+    if (!flags.sticky() && !flags.unicode() && !flags.unicodeSets()) {
+      NightRegexProgram prog;
+      prog.pattern = std::move(pat);
+      prog.flags = flagsVal;
+      prog.atom = AtomChars(shared->patternAtom());
+      prog.pairCount = uint32_t(shared->pairCount());
+      out.push_back(std::move(prog));
+    }
     return;
   }
   RegExpShared::ByteCode* bcL1 = shared->getByteCode(/*latin1=*/true);
@@ -127,7 +150,7 @@ static void CollectOneRegex(JSContext* cx, JS::Handle<RegExpObject*> reobj,
   if (!bcL1 && !bcTB) {
     return;
   }
-  night::NightRegexProgram prog;
+  NightRegexProgram prog;
   prog.pattern = std::move(pat);
   prog.flags = flagsVal;
   if (bcL1) {
@@ -141,47 +164,137 @@ static void CollectOneRegex(JSContext* cx, JS::Handle<RegExpObject*> reobj,
   out.push_back(std::move(prog));
 }
 
-// Pre-pass over a script tree collecting regex literal programs (the tree is
-// already delazified). May GC; runs before the walk takes raw heap
-// addresses.
-bool js::night::CollectRegexPrograms(
-    JSContext* cx, JS::Handle<JSScript*> root,
-    std::set<std::pair<std::u16string, uint32_t>>& seen,
-    std::vector<night::NightRegexProgram>& out) {
-  JS::Rooted<GCVector<JSScript*, 0, SystemAllocPolicy>> worklist(cx);
-  if (!worklist.append(root)) {
-    return false;
+// How much irregexp bytecode to collect for regexps that the registered scripts
+// don't spell out. A program can cache arbitrarily many regexps, and their
+// matchers are about 13 times as large as the bytecode.
+static constexpr size_t kMaxHeapRegexBytecode = 512 * 1024;
+// How much of it to choose from. The bytecode of live regexps stays in the
+// snapshot, whether they are chosen or not.
+static constexpr size_t kMaxHeapRegexCandidates = 8 * kMaxHeapRegexBytecode;
+
+// Whether `obj` is a regexp with a pattern. A regexp whose constructor threw a
+// SyntaxError has none.
+static bool IsInitializedRegExp(JSObject* obj) {
+  constexpr size_t kSourceSlot = RegExpObject::flagsSlot() - 1;
+  return obj->is<RegExpObject>() &&
+         obj->as<RegExpObject>().getReservedSlot(kSourceSlot).isString();
+}
+
+// Create the regexps of the calls `new RegExp("...")`, `RegExp("...")` and the
+// same with a flags string in `script`, and append them. May GC.
+static bool AppendConstantRegExps(JSContext* cx, JS::Handle<JSScript*> script,
+                                  JS::MutableHandleVector<JSObject*> regexps) {
+  JS::Rooted<JSAtom*> pattern(cx);
+  for (jsbytecode* pc = script->code(); pc < script->codeEnd();
+       pc = GetNextPc(pc)) {
+    if (JSOp(*pc) != JSOp::GetGName ||
+        script->getName(pc) != cx->names().RegExp) {
+      continue;
+    }
+    jsbytecode* thisPc = GetNextPc(pc);
+    if (JSOp(*thisPc) != JSOp::IsConstructing &&
+        JSOp(*thisPc) != JSOp::Undefined) {
+      continue;
+    }
+    jsbytecode* patternPc = GetNextPc(thisPc);
+    if (JSOp(*patternPc) != JSOp::String) {
+      continue;
+    }
+    jsbytecode* flagsPc = GetNextPc(patternPc);
+    bool hasFlags = JSOp(*flagsPc) == JSOp::String;
+    // The call, or the copy of the callee that is `new.target`.
+    JSOp end = JSOp(*(hasFlags ? GetNextPc(flagsPc) : flagsPc));
+    if (end != JSOp::DupAt && end != JSOp::Call) {
+      continue;
+    }
+    JS::RegExpFlags flags = JS::RegExpFlag::NoFlags;
+    RegExpObject* regexp = nullptr;
+    pattern = AtomizeString(cx, script->getString(patternPc));
+    if (pattern && (!hasFlags || ParseRegExpFlags(
+                                     cx, script->getString(flagsPc), &flags))) {
+      regexp = RegExpObject::create(cx, pattern, flags, TenuredObject);
+    }
+    if (!regexp) {
+      // The call will throw.
+      cx->clearPendingException();
+      continue;
+    }
+    if (!regexps.append(regexp)) {
+      return false;
+    }
   }
-  JS::Rooted<JSScript*> current(cx);
-  JS::Rooted<JSFunction*> fun(cx);
-  JS::Rooted<RegExpObject*> reobj(cx);
-  while (!worklist.empty()) {
-    current = worklist.popCopy();
-    for (JS::GCCellPtr thing : current->gcthings()) {
-      if (!thing.is<JSObject>()) {
-        continue;
-      }
-      JSObject* obj = &thing.as<JSObject>();
-      if (obj->is<RegExpObject>()) {
-        reobj = &obj->as<RegExpObject>();
-        CollectOneRegex(cx, reobj, seen, out);
-        continue;
-      }
-      if (!obj->is<JSFunction>()) {
-        continue;
-      }
-      fun = &obj->as<JSFunction>();
-      if (!fun->isInterpreted()) {
-        continue;
-      }
-      JSScript* inner = JSFunction::getOrCreateScript(cx, fun);
-      if (!inner) {
-        return false;
-      }
-      if (!worklist.append(inner)) {
+  return true;
+}
+
+// Collect the programs of all regexps that exist now: first the literals of
+// the registered scripts and the results of their constructor calls with
+// constant arguments, then the other RegExpObjects in the zone (created by the
+// constructor, or literals in other scripts). May GC.
+static bool CollectRegexPrograms(JSContext* cx,
+                                 std::vector<NightRegexProgram>& out) {
+  JS::RootedVector<JSObject*> regexps(cx);
+  JS::Rooted<JSScript*> script(cx);
+  for (size_t i = 0; i < night::NightAllScriptsLength(); i++) {
+    script = night::NightAllScriptAt(i);
+    for (JS::GCCellPtr thing : script->gcthings()) {
+      if (thing && thing.is<JSObject>() &&
+          IsInitializedRegExp(&thing.as<JSObject>()) &&
+          !regexps.append(&thing.as<JSObject>())) {
         return false;
       }
     }
+    if (!AppendConstantRegExps(cx, script, &regexps)) {
+      return false;
+    }
+  }
+  size_t numConstant = regexps.length();
+  for (gc::AllocKind kind : gc::ObjectAllocKinds()) {
+    for (auto obj = cx->zone()->cellIter<JSObject>(kind); !obj.done();
+         obj.next()) {
+      if (IsInitializedRegExp(obj) && !regexps.append(obj)) {
+        return false;
+      }
+    }
+  }
+  std::set<std::pair<std::u16string, uint32_t>> seen;
+  JS::Rooted<RegExpObject*> reobj(cx);
+  // Prefer small regexps, so that a few large ones don't use up the limits. How
+  // large the bytecode is only shows after compiling, so the first order is by the
+  // length of the pattern.
+  std::vector<std::pair<size_t, size_t>> order;
+  for (size_t i = 0; i < regexps.length(); i++) {
+    size_t length = regexps[i]->as<RegExpObject>().getSource()->length();
+    order.emplace_back(i < numConstant ? 0 : length, i);
+  }
+  std::sort(order.begin() + numConstant, order.end());
+  auto size = [](const NightRegexProgram& prog) {
+    return prog.latin1.size() + prog.twobyte.size();
+  };
+  std::vector<NightRegexProgram> heap;
+  size_t candidateBytes = 0;
+  for (size_t i = 0;
+       i < order.size() && candidateBytes < kMaxHeapRegexCandidates; i++) {
+    reobj = &regexps[order[i].second]->as<RegExpObject>();
+    if (i < numConstant) {
+      CollectOneRegex(cx, reobj, seen, out);
+      continue;
+    }
+    size_t before = heap.size();
+    CollectOneRegex(cx, reobj, seen, heap);
+    if (heap.size() != before) {
+      candidateBytes += size(heap.back());
+    }
+  }
+  std::stable_sort(heap.begin(), heap.end(), [&](const auto& a, const auto& b) {
+    return size(a) < size(b);
+  });
+  size_t heapBytes = 0;
+  for (NightRegexProgram& prog : heap) {
+    heapBytes += size(prog);
+    if (heapBytes > kMaxHeapRegexBytecode) {
+      break;
+    }
+    out.push_back(std::move(prog));
   }
   return true;
 }
@@ -255,15 +368,61 @@ static void PadTo4(std::vector<uint8_t>& out) {
   }
 }
 
+// Record the programs of all regexps that exist now in the registration block,
+// replacing those of an earlier call. May GC. Format (read by the external
+// tool):
+//   u32 count, per entry: u32 flags, u32 numRegisters, u32 pairCount,
+//   u32 patternLen, patternLen x u16 (padded to 4), u32 atomLen, atomLen x u16
+//   (padded to 4), u32 latin1Len, bytes (padded to 4), u32 twobyteLen, bytes
+//   (padded to 4).
+// The buffer lives as long as the registration block that points to it.
+static bool CaptureRegexPrograms(JSContext* cx) {
+  static std::vector<uint8_t>* reBytes = nullptr;
+  if (!reBytes) {
+    reBytes = js_new<std::vector<uint8_t>>();
+    if (!reBytes) {
+      return false;
+    }
+  }
+  std::vector<NightRegexProgram> regexPrograms;
+  if (!CollectRegexPrograms(cx, regexPrograms)) {
+    return false;
+  }
+  reBytes->clear();
+  AppendU32(*reBytes, uint32_t(regexPrograms.size()));
+  for (const NightRegexProgram& rp : regexPrograms) {
+    AppendU32(*reBytes, rp.flags);
+    AppendU32(*reBytes, rp.numRegisters);
+    AppendU32(*reBytes, rp.pairCount);
+    for (const std::u16string& str : {rp.pattern, rp.atom}) {
+      AppendU32(*reBytes, uint32_t(str.size()));
+      for (char16_t c : str) {
+        reBytes->push_back(uint8_t(c));
+        reBytes->push_back(uint8_t(c >> 8));
+      }
+      PadTo4(*reBytes);
+    }
+    AppendU32(*reBytes, uint32_t(rp.latin1.size()));
+    reBytes->insert(reBytes->end(), rp.latin1.begin(), rp.latin1.end());
+    PadTo4(*reBytes);
+    AppendU32(*reBytes, uint32_t(rp.twobyte.size()));
+    reBytes->insert(reBytes->end(), rp.twobyte.begin(), rp.twobyte.end());
+    PadTo4(*reBytes);
+  }
+  night::NightRegistration& reg = night::gNightRegistration;
+  reg.regexPrograms = uint32_t(reinterpret_cast<uintptr_t>(reBytes->data()));
+  reg.regexProgramsLen = uint32_t(reBytes->size());
+#ifdef NIGHTMONKEY_DEBUG
+  fprintf(stderr, "night: %zu regexp programs\n", regexPrograms.size());
+#endif
+  return true;
+}
+
 // Registration-block self-hosted table (read by the external tool):
 //   u32 count, per entry: u32 scriptAddr, u32 nameLen, nameLen UTF-8 bytes
 //   (the dotted global path), padded to 4.
-// Registration-block regex program table:
-//   u32 count, per entry: u32 flags, u32 numRegisters, u32 pairCount,
-//   u32 patternLen, patternLen x u16 (padded to 4), u32 latin1Len, bytes
-//   (padded to 4), u32 twobyteLen, bytes (padded to 4).
-// Both buffers are leaked by design: their addresses are recorded in the
-// registration block and must survive into the snapshot.
+// The buffer is leaked by design: its address is recorded in the registration
+// block and must survive into the snapshot.
 bool js::NightSnapshotCaptureExtras(JSContext* cx, JS::Handle<JSScript*> root) {
   night::NightRegistration& reg = night::gNightRegistration;
   if (reg.numRoots == 0) {
@@ -276,24 +435,14 @@ bool js::NightSnapshotCaptureExtras(JSContext* cx, JS::Handle<JSScript*> root) {
     return false;
   }
 
-  // Regex programs (user tree + self-hosted trees). May GC, so it runs
-  // before any address is written down; what is written is re-derived at
-  // seal time anyway (NightSealSelfHostedAddresses).
-  std::set<std::pair<std::u16string, uint32_t>> regexSeen;
-  std::vector<night::NightRegexProgram> regexPrograms;
-  if (!night::CollectRegexPrograms(cx, root, regexSeen, regexPrograms)) {
+  // May GC, so it runs before any address is written down; what is written is
+  // re-derived at seal time anyway (NightSealSelfHostedAddresses).
+  if (!CaptureRegexPrograms(cx)) {
     return false;
-  }
-  for (size_t i = 0; i < shScripts.length(); i++) {
-    JS::Rooted<JSScript*> sh(cx, shScripts[i]);
-    if (!night::CollectRegexPrograms(cx, sh, regexSeen, regexPrograms)) {
-      return false;
-    }
   }
 
   auto* shBytes = js_new<std::vector<uint8_t>>();
-  auto* reBytes = js_new<std::vector<uint8_t>>();
-  if (!shBytes || !reBytes) {
+  if (!shBytes) {
     return false;
   }
   auto* shOffsets = js_new<std::vector<uint32_t>>();
@@ -318,34 +467,12 @@ bool js::NightSnapshotCaptureExtras(JSContext* cx, JS::Handle<JSScript*> root) {
                     reinterpret_cast<const uint8_t*>(shPaths[i]) + len);
     PadTo4(*shBytes);
   }
-  AppendU32(*reBytes, uint32_t(regexPrograms.size()));
-  for (const night::NightRegexProgram& rp : regexPrograms) {
-    AppendU32(*reBytes, rp.flags);
-    AppendU32(*reBytes, rp.numRegisters);
-    AppendU32(*reBytes, rp.pairCount);
-    AppendU32(*reBytes, uint32_t(rp.pattern.size()));
-    for (char16_t c : rp.pattern) {
-      reBytes->push_back(uint8_t(c));
-      reBytes->push_back(uint8_t(c >> 8));
-    }
-    PadTo4(*reBytes);
-    AppendU32(*reBytes, uint32_t(rp.latin1.size()));
-    reBytes->insert(reBytes->end(), rp.latin1.begin(), rp.latin1.end());
-    PadTo4(*reBytes);
-    AppendU32(*reBytes, uint32_t(rp.twobyte.size()));
-    reBytes->insert(reBytes->end(), rp.twobyte.begin(), rp.twobyte.end());
-    PadTo4(*reBytes);
-  }
   gShMirror = {shRoots, shBytes, shOffsets};
   reg.selfHosted = uint32_t(reinterpret_cast<uintptr_t>(shBytes->data()));
   reg.selfHostedLen = uint32_t(shBytes->size());
-  reg.regexPrograms = uint32_t(reinterpret_cast<uintptr_t>(reBytes->data()));
-  reg.regexProgramsLen = uint32_t(reBytes->size());
 #ifdef NIGHTMONKEY_DEBUG
-  fprintf(
-      stderr,
-      "night: snapshot extras: %zu selfhosted scripts, %zu regex programs\n",
-      size_t(shScripts.length()), regexPrograms.size());
+  fprintf(stderr, "night: snapshot extras: %zu selfhosted scripts\n",
+          size_t(shScripts.length()));
 #endif
   return true;
 }
@@ -483,6 +610,12 @@ bool js::NightSnapshotCaptureHeap(JSContext* cx) {
   }
   JS::Rooted<GlobalObject*> global(cx, cx->global());
   if (!global) {
+    return false;
+  }
+
+  // The top level may have created more regexps. This allocates, so it comes
+  // before the last GC.
+  if (!CaptureRegexPrograms(cx)) {
     return false;
   }
 

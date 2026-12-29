@@ -11,6 +11,7 @@
 
 namespace js {
 
+class RegExpObject;
 class VectorMatchPairs;
 
 // Collapsed AOT-matcher fast path for the RegExpMatcher (searcher=false) /
@@ -35,14 +36,28 @@ class VectorMatchPairs;
 int NightRegExpLeaf(JSContext* cx, const JS::Value& thisv,
                     const JS::Value& strv, bool forTest, JS::Value* out);
 
-// What MIR's regexp arm needs to decide a non-matching exec/test of `thisv`
-// itself (no GC): where it is an optimizable RegExpObject, neither global
-// nor sticky, whose compiled shared has AOT matchers: its shape, its shared
-// and the matchers' table indices (0 for an encoding without one). False
-// otherwise.
-bool NightRegExpLeafRow(JSContext* cx, const JS::Value& thisv,
-                        uint32_t* shape, uint32_t* shared, uint32_t* latin1Idx,
-                        uint32_t* twobyteIdx);
+// The rest of a test() and of an exec() after compiled code ran a successful
+// match itself (see the definitions).
+bool NightRegExpMatched(JSContext* cx, JSObject* regexp, JSString* string);
+[[nodiscard]] bool NightRegExpExecResult(JSContext* cx, JSObject* regexp,
+                                         JSString* string,
+                                         JS::MutableHandle<JS::Value> rval);
+
+// Run String.prototype.replace, match or split (`kind`, a
+// Night_regexpBuiltin* constant) on the call frame `[callee, this, args...]`
+// if it is an ordinary call with a regexp. *handled=false to run the
+// self-hosted code instead.
+[[nodiscard]] bool NightRegExpBuiltin(JSContext* cx, uint32_t kind,
+                                      const JS::Value* frame,
+                                      JS::MutableHandle<JS::Value> rval,
+                                      bool* handled);
+
+// What MIR's regexp arm needs to run a match of `regexp`, which is optimizable,
+// itself (no GC): where it is neither global nor sticky and its compiled shared
+// has AOT matchers: its shared and the matchers' table indices (0 for an
+// encoding without one). False otherwise.
+bool NightRegExpLeafRow(JSContext* cx, RegExpObject* regexp, uint32_t* shared,
+                        uint32_t* latin1Idx, uint32_t* twobyteIdx);
 
 namespace night {
 struct NightRegexEntry;

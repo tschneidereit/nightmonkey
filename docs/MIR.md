@@ -908,9 +908,16 @@ the helper. Those whose correctness rests on an invariant:
   elements on the object or its prototypes, and the recorded prototype
   shapes still hold. The iterator is linked into the compartment's
   active list, and a nursery object gets the whole-cell barrier.
+- *Regexps in string methods.* The bodies of the self-hosted
+  `String.prototype.replace`, `match` and `split`, in both tiers, first call
+  `night_runtime_regexp_builtin`. It runs the whole method if the string is
+  primitive, the regexp is optimizable and not sticky, and the replacement is a
+  string or a function. If the regexp has named groups, the replacement must be a
+  string without substitutions. Callers don't inline these bodies.
 - *Regexps.* A non-global, non-sticky `exec`/`test` runs the AOT matcher
-  from compiled code (`regexp_no_match`). Only a failed match is final,
-  since it changes nothing; a match is redone by the leaf.
+  from compiled code (`regexp_match`). A failed match has no side effects. After a
+  successful one, a helper updates the statics, and the generic path builds the
+  result of `exec` from the match positions.
 - *Concatenation* past the inline-string limit makes a rope in the
   nursery (`rope_concat`), while the zone allocates strings there.
 - *`load_elem` followed by an unbox* tests the unbox's tag first

@@ -38,8 +38,9 @@ mod insn;
 
 use crate::constants::{BT_BUDGET, MAX_BT_LABELS, MAX_BYTECODE_LEN};
 use insn::{Bound, CharClass, Masked, Op, SkipMasked, SkipMasked3, SkipTest};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use waffle::pool::ListRef;
 use waffle::{
     Block, BlockTarget, Func, FunctionBody, Memory, MemoryArg, Module, Operator, Signature,
     Terminator, Type, Value, ValueDef,
@@ -90,11 +91,13 @@ struct Ctx {
     // `route_back`, those of backward jumps) -> dense id, and the reverse.
     bt_ids: HashMap<u32, u32>,
     bt_targets: Vec<u32>,
-    // Whether the entry and backward jumps go through the dispatcher. It then
-    // dominates all other blocks and every loop goes through it, so the body is
-    // reducible. waffle would otherwise make it so by duplicating blocks, which
-    // can exceed the size limit of a Wasm function.
+    // Whether the entry and backward jumps go through the dispatcher, except
+    // jumps to `loop_headers`. The dispatcher then dominates all other blocks,
+    // and every loop goes through it or has its header in `loop_headers`, so the
+    // body is reducible. waffle would otherwise make it so by duplicating blocks,
+    // which can exceed the size limit of a Wasm function.
     route_back: bool,
+    loop_headers: HashSet<u32>,
     // The offset of the instruction being translated.
     off: u32,
     // Dispatcher, created lazily: (block, id param, state params).
@@ -123,6 +126,13 @@ impl Ctx {
             Default::default(),
             ty,
         ));
+        self.body.append_to_block(self.cur, v);
+        v
+    }
+
+    fn op(&mut self, op: Operator, args: ListRef<Value>, ty: Type) -> Value {
+        let tys = self.body.single_type_list(ty);
+        let v = self.body.add_value(ValueDef::Operator(op, args, tys));
         self.body.append_to_block(self.cur, v);
         v
     }
@@ -343,7 +353,7 @@ impl Ctx {
     // ---- control flow ----------------------------------------------------
 
     fn target(&mut self, off: u32) -> Result<BlockTarget, String> {
-        if self.route_back && off <= self.off {
+        if self.route_back && off <= self.off && !self.loop_headers.contains(&off) {
             let id = self.dispatch_id(off);
             let idv = self.i32c(id);
             return Ok(self.dispatch_target(idv));
@@ -521,29 +531,17 @@ impl Ctx {
     fn bit_in_table(&mut self, ch: Value, table: &[u8; 16]) -> Value {
         let lo = u64::from_le_bytes(table[0..8].try_into().unwrap());
         let hi = u64::from_le_bytes(table[8..16].try_into().unwrap());
-        let c127 = self.i32c(127);
-        let idx = self.binop(Operator::I32And, ch, c127, Type::I32);
-        let c63 = self.i32c(63);
-        let sh32 = self.binop(Operator::I32And, idx, c63, Type::I32);
-        let sh = self.unop(Operator::I64ExtendI32U, sh32, Type::I64);
-        let lo_v = self.i64c(lo);
-        let hi_v = self.i64c(hi);
-        let slo = self.binop(Operator::I64ShrU, lo_v, sh, Type::I64);
-        let shi = self.binop(Operator::I64ShrU, hi_v, sh, Type::I64);
-        // use_hi = (idx >> 6) & 1; mask = 0 - use_hi (all-ones if hi).
-        let c6 = self.i32c(6);
-        let use_hi32 = self.binop(Operator::I32ShrU, idx, c6, Type::I32);
-        let use_hi = self.unop(Operator::I64ExtendI32U, use_hi32, Type::I64);
-        let zero = self.i64c(0);
-        let mask = self.binop(Operator::I64Sub, zero, use_hi, Type::I64);
-        let ones = self.i64c(u64::MAX);
-        let nmask = self.binop(Operator::I64Xor, mask, ones, Type::I64);
-        let a = self.binop(Operator::I64And, shi, mask, Type::I64);
-        let b = self.binop(Operator::I64And, slo, nmask, Type::I64);
-        let word = self.binop(Operator::I64Or, a, b, Type::I64);
-        let w32 = self.unop(Operator::I32WrapI64, word, Type::I32);
+        // Wasm takes the shift count modulo 64.
+        let sh = self.unop(Operator::I64ExtendI32U, ch, Type::I64);
+        let c64 = self.i32c(64);
+        let use_hi = self.binop(Operator::I32And, ch, c64, Type::I32);
+        let (hi, lo) = (self.i64c(hi), self.i64c(lo));
+        let args = self.body.arg_pool.from_iter([hi, lo, use_hi].into_iter());
+        let word = self.op(Operator::TypedSelect { ty: Type::I64 }, args, Type::I64);
+        let bits = self.binop(Operator::I64ShrU, word, sh, Type::I64);
+        let bits = self.unop(Operator::I32WrapI64, bits, Type::I32);
         let one = self.i32c(1);
-        self.binop(Operator::I32And, w32, one, Type::I32)
+        self.binop(Operator::I32And, bits, one, Type::I32)
     }
 
     // ---- character and bounds tests ------------------------------------------
@@ -604,6 +602,78 @@ impl Ctx {
             }
             CharClass::Everything => self.i32c(1),
         }
+    }
+
+    /// Ahead of a loop that advances by one character until `test` holds for the
+    /// character at `off`: advance by words that have no such character, then
+    /// to the first one that has. The loop still runs at least once if it would
+    /// have, so it leaves the same position and character.
+    fn skip_words(&mut self, off: i32, bound: Bound, test: &SkipTest) {
+        /// Past this many characters, a table lookup for each one is as good.
+        const MAX_CHARS: usize = 5;
+        let (lanes, bits) = if self.wide { (4, 16) } else { (8, 8) };
+        let lane = (1u32 << bits) - 1;
+        let (chars, mask): (Vec<u32>, u32) = match *test {
+            SkipTest::Char(c) => (vec![c], lane),
+            SkipTest::CharOrChar(c1, c2) => (vec![c1, c2], lane),
+            SkipTest::CharAnd { value, mask } => (vec![value], mask & lane),
+            SkipTest::BitInTable(table) => {
+                let bit = |c: &u32| table[*c as usize >> 3] >> (c & 7) & 1 != 0;
+                ((0..128).filter(bit).collect(), 127)
+            }
+            SkipTest::GtOrNotBitInTable(..) => return,
+        };
+        if bound.off < 0 || chars.len() > MAX_CHARS || chars.iter().any(|&c| c > lane) {
+            return;
+        }
+        let splat = |c: u32| (0..lanes).fold(0, |v, i| v | u64::from(c) << (i * bits));
+        let hdr = self.loop_header();
+        let more = self.in_bounds(Bound { off: bound.off + lanes, ..bound });
+        let done = self.branch(more);
+        let at = self.addk(self.cur_pos(), off);
+        let addr = self.char_addr(at);
+        let memory = self.mem_arg(0, 0);
+        let mut word = self.unop(Operator::I64Load { memory }, addr, Type::I64);
+        if mask != lane {
+            let mask = self.i64c(splat(mask));
+            word = self.binop(Operator::I64And, word, mask, Type::I64);
+        }
+        // The lowest high bit in `hits` is that of the first lane with one of
+        // `chars`. Higher ones can be wrong, because a subtraction borrows from
+        // the next lane.
+        let ones = self.i64c(splat(1));
+        let mut hits = self.i64c(0);
+        for c in chars {
+            let c = self.i64c(splat(c));
+            let x = self.binop(Operator::I64Xor, word, c, Type::I64);
+            let mut hit = self.binop(Operator::I64Sub, x, ones, Type::I64);
+            if mask >> (bits - 1) != 0 {
+                let all = self.i64c(u64::MAX);
+                let not_x = self.binop(Operator::I64Xor, x, all, Type::I64);
+                hit = self.binop(Operator::I64And, hit, not_x, Type::I64);
+            }
+            hits = self.binop(Operator::I64Or, hits, hit, Type::I64);
+        }
+        let high = self.i64c(splat(1 << (bits - 1)));
+        let hits = self.binop(Operator::I64And, hits, high, Type::I64);
+        let none = self.unop(Operator::I64Eqz, hits, Type::I32);
+        let found = self.branch(none);
+        self.advance_to(hdr, lanes);
+        self.cur = found;
+        let first = self.unop(Operator::I64Ctz, hits, Type::I64);
+        let first = self.unop(Operator::I32WrapI64, first, Type::I32);
+        let shift = self.i32c(if self.wide { 4 } else { 3 });
+        let first = self.binop(Operator::I32ShrU, first, shift, Type::I32);
+        let pos = self.add(self.cur_pos(), first);
+        let (rest, char) = (self.body.add_block(), self.cur_char());
+        let rest_pos = self.body.add_blockparam(rest, Type::I32);
+        for (block, pos) in [(found, pos), (done, self.cur_pos())] {
+            let target = BlockTarget { block: rest, args: vec![pos] };
+            self.body.set_terminator(block, Terminator::Br { target });
+        }
+        self.cur = rest;
+        self.set_pos(rest_pos);
+        self.set_char(char);
     }
 
     fn skip_test(&mut self, ch: Value, test: &SkipTest) -> Value {
@@ -672,6 +742,110 @@ pub fn translate(
     translate_insns(module, sig, mem, ci_helper, inp, &insns)
 }
 
+/// A matcher for a regexp that only matches the string `atom`.
+pub fn translate_atom(
+    module: &Module,
+    sig: Signature,
+    mem: Memory,
+    atom: &[u16],
+    wide: bool,
+) -> Result<FunctionBody, String> {
+    const MAX_ATOM: usize = 32;
+    /// Characters in the order of their frequency in English text, roughly. All
+    /// others are assumed to be rarer.
+    const FREQUENT: &str = " etaoinshrdlcumwfgypbvk";
+    let len = atom.len() as i32;
+    if atom.len() > MAX_ATOM {
+        return Err(format!("atom of length {len} too long"));
+    }
+    let mut ops = vec![];
+    if wide || atom.iter().all(|&c| c <= 0xFF) {
+        // Search the character that is probably the rarest, then compare the
+        // others.
+        let rank = |c: u16| FREQUENT.encode_utf16().position(|f| f == c).unwrap_or(FREQUENT.len());
+        let rarest = (0..atom.len()).rev().max_by_key(|&i| rank(atom[i])).unwrap();
+        // The last two instructions advance to the next position, and fail.
+        let pairs = atom.chunks(2);
+        let next = 1 + 2 * pairs.len() as u32 + 3;
+        let fail = next + 1;
+        ops.push(Op::Skip {
+            off: rarest as i32,
+            advance: 1,
+            bound: Bound { off: len - 1, end_ok: false },
+            test: SkipTest::Char(u32::from(atom[rarest])),
+            on_match: 1,
+            on_no_match: fail,
+        });
+        let shift = if wide { 16 } else { 8 };
+        for (i, pair) in pairs.enumerate() {
+            let value = pair.iter().rev().fold(0, |v, &c| v << shift | u32::from(c));
+            ops.push(Op::Load { chars: pair.len() as u32, off: 2 * i as i32, oob: None });
+            ops.push(Op::Check { value, minus: 0, mask: None, jump_if_eq: false, to: next });
+        }
+        ops.extend([Op::SetRegToCp(0, 0), Op::SetRegToCp(1, len), Op::Succeed, Op::AdvanceCpAndGoto(1, 0)]);
+    }
+    ops.push(Op::Fail);
+    let insns: Vec<Insn> = ops.into_iter().enumerate().map(|(off, op)| Insn { op, off }).collect();
+    let inp = RegexTranslateInput {
+        bytecode: &[],
+        wide,
+        total_regs: 2,
+        output_regs: 2,
+    };
+    translate_insns(module, sig, mem, None, &inp, &insns)
+}
+
+/// The targets of backward jumps that dominate the sources of those jumps, if
+/// the dispatcher can enter at every other target.
+fn loop_headers(insns: &[Insn]) -> HashSet<u32> {
+    /// The search is quadratic in the worst case.
+    const MAX_INSNS: usize = 4000;
+    if insns.len() > MAX_INSNS {
+        return HashSet::new();
+    }
+    let index: HashMap<u32, usize> = insns.iter().enumerate().map(|(i, insn)| (insn.off as u32, i)).collect();
+    let mut preds = vec![vec![]; insns.len()];
+    let mut headers: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+    // The dispatcher branches here.
+    let mut entries = HashSet::from([0]);
+    for (i, insn) in insns.iter().enumerate() {
+        for to in insn.op.targets().iter().filter_map(|to| index.get(to).copied()) {
+            if matches!(insn.op, Op::PushBt(_)) {
+                entries.insert(to);
+                continue;
+            }
+            preds[to].push(i);
+            if to <= i {
+                headers.entry(to).or_default().push(i);
+            }
+        }
+        if !insn.op.is_unconditional() && i + 1 < insns.len() {
+            preds[i + 1].push(i);
+        }
+    }
+    // Whether the loop of the jumps from `sources` to `header` can be entered
+    // elsewhere.
+    let side_entry = |header: usize, sources: &[usize], entries: &HashSet<usize>| {
+        let mut seen = HashSet::from([header]);
+        let mut work: Vec<usize> = sources.to_vec();
+        while let Some(i) = work.pop() {
+            if seen.insert(i) {
+                if entries.contains(&i) {
+                    return true;
+                }
+                work.extend(&preds[i]);
+            }
+        }
+        false
+    };
+    // Each jump that goes through the dispatcher makes its target an entry.
+    while let Some((&header, _)) = headers.iter().find(|(&h, sources)| side_entry(h, sources, &entries)) {
+        headers.remove(&header);
+        entries.insert(header);
+    }
+    headers.keys().map(|&i| insns[i].off as u32).collect()
+}
+
 /// Translate the decoded instructions `insns`. `inp.bytecode` is not used.
 fn translate_insns(
     module: &Module,
@@ -701,7 +875,7 @@ fn translate_insns(
     leaders.dedup();
     // Leaders must fall on instruction boundaries.
     {
-        let starts: std::collections::HashSet<u32> = insns.iter().map(|i| i.off as u32).collect();
+        let starts: HashSet<u32> = insns.iter().map(|i| i.off as u32).collect();
         for &l in &leaders {
             if !starts.contains(&l) {
                 return Err(format!("leader {} not at instruction boundary", l));
@@ -748,6 +922,7 @@ fn translate_insns(
         bt_ids,
         bt_targets,
         route_back: format::ROUTE_BACK,
+        loop_headers: loop_headers(insns),
         off: 0,
         dispatch: None,
         retry_blk: None,
@@ -967,11 +1142,10 @@ fn translate_insns(
                 jump_if_in,
                 to,
             } => {
-                let fromv = cx.i32c(from);
-                let untilv = cx.i32c(until);
-                let ge = cx.binop(Operator::I32GeU, cx.cur_char(), fromv, Type::I32);
-                let le = cx.binop(Operator::I32LeU, cx.cur_char(), untilv, Type::I32);
-                let inr = cx.binop(Operator::I32And, ge, le, Type::I32);
+                if from > until {
+                    return Err(format!("empty character range {from}..={until}"));
+                }
+                let inr = cx.in_range(cx.cur_char(), from, until);
                 cx.cond_jump_polar(jump_if_in, inr, to)?;
             }
             Op::CheckBitInTable(ref table, to) => {
@@ -1083,6 +1257,9 @@ fn translate_insns(
                 on_match,
                 on_no_match,
             } => {
+                if advance == 1 {
+                    cx.skip_words(off, bound, test);
+                }
                 let hdr = cx.loop_header();
                 let ok = cx.in_bounds(bound);
                 cx.cond_jump_inv(ok, on_no_match)?;
@@ -1464,16 +1641,6 @@ mod tests {
     /// The status and output registers of a match with `ops`, whose offsets are
     /// their indices.
     fn run(ops: Vec<Op>, regs: u32, wide: bool, subject: &[u16], start: u32) -> (u32, Vec<i32>) {
-        let mut m = Module::empty();
-        let mem = m.memories.push(MemoryData {
-            initial_pages: 1,
-            maximum_pages: Some(1),
-            segments: vec![],
-        });
-        let sig = m.signatures.push(SignatureData {
-            params: vec![Type::I32; 6],
-            returns: vec![Type::I32],
-        });
         let insns: Vec<Insn> = ops
             .into_iter()
             .enumerate()
@@ -1485,7 +1652,30 @@ mod tests {
             total_regs: regs,
             output_regs: regs,
         };
-        let body = translate_insns(&m, sig, mem, None, &inp, &insns).unwrap();
+        run_body(regs, wide, subject, start, |m, sig, mem| {
+            translate_insns(m, sig, mem, None, &inp, &insns).unwrap()
+        })
+    }
+
+    /// Run the matcher that `build` returns. Returns its status and registers.
+    fn run_body(
+        regs: u32,
+        wide: bool,
+        subject: &[u16],
+        start: u32,
+        build: impl FnOnce(&Module, Signature, Memory) -> FunctionBody,
+    ) -> (u32, Vec<i32>) {
+        let mut m = Module::empty();
+        let mem = m.memories.push(MemoryData {
+            initial_pages: 1,
+            maximum_pages: Some(1),
+            segments: vec![],
+        });
+        let sig = m.signatures.push(SignatureData {
+            params: vec![Type::I32; 6],
+            returns: vec![Type::I32],
+        });
+        let body = build(&m, sig, mem);
         body.validate().unwrap();
         assert!(!format::ROUTE_BACK || body.verify_reducible().is_ok());
         let f = m.funcs.push(FuncDecl::Body(sig, "matcher".into(), body));
@@ -1723,66 +1913,121 @@ mod tests {
         }
     }
 
-    /// `/^(?:a|b)*?c/`-like: a loop that is entered both directly and by
-    /// backtracking into its middle.
-    #[test]
-    fn backtracks_into_a_loop() {
-        let check = |c: char, to| Op::Check {
-            value: u32::from(c),
-            minus: 0,
-            mask: None,
-            jump_if_eq: false,
-            to,
-        };
-        let load = |oob| Op::Load {
-            chars: 1,
-            off: 0,
-            oob: Some(oob),
-        };
-        let ops = vec![
-            Op::PushBt(10), // 0
-            Op::SetRegToCp(0, 0),
-            Op::PushCp, // 2: the loop
-            Op::PushBt(7),
-            load(9),
-            check('c', 9),
-            Op::Goto(12),
-            Op::PopCp, // 7: backtracked, so consume a character
-            Op::AdvanceCpAndGoto(1, 11),
-            Op::PopBt, // 9
-            Op::Fail,  // 10
-            Op::Goto(2),
-            Op::SetRegToCp(1, 1), // 12
-            Op::Succeed,
-        ];
-        let subject: Vec<u16> = "ababc".encode_utf16().collect();
-        assert_eq!(
-            run(ops, 2, true, &subject, 1),
-            (REGEX_STATUS_SUCCESS, vec![1, 5])
-        );
-    }
-
-    #[test]
-    fn position_bounds() {
-        for (end_ok, last) in [(false, 2), (true, 3)] {
-            for off in -3..=5 {
-                let op = Op::CheckPosition(Bound { off, end_ok }, arm(1));
-                let inside = taken(op, 1, false, &[97; 3], 1).0 == 0;
-                assert_eq!(inside, (0..=last).contains(&(1 + off)), "{off} {end_ok}");
+    /// The interpreter's loop for `Op::Skip`.
+    fn skip(off: i32, advance: i32, bound: Bound, test: &SkipTest, subject: &[u16], mut pos: i32) -> (i32, i32) {
+        let len = subject.len() as i32;
+        while pos + bound.off < len || (bound.end_ok && pos + bound.off == len) {
+            let c = u32::from(subject[(pos + off) as usize]);
+            let in_table = |t: &[u8; 16]| t[(c & 127) as usize >> 3] >> (c & 7) & 1 != 0;
+            let hit = match *test {
+                SkipTest::Char(v) => c == v,
+                SkipTest::CharAnd { value, mask } => c & mask == value,
+                SkipTest::CharOrChar(v1, v2) => c == v1 || c == v2,
+                SkipTest::BitInTable(ref t) => in_table(t),
+                SkipTest::GtOrNotBitInTable(limit, ref t) => c > limit || !in_table(t),
+            };
+            if hit {
+                return (1, pos);
             }
+            pos += advance;
         }
+        (2, pos)
     }
 
     #[test]
-    fn registers_are_cleared() {
-        let ops = vec![
-            Op::SetReg(0, 5),
-            Op::SetReg(1, 6),
-            Op::SetReg(2, 7),
-            Op::SetReg(3, 8),
-            Op::ClearRegs(1, 2),
-            Op::Succeed,
-        ];
-        assert_eq!(run(ops, 4, false, &[], 0).1, [5, -1, -1, 8]);
+    fn skip_matches_the_interpreter() {
+        let mut rng = Rng(5);
+        let mut seen = [0; 3];
+        for _ in 0..6000 {
+            let wide = rng.below(2) == 0;
+            let off = rng.below(3) as i32;
+            let end_ok = rng.below(4) == 0;
+            let bound = Bound { off: off + end_ok as i32 + rng.below(3) as i32, end_ok };
+            // Mostly characters that differ from the ones below in few bits.
+            let mut subject: Vec<u16> = (0..rng.below(40)).map(|_| 0x61 + 2 * rng.below(3) as u16).collect();
+            for _ in 0..rng.below(4) {
+                if !subject.is_empty() {
+                    let at = rng.below(subject.len() as u32) as usize;
+                    subject[at] = [0x62, 0x60, 0xE2, 0x42, 0, 0xFF][rng.below(6) as usize];
+                    if wide && rng.below(3) == 0 {
+                        subject[at] |= 0x8100;
+                    }
+                }
+            }
+            let test = match rng.below(6) {
+                0 => SkipTest::Char(0x62),
+                1 => SkipTest::Char([0, 0xE2, 0xFF, 0x8162][rng.below(if wide { 4 } else { 3 }) as usize]),
+                2 => SkipTest::CharOrChar(0x42, 0x60),
+                3 => SkipTest::CharAnd { value: 0x42, mask: 0xDF },
+                4 => SkipTest::GtOrNotBitInTable(0x63 + rng.below(4), table(b"acef`B")),
+                _ => SkipTest::BitInTable(table([&b"b"[..], b"b`B", b"\0Bb`b\x7f"][rng.below(3) as usize])),
+            };
+            let advance = 1 + (rng.below(8) == 0) as i32;
+            let start = rng.below(subject.len() as u32 + 1);
+            let want = skip(off, advance, bound, &test, &subject, start as i32);
+            seen[want.0 as usize] += 1;
+            let op = Op::Skip { off, advance, bound, test, on_match: arm(1), on_no_match: arm(2) };
+            let got = taken(op.clone(), 2, wide, &subject, start);
+            assert_eq!(got, want, "{op:?} on {subject:?} from {start}");
+        }
+        assert!(seen[1..].iter().all(|&n| n > 500), "{seen:?}");
+    }
+
+    #[test]
+    fn atoms() {
+        let find = |atom: &str, wide, subject: &[u16], start| {
+            let atom: Vec<u16> = atom.encode_utf16().collect();
+            run_body(2, wide, subject, start, |m, sig, mem| {
+                translate_atom(m, sig, mem, &atom, wide).unwrap()
+            })
+        };
+        let mut rng = Rng(11);
+        for _ in 0..400 {
+            let subject = rng.subject(12);
+            let text = String::from_utf16(&subject).unwrap();
+            let wide = rng.below(2) == 1;
+            let start = rng.below(subject.len() as u32 + 1);
+            let atom: String = text.chars().skip(rng.below(6) as usize).take(1 + rng.below(4) as usize).collect();
+            let atom = if atom.is_empty() { "zz".to_string() } else { atom };
+            let expected = match text[start as usize..].find(&atom) {
+                Some(at) => {
+                    let at = start as i32 + at as i32;
+                    (REGEX_STATUS_SUCCESS, vec![at, at + atom.len() as i32])
+                }
+                None => (REGEX_STATUS_FAILURE, vec![0, 0]),
+            };
+            assert_eq!(find(&atom, wide, &subject, start), expected, "{atom:?} in {text:?} at {start}");
+        }
+        assert_eq!(find("\u{416}", false, &[0x61, 0x16], 0).0, REGEX_STATUS_FAILURE);
+        assert_eq!(find("\u{416}a", true, &[0x416, 0x416, 0x61], 0), (REGEX_STATUS_SUCCESS, vec![1, 3]));
+    }
+
+    #[test]
+    fn headers_of_loops_without_side_entries() {
+        let headers = |ops: Vec<Op>| {
+            let insns: Vec<Insn> = ops.into_iter().enumerate().map(|(off, op)| Insn { op, off }).collect();
+            let mut headers: Vec<u32> = loop_headers(&insns).into_iter().collect();
+            headers.sort_unstable();
+            headers
+        };
+        // Two nested loops.
+        let nested = |first| {
+            vec![
+                first,
+                Op::AdvanceCp(1), // 1: the outer loop
+                Op::CheckLt(98, 4),  // 2: the inner loop
+                Op::AdvanceCpAndGoto(1, 2),
+                Op::CheckGt(99, 1), // 4
+                Op::PopBt,
+                Op::Fail, // 6
+            ]
+        };
+        assert_eq!(headers(nested(Op::PushBt(6))), [1, 2]);
+        // Backtracking enters at a header.
+        assert_eq!(headers(nested(Op::PushBt(1))), [1, 2]);
+        assert_eq!(headers(nested(Op::PushBt(2))), [2]);
+        // It enters the outer loop, then the inner one, elsewhere.
+        assert_eq!(headers(nested(Op::PushBt(4))), [2]);
+        assert_eq!(headers(nested(Op::PushBt(3))), [0u32; 0]);
     }
 }

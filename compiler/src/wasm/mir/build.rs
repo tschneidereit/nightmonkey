@@ -1553,6 +1553,7 @@ impl<'s, 'a> Run<'s, 'a> {
                     && ks.bytecode.len() <= cap
                     && !(construct && ks.is_class_ctor)
                     && !(!construct && ks.is_class_ctor)
+                    && crate::wasm::regexp_builtin_kind(s.ctx.source, k).is_none()
                     && (allow_callee_loops || !ks.try_notes.iter().any(|t| t.kind == TryNoteKind::Loop))
             })
             .collect();

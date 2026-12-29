@@ -1014,6 +1014,34 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// Return from the function if `night_runtime_regexp_builtin` handles the
+    /// call.
+    fn try_regexp_builtin(&mut self, kind: u32) {
+        self.set_site(SiteWord::Leaf { pc: Pc::new(0) });
+        let top = self.add_off(self.vp, self.layout.local_base());
+        let kind = self.i32c(kind);
+        let f = self.h.regexp_builtin;
+        let r = self.call(f, &[self.cx, top, self.sp, kind], Some(Type::I32)).unwrap();
+        let (done, ok, threw, run) =
+            (self.body.add_block(), self.body.add_block(), self.body.add_block(), self.body.add_block());
+        self.cond_br(r, Self::goto(done), Self::goto(run));
+        (self.cur, self.live) = (done, true);
+        let two = self.i32c(2);
+        let err = self.binop(Operator::I32Eq, r, two, Type::I32);
+        self.cond_br(err, Self::goto(threw), Self::goto(ok));
+        (self.cur, self.live) = (threw, true);
+        let flags = self.i32c(FLAGS_ALL);
+        let one = self.i32c(1);
+        self.terminate(Terminator::Return { values: vec![one, flags] });
+        (self.cur, self.live) = (ok, true);
+        let v = self.load_i64(top, 0);
+        self.store_i64(self.retval_out, 0, v);
+        let zero = self.i32c(0);
+        let flags = self.i32c(FLAGS_ALL);
+        self.terminate(Terminator::Return { values: vec![zero, flags] });
+        (self.cur, self.live) = (run, true);
+    }
+
     fn prologue(&mut self) {
         let nargs = u32::from(self.script.nargs);
         // Formals the caller did not pass read as undefined.
@@ -1029,6 +1057,9 @@ impl<'a> Gen<'a> {
         // Every slot is a valid Value before the first helper call.
         let none = self.i64c(SiteWord::NONE);
         self.store_i64(self.vp, self.layout.site(), none);
+        if let Some(kind) = crate::wasm::regexp_builtin_kind(self.ctx.source, self.sid) {
+            self.try_regexp_builtin(kind);
+        }
         for j in 0..self.layout.nlocals {
             self.store_i64(self.vp, self.layout.local(j), undef);
         }

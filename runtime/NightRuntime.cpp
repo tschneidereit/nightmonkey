@@ -6655,18 +6655,41 @@ int32_t night_runtime_typeof_eq(JSContext* cx, uint64_t a, uint32_t operand) {
 // that does not match runs its matcher with no call here.
 static void ArmRegExpLeaf(JSContext* cx, uint64_t re) {
   uint32_t base = RtState(cx).strLitBase;
-  uint32_t shape, shared, l1, tb;
-  if (!base || !js::NightRegExpLeafRow(cx, JS::Value::fromRawBits(re), &shape,
-                                       &shared, &l1, &tb)) {
+  JS::Value v = JS::Value::fromRawBits(re);
+  if (!base || !v.isObject() ||
+      !js::IsOptimizableRegExpObject(&v.toObject(), cx)) {
     return;
   }
-  *LinMem<uint32_t>(base + js::night::Night_strlitRegExpShapeOff) = shape;
+  auto* regexp = &v.toObject().as<js::RegExpObject>();
+  *LinMem<uint32_t>(base + js::night::Night_strlitRegExpShapeOff) =
+      uint32_t(reinterpret_cast<uintptr_t>(regexp->shape()));
+  uint32_t shared, l1, tb;
+  if (!js::NightRegExpLeafRow(cx, regexp, &shared, &l1, &tb)) {
+    return;
+  }
   js::night::NightRegexLeafBlock& blk = js::night::NightData(cx).regexLeaf;
   js::night::NightRegexLeafRow& row =
       blk.rows[(shared >> 4) & (js::night::Night_regexLeafRows - 1)];
   row.shared = shared;
   row.latin1Idx = l1;
   row.twobyteIdx = tb;
+}
+
+int32_t night_runtime_regexp_builtin(JSContext* cx, uint32_t top, uint32_t sp,
+                                     uint32_t kind) {
+  SetNightTop(cx, top);
+  JS::RootedValue rval(cx);
+  bool handled;
+  bool ok = js::NightRegExpBuiltin(cx, kind, LinMem<JS::Value>(sp), &rval,
+                                   &handled);
+  if (!ok) {
+    return 2;
+  }
+  if (!handled) {
+    return 0;
+  }
+  WriteNightOut(top, rval.get().asRawBits());
+  return 1;
 }
 
 uint64_t night_runtime_regexp_leaf(JSContext* cx, uint64_t re, uint64_t str,
@@ -6679,6 +6702,26 @@ uint64_t night_runtime_regexp_leaf(JSContext* cx, uint64_t re, uint64_t str,
     return out.asRawBits();
   }
   return JS::MagicValue(JS_GENERIC_MAGIC).asRawBits();
+}
+
+int32_t night_runtime_regexp_matched(JSContext* cx, uint64_t re, uint64_t str) {
+  return js::NightRegExpMatched(cx, &JS::Value::fromRawBits(re).toObject(),
+                                JS::Value::fromRawBits(str).toString())
+             ? 1
+             : 0;
+}
+
+bool night_runtime_regexp_exec_result(JSContext* cx, uint32_t top, uint64_t re,
+                                      uint64_t str) {
+  SetNightTop(cx, top);
+  JS::RootedValue rval(cx);
+  if (!js::NightRegExpExecResult(cx, &JS::Value::fromRawBits(re).toObject(),
+                                 JS::Value::fromRawBits(str).toString(),
+                                 &rval)) {
+    return false;
+  }
+  WriteNightOut(top, rval.get().asRawBits());
+  return true;
 }
 
 // Strict-equality of `a` against an immediate constant (`StrictConstantEq`).
@@ -6924,6 +6967,72 @@ bool night_runtime_call_iter(JSContext* cx, uint32_t top, uint32_t sp,
   return night_runtime_call(cx, top, sp, argc);
 }
 
+static MOZ_ALWAYS_INLINE bool IsCell(const JS::PersistentRootedValue* cell,
+                                     const JS::Value& v) {
+  return cell && v.asRawBits() == cell->get().asRawBits();
+}
+
+// RegExp.prototype.exec/.test fast path (self-hosted, so it does NOT take a
+// native's path). The caller has checked the callee's identity, so an
+// instance-level `.exec` override still takes the generic path. Guard by an
+// optimizable RegExpObject `this` + a string arg; dispatch the engine's JIT
+// exec/test directly, bypassing the interpreted self-hosted frame.
+// *handled=false if the guard fails.
+static bool RegExpExecTest(JSContext* cx, uint32_t top, JS::Value* frame,
+                           uint32_t argc, bool isTest, bool* handled) {
+  *handled = false;
+  if (argc < 1 || !frame[2].isString() || !frame[1].isObject() ||
+      !frame[1].toObject().is<js::RegExpObject>() ||
+      !js::IsOptimizableRegExpObject(&frame[1].toObject(), cx)) {
+    return true;
+  }
+  // The FromJit entries assume a non-negative int32 lastIndex (the JIT
+  // guards it before taking them). Anything else must run the
+  // self-hosted path, which applies ToLength (side effects + clamping).
+  // RegExpBuiltinExec reads lastIndex for every regexp, so a non-number
+  // value is observable even when the regexp is neither global nor
+  // sticky and the value itself is ignored.
+  js::RegExpObject* reobj = &frame[1].toObject().as<js::RegExpObject>();
+  JS::Value li = reobj->getLastIndex();
+  if (reobj->isGlobalOrSticky() ? !li.isInt32() || li.toInt32() < 0
+                                : !li.isNumber()) {
+    return true;
+  }
+  js::AutoCheckRecursionLimit recursion(cx);
+  if (!recursion.check(cx)) {
+    return false;
+  }
+  // Collapsed one-frame path when the regex has an AOT wasm matcher:
+  // matcher + lazy statics + lastIndex, no result object for test().
+  if (js::night::NightData(cx).regexTableCount != 0) {
+    if (!js::NightRegExpExecTestFast(cx, frame, isTest, handled)) {
+      return false;
+    }
+    if (*handled) {
+      WriteNightOut(top, frame[0].asRawBits());
+      return true;
+    }
+  }
+  *handled = true;
+  JS::Rooted<js::RegExpObject*> re(cx,
+                                   &frame[1].toObject().as<js::RegExpObject>());
+  JS::RootedString input(cx, frame[2].toString());
+  if (isTest) {
+    bool result = false;
+    if (!js::RegExpBuiltinExecTestFromJit(cx, re, input, &result)) {
+      return false;
+    }
+    WriteNightOut(top, JS::BooleanValue(result).asRawBits());
+    return true;
+  }
+  JS::RootedValue out(cx);
+  if (!js::RegExpBuiltinExecMatchFromJit(cx, re, input, nullptr, &out)) {
+    return false;
+  }
+  WriteNightOut(top, out.asRawBits());
+  return true;
+}
+
 bool night_runtime_call(JSContext* cx, uint32_t top, uint32_t sp,
                         uint32_t argc) {
   SetNightTop(cx, top);
@@ -6992,67 +7101,13 @@ bool night_runtime_call(JSContext* cx, uint32_t top, uint32_t sp,
         BlowAllGnameFuses();
       }
     }
-    // RegExp.prototype.exec/.test fast path (self-hosted, so it does NOT take
-    // the native branch below). Guard by callee identity + an optimizable
-    // RegExpObject `this` + a string arg; dispatch the engine's JIT exec/test
-    // directly, bypassing the interpreted self-hosted frame. The identity
-    // guard means an instance-level `.exec` override still takes the generic
-    // path (its callee would not match this cell).
-    if (MOZ_UNLIKELY(RtFns(cx).regExpExec || RtFns(cx).regExpTest)) {
-      bool isExec = RtFns(cx).regExpExec &&
-                    frame[0].asRawBits() == RtFns(cx).regExpExec->get().asRawBits();
-      bool isTest = RtFns(cx).regExpTest &&
-                    frame[0].asRawBits() == RtFns(cx).regExpTest->get().asRawBits();
-      // The FromJit entries assume a non-negative int32 lastIndex (the JIT
-      // guards it before taking them). Anything else must run the
-      // self-hosted path, which applies ToLength (side effects + clamping).
-      // RegExpBuiltinExec reads lastIndex for every regexp, so a non-number
-      // value is observable even when the regexp is neither global nor
-      // sticky and the value itself is ignored.
-      auto lastIndexOk = [](JSObject* obj) {
-        js::RegExpObject* re = &obj->as<js::RegExpObject>();
-        JS::Value li = re->getLastIndex();
-        if (!re->isGlobalOrSticky()) {
-          return li.isNumber();
-        }
-        return li.isInt32() && li.toInt32() >= 0;
-      };
-      if ((isExec || isTest) && argc >= 1 && frame[2].isString() &&
-          frame[1].isObject() && frame[1].toObject().is<js::RegExpObject>() &&
-          js::IsOptimizableRegExpObject(&frame[1].toObject(), cx) &&
-          lastIndexOk(&frame[1].toObject())) {
-        js::AutoCheckRecursionLimit recursion(cx);
-        if (!recursion.check(cx)) {
-          return false;
-        }
-        // Collapsed one-frame path when the regex has an AOT wasm matcher:
-        // matcher + lazy statics + lastIndex, no result object for test().
-        if (js::night::NightData(cx).regexTableCount != 0) {
-          bool handled = false;
-          if (!js::NightRegExpExecTestFast(cx, frame, isTest, &handled)) {
-            return false;
-          }
-          if (handled) {
-            WriteNightOut(top, frame[0].asRawBits());
-            return true;
-          }
-        }
-        JS::Rooted<js::RegExpObject*> re(
-            cx, &frame[1].toObject().as<js::RegExpObject>());
-        JS::RootedString input(cx, frame[2].toString());
-        if (isTest) {
-          bool result = false;
-          if (!js::RegExpBuiltinExecTestFromJit(cx, re, input, &result)) {
-            return false;
-          }
-          WriteNightOut(top, JS::BooleanValue(result).asRawBits());
-          return true;
-        }
-        JS::RootedValue out(cx);
-        if (!js::RegExpBuiltinExecMatchFromJit(cx, re, input, nullptr, &out)) {
-          return false;
-        }
-        WriteNightOut(top, out.asRawBits());
+    bool isTest = IsCell(RtFns(cx).regExpTest, frame[0]);
+    if (MOZ_UNLIKELY(isTest || IsCell(RtFns(cx).regExpExec, frame[0]))) {
+      bool handled;
+      if (!RegExpExecTest(cx, top, frame, argc, isTest, &handled)) {
+        return false;
+      }
+      if (handled) {
         return true;
       }
     }
@@ -7135,6 +7190,16 @@ bool night_runtime_native_dispatch(JSContext* cx, uint32_t top, uint32_t sp,
   // Defensive: cells are only armed for natives, but never call a non-native
   // native() -- fall back to the generic path (also handles apply/call/etc).
   if (MOZ_UNLIKELY(!fun->isNativeFun())) {
+    bool isTest = IsCell(RtFns(cx).regExpTest, frame[0]);
+    if (isTest || IsCell(RtFns(cx).regExpExec, frame[0])) {
+      bool handled;
+      if (!RegExpExecTest(cx, top, frame, argc, isTest, &handled)) {
+        return false;
+      }
+      if (handled) {
+        return true;
+      }
+    }
     return night_runtime_call(cx, top, sp, argc);
   }
   // fun_apply/fun_call want night_runtime_call's AOT-forwarding fast arms.

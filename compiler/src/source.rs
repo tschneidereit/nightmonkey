@@ -36,17 +36,20 @@ pub struct Source {
     /// They get no tree ordinal; the merge emits name-keyed patch entries
     /// the reactor resolves and arms at startup.
     pub selfhosted: Vec<(SourceObjectId, String)>,
-    /// Regex literals found in compiled scripts, deduped by (pattern, flags):
-    /// irregexp bytecode programs for AOT compilation to Wasm matchers.
+    /// Regexps for AOT compilation to Wasm matchers, deduped by (pattern,
+    /// flags).
     pub regex_programs: Vec<RegexProgramSrc>,
 }
 
-/// One regex literal's irregexp compilation artifacts (both subject
-/// encodings), as extracted by the driver at AOT-compile time.
+/// One regexp's irregexp compilation artifacts (both subject encodings), as
+/// extracted by the driver at AOT-compile time.
 #[derive(Debug)]
 pub struct RegexProgramSrc {
     pub pattern: JsString,
     pub flags: u32,
+    /// The string that the regexp matches, if it only matches that string. It
+    /// then has no bytecode.
+    pub atom: Vec<u16>,
     pub latin1_bytecode: Vec<u8>,
     pub twobyte_bytecode: Vec<u8>,
     /// RegExpShared::getMaxRegisters().

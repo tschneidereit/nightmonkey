@@ -336,10 +336,16 @@ Try notes feed CFG and frame construction. Calls and helpers propagate pending
 exceptions through the error result. MIR inlines only callees without handlers,
 so an inlined callee's throws go straight to the call's exception edge.
 
-`wasm/regex.rs` translates supported irregexp bytecode to Wasm. Runtime matching
-selects installed matchers by pattern and flags. A matcher returns success,
-failure, or retry; retry and unsupported programs use irregexp's established
-fallback. Exhausting fixed backtracking storage must return retry.
+`wasm/regex.rs` translates supported irregexp bytecode to Wasm, and generates a
+matcher for a regexp that only matches a plain string. The compiled
+regexps are the literals of the compiled scripts, the results of their `RegExp`
+constructor calls with constant arguments, and all others that exist when the
+snapshot is taken (or when the in-process batch is compiled), up to a limit on
+their bytecode size (`NightSnapshotExtras.cpp`). Runtime matching selects installed matchers by
+pattern and flags, so a regexp created later uses the matcher of an equal one. A
+matcher returns success, failure, or retry; retry and unsupported programs use
+irregexp's established fallback. Exhausting fixed backtracking storage must
+return retry.
 
 ## 11. Limits and policy
 

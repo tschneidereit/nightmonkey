@@ -42,6 +42,10 @@ namespace night {
   _(siteWordPcBits, 21)                                                        \
   _(siteWordOffsetBits, 15)                                                    \
   _(siteWordArgcBits, 14)                                                      \
+  /* The String.prototype methods that night_runtime_regexp_builtin runs. */   \
+  _(regexpBuiltinReplace, 1)                                                   \
+  _(regexpBuiltinMatch, 2)                                                     \
+  _(regexpBuiltinSplit, 3)                                                     \
   /* Per-site property IC (gEnv.propicPtr): the inline get ways (a set   */    \
   /* site uses way 0 alone), then the add-transition row. A get receiver  */   \
   /* past the last way is served by the mega table.                       */   \
@@ -163,13 +167,13 @@ namespace night {
   /* [btElems @4] [output pairs @8, regexLeafMaxPairs * 8 bytes] [rows]:   */  \
   /* per RegExpShared (direct-mapped by its address >> 4), [shared @0]     */  \
   /* [latin1 matcher @4] [two-byte matcher @8] [pad], wasm table indices.  */  \
-  _(regexLeafRows, 64)                                                         \
+  _(regexLeafRows, 256)                                                        \
   _(regexLeafRowBytes, 16)                                                     \
-  _(regexLeafMaxPairs, 8)                                                      \
+  _(regexLeafMaxPairs, 16)                                                     \
   _(regexLeafBtStackOff, 0)                                                    \
   _(regexLeafBtElemsOff, 4)                                                    \
   _(regexLeafPairsOff, 8)                                                      \
-  _(regexLeafRowsOff, 72)                                                      \
+  _(regexLeafRowsOff, 136)                                                     \
   /* Math native-pointer slots (gEnv.mathNativesPtr), 4 bytes per MN_*.    */  \
   _(mathNativeSlots, 16)                                                       \
   /* Inline-alloc and construct cell rows: the compiler sizes the regions  */  \

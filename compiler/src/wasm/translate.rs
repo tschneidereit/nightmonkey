@@ -367,6 +367,16 @@ pub struct Helpers {
     /// pristine RegExp exec/test decided by a leaf, magic bits to take the
     /// call.
     pub regexp_leaf: Func,
+    /// `night_runtime_regexp_matched(cx, re, str) -> i32`: the rest of a
+    /// `test` after compiled code ran a successful match, or 0 to take the
+    /// leaf.
+    pub regexp_matched: Func,
+    /// `night_runtime_regexp_exec_result(cx, top, re, str) -> ok`: the same
+    /// for an `exec`, whose result object it makes.
+    pub regexp_exec_result: Func,
+    /// `night_runtime_regexp_builtin(cx, top, sp, kind) -> i32`: a
+    /// String.prototype method's native fast path (`regexp_builtin_kind`).
+    pub regexp_builtin: Func,
     /// `night_runtime_constant_strict_eq(cx, a, operand) -> i32` (0/1): strict-equality of
     /// `a` against an immediate constant (`StrictConstantEq`/`Ne`); infallible
     /// leaf. The `Ne` form negates the result in the translator.
@@ -3320,6 +3330,13 @@ mod tests {
             returns: vec![Type::I64],
         });
         let regexp_leaf = stub_i64(&mut m, regexp_leaf_sig, "night_runtime_regexp_leaf");
+        let regexp_matched_sig = m.signatures.push(SignatureData {
+            params: vec![Type::I32, Type::I64, Type::I64],
+            returns: vec![Type::I32],
+        });
+        let regexp_matched = stub(&mut m, regexp_matched_sig, true, "night_runtime_regexp_matched");
+        let regexp_exec_result = stub(&mut m, add_sig, true, "night_runtime_regexp_exec_result");
+        let regexp_builtin = stub(&mut m, call_sig, true, "night_runtime_regexp_builtin");
         // bind_unqualified_gname: (cx i32, top i32, atomId i32) -> i32 (= getg_sig).
         let bind_unqualified_gname = stub(
             &mut m,
@@ -3908,6 +3925,9 @@ mod tests {
                 typeof_,
                 typeof_eq,
                 regexp_leaf,
+                regexp_matched,
+                regexp_exec_result,
+                regexp_builtin,
                 constant_strict_eq,
                 bind_unqualified_gname,
                 set_name,

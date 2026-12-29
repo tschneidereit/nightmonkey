@@ -176,8 +176,9 @@ fn parse_selfhosted(mem: &impl MemAccess, addr: u32, len: u32) -> Result<Vec<(u3
 }
 
 // Format: u32 count, per entry u32 flags, u32 numRegisters, u32 pairCount,
-// u32 patternLen + patternLen x u16 (padded to 4), u32 latin1Len + bytes
-// (padded to 4), u32 twobyteLen + bytes (padded to 4).
+// u32 patternLen + patternLen x u16 (padded to 4), u32 atomLen + atomLen x u16
+// (padded to 4), u32 latin1Len + bytes (padded to 4), u32 twobyteLen + bytes
+// (padded to 4).
 fn parse_regex_programs(
     mem: &impl MemAccess,
     addr: u32,
@@ -194,12 +195,13 @@ fn parse_regex_programs(
         let flags = r.u32()?;
         let num_registers = r.u32()?;
         let pair_count = r.u32()?;
-        let pattern_len = r.u32()? as usize;
-        let pattern: Vec<u16> = r
-            .bytes(pattern_len * 2)?
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
+        let mut chars = || -> Result<Vec<u16>> {
+            let len = r.u32()? as usize;
+            let bytes = r.bytes(len * 2)?;
+            Ok(bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
+        };
+        let pattern = chars()?;
+        let atom = chars()?;
         let latin1_len = r.u32()? as usize;
         let latin1_bytecode = r.bytes(latin1_len)?.to_vec();
         let twobyte_len = r.u32()? as usize;
@@ -207,6 +209,7 @@ fn parse_regex_programs(
         out.push(night_compiler::source::RegexProgramSrc {
             pattern: night_compiler::ids::JsString::from_chars(pattern),
             flags,
+            atom,
             latin1_bytecode,
             twobyte_bytecode,
             num_registers,

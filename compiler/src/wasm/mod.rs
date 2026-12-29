@@ -149,6 +149,19 @@ pub fn patch_const(encoded: &mut encode::Encoded, patches: Vec<(Func, waffle::Va
     }
 }
 
+/// The `night_runtime_regexp_builtin` kind of a self-hosted String.prototype
+/// method that takes a regexp. Its bodies try that helper first.
+pub(crate) fn regexp_builtin_kind(source: &crate::source::Source, sid: ScriptId) -> Option<u32> {
+    use crate::region_shape::{REGEXP_BUILTIN_MATCH, REGEXP_BUILTIN_REPLACE, REGEXP_BUILTIN_SPLIT};
+    let (_, name) = source.selfhosted.iter().find(|(id, _)| id.id() == sid.get())?;
+    match name.as_str() {
+        "String.prototype.replace" => Some(REGEXP_BUILTIN_REPLACE),
+        "String.prototype.match" => Some(REGEXP_BUILTIN_MATCH),
+        "String.prototype.split" => Some(REGEXP_BUILTIN_SPLIT),
+        _ => None,
+    }
+}
+
 /// Serialize the regex matcher descriptor table: `u32 count`, then per entry
 /// `u32 flags, u32 latin1_tableidx, u32 twobyte_tableidx (0 = no matcher),
 /// u32 num_registers, u32 pair_count, u32 pattern_len, pattern_len x u16`.
@@ -822,6 +835,9 @@ pub fn resolve_helpers(
         typeof_: resolve(m, "night_runtime_typeof")?,
         typeof_eq: resolve(m, "night_runtime_typeof_eq")?,
         regexp_leaf: resolve(m, "night_runtime_regexp_leaf")?,
+        regexp_matched: resolve(m, "night_runtime_regexp_matched")?,
+        regexp_exec_result: resolve(m, "night_runtime_regexp_exec_result")?,
+        regexp_builtin: resolve(m, "night_runtime_regexp_builtin")?,
         constant_strict_eq: resolve(m, "night_runtime_constant_strict_eq")?,
         bind_unqualified_gname: resolve(m, "night_runtime_bind_unqualified_gname")?,
         set_name: resolve(m, "night_runtime_set_name")?,
@@ -2115,16 +2131,20 @@ pub fn translate_all(
                 .iter()
                 .enumerate()
             {
-                if bytes.is_empty() {
+                let body = if !rp.atom.is_empty() {
+                    regex::translate_atom(m, regex_sig, mem, &rp.atom, *wide)
+                } else if !bytes.is_empty() {
+                    let inp = regex::RegexTranslateInput {
+                        bytecode: bytes,
+                        wide: *wide,
+                        total_regs: rp.num_registers,
+                        output_regs: rp.pair_count * 2,
+                    };
+                    regex::translate(m, regex_sig, mem, regex_ci_helper, &inp)
+                } else {
                     continue;
-                }
-                let inp = regex::RegexTranslateInput {
-                    bytecode: bytes,
-                    wide: *wide,
-                    total_regs: rp.num_registers,
-                    output_regs: rp.pair_count * 2,
                 };
-                match regex::translate(m, regex_sig, mem, regex_ci_helper, &inp) {
+                match body {
                     Ok(body) => {
                         let f = m.funcs.push(FuncDecl::Body(
                             regex_sig,

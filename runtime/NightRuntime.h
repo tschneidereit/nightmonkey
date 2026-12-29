@@ -762,6 +762,21 @@ int32_t night_runtime_typeof_eq(JSContext* cx, uint64_t a, uint32_t operand);
 NIGHT_RUNTIME_EXPORT(night_runtime_regexp_leaf)
 uint64_t night_runtime_regexp_leaf(JSContext* cx, uint64_t re, uint64_t str,
                                    uint32_t forTest);
+// The rest of a test or exec whose match compiled code has already run,
+// successfully, into the regex-leaf block. The first returns 0 if it did
+// nothing and the caller has to take night_runtime_regexp_leaf. The second makes
+// the result object, so it can GC.
+NIGHT_RUNTIME_EXPORT(night_runtime_regexp_matched)
+int32_t night_runtime_regexp_matched(JSContext* cx, uint64_t re, uint64_t str);
+NIGHT_RUNTIME_EXPORT(night_runtime_regexp_exec_result)
+bool night_runtime_regexp_exec_result(JSContext* cx, uint32_t top, uint64_t re,
+                                      uint64_t str);
+// Try a String.prototype method (`kind`, a Night_regexpBuiltin* constant) that
+// was called with a regexp, on the frame at `sp`. Returns 0 to run the method's
+// own code, 1 with the result in *top, or 2 if it threw. May GC.
+NIGHT_RUNTIME_EXPORT(night_runtime_regexp_builtin)
+int32_t night_runtime_regexp_builtin(JSContext* cx, uint32_t top, uint32_t sp,
+                                     uint32_t kind);
 // Strict-equality of `a` against an immediate constant (`StrictConstantEq`;
 // `operand` is the ConstantCompareOperand uint16). Infallible leaf; returns 0/1
 // (the `Ne` form is the translator negating this).

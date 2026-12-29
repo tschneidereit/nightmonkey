@@ -216,9 +216,8 @@ const NATIVE_ROUTE: bool = true;
 /// (`iter_from_shape`).
 const ITER_FROM_SHAPE: bool = true;
 
-/// An exec/test that does not match runs its AOT matcher in compiled code
-/// (`regexp_no_match`).
-const REGEXP_NO_MATCH_ARM: bool = true;
+/// An exec/test runs its AOT matcher in compiled code (`regexp_match`).
+const REGEXP_MATCH_ARM: bool = true;
 
 /// `obj[atom] = v` adding the property replays the element-add table's
 /// transition (`elem_add_arm`).
@@ -602,6 +601,7 @@ struct Lower<'a> {
     plain_env: bool,
     own_env: bool,
     forward_resume: bool,
+    regexp_builtin: Option<u32>,
     is_gen: bool,
     mapped_formals: bool,
     inline_layouts: Vec<FrameLayout>,
@@ -668,6 +668,8 @@ pub struct LowerOpts {
     /// The script may be inlined: its entry forwards a resume to its
     /// baseline body (§5.5).
     pub forward_resume: bool,
+    /// The script's `regexp_builtin_kind`.
+    pub regexp_builtin: Option<u32>,
     /// A generator or async body: its entry also takes a generator's
     /// resume (`EnterNightResume`) to the yield's `Resume` root.
     pub is_gen: bool,
@@ -829,6 +831,7 @@ pub fn lower<'a>(
         plain_env: o.plain_env,
         own_env: o.own_env,
         forward_resume: o.forward_resume,
+        regexp_builtin: o.regexp_builtin,
         is_gen: o.is_gen,
         mapped_formals: o.mapped_formals,
         inline_layouts: o.inline_layouts.clone(),
@@ -2246,6 +2249,9 @@ impl<'a> Lower<'a> {
         let vp = self.vp;
         let none = self.i64c(SiteWord::NONE);
         self.store_i64(vp, l.site(), none);
+        if let Some(kind) = self.regexp_builtin {
+            self.try_regexp_builtin(kind);
+        }
         for j in 0..l.nlocals {
             self.store_i64(vp, l.local(j), undef);
         }
@@ -9417,8 +9423,8 @@ impl<'a> Lower<'a> {
         let either = self.bin(Operator::I32Or, is_exec, is_test, Type::I32);
         self.check(either, other);
         let leaf = self.body.add_block();
-        if REGEXP_NO_MATCH_ARM {
-            self.regexp_no_match(inst, this, s, is_test, leaf)?;
+        if REGEXP_MATCH_ARM {
+            self.regexp_match(inst, this, s, is_test, leaf)?;
         } else {
             self.terminate(Terminator::Br { target: Self::to(leaf) });
         }
@@ -9431,24 +9437,33 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// The no-match half of `re.exec(s)` / `re.test(s)` (the builtins),
-    /// taking edge 0 with `null` / `false`: where `re` has the optimizable
+    /// `re.exec(s)` / `re.test(s)` (the builtins), taking edge 0 with the
+    /// result of a `test` or a failed `exec`: where `re` has the optimizable
     /// regexp shape the leaf armed (a plain RegExpObject of this realm's
     /// prototype, no own properties but `lastIndex`) and the prototype's
     /// fuse is intact, its `lastIndex` is a number (reading it runs
-    /// nothing), its shared has a row (armed only for one neither global nor
-    /// sticky, with AOT matchers), and `s` is a linear string, the matcher
-    /// runs here, as the JIT's RegExp stubs call theirs. A failed match
-    /// changes nothing (no statics, no `lastIndex`), so that answer is
-    /// final; a match or a retry goes to `leaf`, which runs it again and
-    /// builds what a match needs.
-    fn regexp_no_match(&mut self, inst: mir::Inst, re: Value, s: Value, is_test: Value, leaf: Block) -> R<()> {
+    /// nothing), its shared has a row (armed only for one with AOT matchers),
+    /// and `s` is a linear string, the matcher runs here, as the JIT's RegExp
+    /// stubs call theirs. A failed match only resets the `lastIndex` of a
+    /// global or sticky regexp. After a successful one, a helper updates the
+    /// statics and `lastIndex` and, for `exec`, builds the result. A retry goes
+    /// to `leaf`.
+    fn regexp_match(
+        &mut self,
+        inst: mir::Inst,
+        re: Value,
+        s: Value,
+        is_test: Value,
+        leaf: Block,
+    ) -> R<()> {
         use crate::region_shape::{
             REGEX_LEAF_BT_ELEMS_OFF, REGEX_LEAF_BT_STACK_OFF, REGEX_LEAF_PAIRS_OFF, REGEX_LEAF_ROWS,
             REGEX_LEAF_ROWS_OFF, REGEX_LEAF_ROW_BYTES, STRLIT_REG_EXP_FUSE_ADDR_OFF, STRLIT_REG_EXP_SHAPE_OFF,
             STRLIT_REGEX_LEAF_OFF,
         };
-        use crate::wasm::mir::abi::{REGEXP_LAST_INDEX_OFFSET, REGEXP_SHARED_OFFSET};
+        use crate::wasm::mir::abi::{
+            REGEXP_FLAGS_OFFSET, REGEXP_GLOBAL_OR_STICKY, REGEXP_LAST_INDEX_OFFSET, REGEXP_SHARED_OFFSET,
+        };
         let rt = self.tag_of(re);
         let st = self.tag_of(s);
         let ro = self.tag_is(rt, TAG_OBJECT as u32);
@@ -9466,11 +9481,21 @@ impl<'a> Lower<'a> {
         let fuse = self.load_i32(fuse_at, 0);
         let intact = self.un(Operator::I32Eqz, fuse, Type::I32);
         self.check(intact, leaf);
+        // A global or sticky regexp starts at its `lastIndex`, which must be an
+        // int32. For any other, a number is enough.
+        let re_flags = self.load_i32(obj, REGEXP_FLAGS_OFFSET);
+        let gs = self.i32c(REGEXP_GLOBAL_OR_STICKY);
+        let gs = self.bin(Operator::I32And, re_flags, gs, Type::I32);
         let li = self.load_i64(obj, REGEXP_LAST_INDEX_OFFSET);
         let lt = self.tag_of(li);
         let k = self.i32c(TAG_INT32 as u32);
         let num = self.bin(Operator::I32LeU, lt, k, Type::I32);
-        self.check(num, leaf);
+        let int = self.bin(Operator::I32Eq, lt, k, Type::I32);
+        let li_ok = self.select(Type::I32, int, num, gs);
+        self.check(li_ok, leaf);
+        let index = self.un(Operator::I32WrapI64, li, Type::I32);
+        let z = self.i32c(0);
+        let start = self.select(Type::I32, index, z, gs);
         let shared = self.load_i32(obj, REGEXP_SHARED_OFFSET);
         let wblk = self.i32c(self.h.strlit_slot + STRLIT_REGEX_LEAF_OFF);
         let blk = self.load_i32(wblk, 0);
@@ -9501,12 +9526,13 @@ impl<'a> Lower<'a> {
         let fidx = self.select(Type::I32, l1, tb, latin1);
         self.check(fidx, leaf);
         let len = self.load_i32(p, STRING_LENGTH_OFFSET);
+        let inside = self.bin(Operator::I32LeU, start, len, Type::I32);
+        self.check(inside, leaf);
         let ib = self.i32c(STRING_INLINE_CHARS_BIT);
         let inline = self.bin(Operator::I32And, flags, ib, Type::I32);
         let heap = self.load_i32(p, STRING_CHARS_OFFSET);
         let here = self.add_off(p, STRING_CHARS_OFFSET);
         let chars = self.select(Type::I32, here, heap, inline);
-        let start = self.i32c(0);
         let pairs = self.add_off(blk, REGEX_LEAF_PAIRS_OFF);
         let bt = self.load_i32(blk, REGEX_LEAF_BT_STACK_OFF);
         let bte = self.load_i32(blk, REGEX_LEAF_BT_ELEMS_OFF);
@@ -9520,11 +9546,44 @@ impl<'a> Lower<'a> {
             args,
             tys,
         ));
+        // kRegexMatcherSuccess (1): the helper finishes the call, if it can
+        // without allocating.
+        let one = self.i32c(1);
+        let hit = self.bin(Operator::I32Eq, status, one, Type::I32);
+        let (matched, not) = (self.body.add_block(), self.body.add_block());
+        self.cond_br(hit, Self::to(matched), Self::to(not));
+        self.cur = matched;
+        let (test_b, exec_b) = (self.body.add_block(), self.body.add_block());
+        self.cond_br(is_test, Self::to(test_b), Self::to(exec_b));
+        self.cur = test_b;
+        let done = self.call1(self.h.regexp_matched, &[self.cx, re, s], Type::I32);
+        let yes = self.i64c((TAG_BOOLEAN << 32) | 1);
+        let t = self.edge(inst, 0, &[yes])?;
+        self.cond_br(done, t, Self::to(leaf));
+        self.cur = exec_b;
+        // The helper's reload rebinds the live values on its path only.
+        let saved = (
+            (self.vmap.clone(), self.slotted.clone(), self.dirty.clone(), self.framed.clone()),
+            (self.unmat.clone(), self.cold),
+        );
+        let live = self.live_across(inst);
+        let (ok, r) = self.gc_call(self.h.regexp_exec_result, &[re, s], &live)?;
+        let same = self.epoch_same.take().expect("gc_call sampled the epoch");
+        self.clean_or_dirty(inst, ok, same, &[r])?;
+        ((self.vmap, self.slotted, self.dirty, self.framed), (self.unmat, self.cold)) = saved;
         // kRegexMatcherFailure (0): no match.
+        self.cur = not;
         let none = self.un(Operator::I32Eqz, status, Type::I32);
         let done = self.body.add_block();
         self.cond_br(none, Self::to(done), Self::to(leaf));
         self.cur = done;
+        let (reset, result) = (self.body.add_block(), self.body.add_block());
+        self.cond_br(gs, Self::to(reset), Self::to(result));
+        self.cur = reset;
+        let zero = self.i64c(TAG_INT32 << 32);
+        self.store_i64(obj, REGEXP_LAST_INDEX_OFFSET, zero);
+        self.terminate(Terminator::Br { target: Self::to(result) });
+        self.cur = result;
         let f = self.i64c((TAG_BOOLEAN << 32) | 0);
         let n = self.i64c(TAG_NULL << 32);
         let r = self.select(Type::I64, f, n, is_test);
@@ -10438,6 +10497,33 @@ impl<'a> Lower<'a> {
         let z = self.i32c(0);
         self.ret(z);
         Ok(())
+    }
+
+    /// Return from the function if `night_runtime_regexp_builtin` handles the
+    /// call.
+    fn try_regexp_builtin(&mut self, kind: u32) {
+        let site = self.i64c(SiteWord::Leaf { pc: Pc::new(0) }.encode());
+        self.store_i64(self.vp, self.layout.site(), site);
+        let off = self.i32c(self.layout.local_base());
+        let top = self.bin(Operator::I32Add, self.vp, off, Type::I32);
+        let kind = self.i32c(kind);
+        let r = self.call1(self.h.regexp_builtin, &[self.cx, top, self.sp, kind], Type::I32);
+        let (done, ok, threw, run) =
+            (self.body.add_block(), self.body.add_block(), self.body.add_block(), self.body.add_block());
+        self.cond_br(r, Self::to(done), Self::to(run));
+        self.cur = done;
+        let two = self.i32c(2);
+        let err = self.bin(Operator::I32Eq, r, two, Type::I32);
+        self.cond_br(err, Self::to(threw), Self::to(ok));
+        self.cur = threw;
+        let one = self.i32c(1);
+        self.ret(one);
+        self.cur = ok;
+        let v = self.load_i64(top, 0);
+        self.store_i64(self.retval_out, 0, v);
+        let z = self.i32c(0);
+        self.ret(z);
+        self.cur = run;
     }
 
     /// Run this script's baseline body on the frame at `sp` with `argc`
