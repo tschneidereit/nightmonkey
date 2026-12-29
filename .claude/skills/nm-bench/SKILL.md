@@ -11,6 +11,9 @@ all checkouts). A `.cwasm` is about 100 MB, so keep it out of the repo.
 The benchmark sources are in the repo under `bench/`. `wasmtime` must be
 on `PATH`, or set `WASMTIME`.
 
+Before trying an optimization, check `docs/NEGATIVE-RESULTS.md`. If one didn't pay
+off, add it there.
+
 ## Before measuring a build
 
 1. `declines.sh`: lists scripts that silently fell back to baseline, either

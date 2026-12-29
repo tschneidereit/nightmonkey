@@ -83,7 +83,7 @@ and baseline re-enters MIR at loop headers.
 | `nightmonkey/` | The `nightmonkey` binary: snapshot in, AOT-compiled module out. The optional `wizen` Cargo feature also accepts programs and drives wizer as a library. |
 | `wasm-jit-runner/` | Wasmtime-based runner for the in-process flow: the `night_compile` hostcall runs the compiler over the shell's live heap and injects the bodies. |
 | `configs/` | Benchmark-lane mozconfigs for the SpiderMonkey tree (`mozconfig-native`/`-ion`/`-wasm`/`-weval`); the NightMonkey build itself uses `spidermonkey/mozconfig`. |
-| `docs/` | `DESIGN.md`, `MIR.md` and `MIR-MEMORY.md` (the optimizing tier), `BASELINE.md` (the baseline tier), `PROFILE.md` (compiling with a profile), `INTEGRATION.md` (the SpiderMonkey hook surface), `TODO`. |
+| `docs/` | `DESIGN.md`, `MIR.md` and `MIR-MEMORY.md` (the optimizing tier), `BASELINE.md` (the baseline tier), `PROFILE.md` (compiling with a profile), `INTEGRATION.md` (the SpiderMonkey hook surface), `NEGATIVE-RESULTS.md` (experiments that didn't pay off), `TODO`. |
 | `tools/` | Profiling and benchmarking helpers (`opprof.py`, `hotloop.py`, `pairab.sh`, ...), and `corpus/`, which runs SpiderMonkey's tests in the snapshot flow. |
 
 ## Building
@@ -392,4 +392,6 @@ For performance work, the benchmark-lane configs
 - **[`docs/INTEGRATION.md`](docs/INTEGRATION.md)**: the SpiderMonkey side:
   the `--enable-external-compiler-hooks` surface NightMonkey plugs into,
   organized by mechanism, and how to port it to another SpiderMonkey.
+- **[`docs/NEGATIVE-RESULTS.md`](docs/NEGATIVE-RESULTS.md)**: experiments that
+  didn't pay off, and why. Read it before starting an optimization.
 - **[`docs/TODO`](docs/TODO)**.
