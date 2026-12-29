@@ -20,7 +20,7 @@
 //!   then          arguments object                (only with `has_args_obj`)
 //!   then          new.target                      (only with `has_new_target`)
 //! vp+R            rval                            R = E + 8*(slots above)
-//! vp+R+8          resume word                     (int32 Value, see `ResumeWord`)
+//! vp+R+8          resume number                   (int32 Value, see `ResumeNumbers`)
 //! vp+R+16         onramp backoff                  (int32 Value, see `backoff`)
 //! vp+O+8k         operand stack, k < depth(pc)    O = R + 24
 //! ```
@@ -71,37 +71,40 @@ pub enum ResumeMode {
     Throw,
 }
 
-/// The frame's resume word: a pc and a mode, stored as the payload of an
-/// int32 Value so the slot is always a valid GC root.
+/// Where a baseline body can be resumed: a pc and a mode.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct ResumeWord {
     pub pc: Pc,
     pub mode: ResumeMode,
 }
 
-impl ResumeWord {
-    /// The largest encodable pc (one bit goes to the mode).
-    pub const MAX_PC: u32 = (1 << 30) - 1;
+/// The resumes that a script's baseline body accepts, numbered from 1 in the
+/// order in which they were added. A frame's resume slot holds such a number
+/// while a resume is on its way, else [`ResumeNumbers::NONE`]. It is the
+/// payload of an int32 Value, so the slot is always a valid GC root.
+#[derive(Clone, Default, Debug)]
+pub struct ResumeNumbers {
+    words: Vec<ResumeWord>,
+    numbers: BTreeMap<ResumeWord, u32>,
+}
 
-    pub fn encode(self) -> i32 {
-        assert!(self.pc.get() <= Self::MAX_PC, "resume pc out of range");
-        let mode = match self.mode {
-            ResumeMode::Continue => 0,
-            ResumeMode::Throw => 1,
-        };
-        ((self.pc.get() << 1) | mode) as i32
+impl ResumeNumbers {
+    pub const NONE: u32 = 0;
+
+    pub fn add(&mut self, w: ResumeWord) {
+        if !self.numbers.contains_key(&w) {
+            self.words.push(w);
+            self.numbers.insert(w, u32::try_from(self.words.len()).unwrap());
+        }
     }
 
-    pub fn decode(w: i32) -> ResumeWord {
-        let w = w as u32;
-        ResumeWord {
-            pc: Pc::new(w >> 1),
-            mode: if w & 1 == 0 {
-                ResumeMode::Continue
-            } else {
-                ResumeMode::Throw
-            },
-        }
+    pub fn get(&self, w: ResumeWord) -> Option<u32> {
+        self.numbers.get(&w).copied()
+    }
+
+    /// The words in the order of their numbers.
+    pub fn words(&self) -> &[ResumeWord] {
+        &self.words
     }
 }
 
@@ -285,6 +288,17 @@ impl FrameLayout {
     pub fn top(&self, depth: u32) -> u32 {
         self.operand(depth)
     }
+}
+
+/// Whether an exception raised at `pc` just leaves the function: no handler or
+/// iterator close covers the pc, and the script is not a generator.
+pub fn throw_returns(script: &Script, pc: Pc) -> bool {
+    !script.is_generator_or_async
+        && !script.try_notes.iter().any(|t| {
+            !matches!(t.kind, TryNoteKind::Loop | TryNoteKind::ForOf | TryNoteKind::ForOfIterClose)
+                && pc >= t.start
+                && pc < t.start + t.length
+        })
 }
 
 /// Whether the script reads actuals beyond its formals, so the variable
@@ -864,10 +878,6 @@ impl StackDepths {
     pub fn at(&self, pc: Pc) -> Option<u32> {
         self.at.get(&pc).copied()
     }
-
-    pub fn iter(&self) -> impl Iterator<Item = (Pc, u32)> + '_ {
-        self.at.iter().map(|(&p, &d)| (p, d))
-    }
 }
 
 #[cfg(test)]
@@ -897,20 +907,20 @@ mod tests {
         }
     }
 
+    /// A number stays the same when more words are added: callers compiled
+    /// earlier write it into the frame.
     #[test]
-    fn resume_word_roundtrip() {
-        for (pc, mode) in [
-            (0, ResumeMode::Continue),
-            (17, ResumeMode::Throw),
-            (ResumeWord::MAX_PC, ResumeMode::Continue),
-            (ResumeWord::MAX_PC, ResumeMode::Throw),
-        ] {
-            let w = ResumeWord {
-                pc: Pc::new(pc),
-                mode,
-            };
-            assert_eq!(ResumeWord::decode(w.encode()), w);
-        }
+    fn resume_numbers_are_stable() {
+        let w = |pc, mode| ResumeWord { pc: Pc::new(pc), mode };
+        let (a, b, c) = (w(17, ResumeMode::Continue), w(17, ResumeMode::Throw), w(3, ResumeMode::Continue));
+        let mut n = ResumeNumbers::default();
+        n.add(a);
+        n.add(b);
+        n.add(a);
+        n.add(c);
+        assert_eq!([a, b, c].map(|w| n.get(w)), [Some(1), Some(2), Some(3)]);
+        assert_eq!(n.words(), [a, b, c]);
+        assert_eq!(n.get(w(3, ResumeMode::Throw)), None);
         assert_eq!(ARGC_FLAGS & 0xffff, 0);
     }
 
@@ -998,7 +1008,7 @@ mod tests {
             op(JSOp::Return),
         ];
         let d = StackDepths::compute(&script(code, 0)).unwrap();
-        let got: Vec<(u32, u32)> = d.iter().map(|(p, d)| (p.get(), d)).collect();
+        let got: Vec<(u32, u32)> = d.at.iter().map(|(p, &d)| (p.get(), d)).collect();
         assert_eq!(got, [(0, 0), (1, 1), (6, 0), (8, 1), (9, 0), (11, 1)]);
         assert_eq!(d.max, 1);
     }

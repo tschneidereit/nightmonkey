@@ -10,6 +10,8 @@ pub(crate) mod inline;
 pub mod lower;
 pub(crate) mod stamp;
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::bytecode::Script;
 use crate::ids::ScriptId;
 use crate::wasm::baseline;
@@ -29,8 +31,7 @@ const MAX_MIR_INSTS: usize = 60_000;
 
 /// Whether `script` may be inlined into a MIR caller (§5.5): small, and
 /// without the constructs an inline frame does not model. A property of
-/// the script alone, so a compile of it knows, with no word from its
-/// callers, that its baseline body must resume at any op.
+/// the script alone.
 pub(crate) fn inline_eligible(ctx: &TranslateCtx, sid: ScriptId, script: &Script) -> bool {
     use crate::bytecode::TryNoteKind;
     INLINING
@@ -72,6 +73,10 @@ pub static VIZ_TEXTS: std::sync::Mutex<std::collections::BTreeMap<u32, (String, 
 pub struct Prebuilt {
     built: Result<(crate::mir::Module, crate::mir::Func), String>,
     diag: Vec<String>,
+    /// The resumes of the script's baseline body that the MIR needs, and
+    /// those of inlined callees' baseline bodies.
+    pub resumes: BTreeSet<layout::ResumeWord>,
+    pub inline_resumes: BTreeSet<(ScriptId, layout::ResumeWord)>,
 }
 
 /// Build, optimize and verify `script`'s MIR. Reads only the analysis: the
@@ -115,12 +120,21 @@ pub fn prebuild(
         Ok((mm, f))
     }))
     .unwrap_or_else(|_| Err("BUG: panic".to_string()));
-    Prebuilt { built, diag }
+    let (resumes, inline_resumes) = match &built {
+        Ok((_, f)) => {
+            let uncaught = lower::uncaught_throws(f, script);
+            (lower::resume_words(f, &uncaught), lower::inline_resume_words(f))
+        }
+        Err(_) => Default::default(),
+    };
+    Prebuilt { built, diag, resumes, inline_resumes }
 }
 
 /// Compile `script` as a MIR body plus its baseline body, from its
 /// [`prebuild`]. `Ok(Err(reason))` is a decline: the caller falls back to
-/// baseline alone.
+/// baseline alone. `resumes` has the resumes from [`Prebuilt`]s for every
+/// script whose baseline body the MIR may resume.
+#[allow(clippy::too_many_arguments)]
 pub fn translate_script(
     ctx: &TranslateCtx,
     m: &mut Module,
@@ -129,6 +143,7 @@ pub fn translate_script(
     script: &Script,
     is_global: bool,
     pre: Prebuilt,
+    resumes: &BTreeMap<ScriptId, layout::ResumeNumbers>,
 ) -> Result<Result<Outcome, String>, String> {
     for line in &pre.diag {
         crate::diag_line!("{line}");
@@ -140,22 +155,32 @@ pub fn translate_script(
     if ctx.opts.diagnostics.mir {
         crate::diag_line!("{}", crate::mir::print::print_func(&mm, &f));
     }
-    let resumes = lower::resume_words(&f);
+    let uncaught = lower::uncaught_throws(&f, script);
+    let own_resumes = resumes.get(&sid).map_or(&[][..], |r| r.words());
     let onramps: Vec<(crate::ids::Pc, Vec<layout::ResumeWord>)> = f
         .roots
         .iter()
         .filter_map(|r| match r.kind {
             crate::mir::func::RootKind::Onramp(pc) => {
-                Some((pc, lower::resume_words_from(&f, r.block)))
+                Some((pc, lower::resume_words_from(&f, r.block, &uncaught)))
             }
             _ => None,
         })
         .collect();
     let base =
-        match baseline::build_body(ctx, m, atoms, sid, script, is_global, &resumes, &onramps)? {
+        match baseline::build_body(ctx, m, atoms, sid, script, is_global, own_resumes, &onramps)? {
             Ok(b) => b,
             Err(reason) => return Ok(Err(format!("baseline declined: {reason}"))),
         };
+    // A generator's baseline body is also entered at yields without a MIR root.
+    let base = if own_resumes.is_empty() && !script.is_generator_or_async {
+        if ctx.opts.diagnostics.stats {
+            crate::diag_line!("night: baseline body sid#{sid} is never entered");
+        }
+        baseline::unreachable_body(ctx, m)
+    } else {
+        base
+    };
     let gname_bids = mm
         .atoms
         .iter()
@@ -209,6 +234,7 @@ pub fn translate_script(
             forward_resume: inline_eligible(ctx, sid, script),
             regexp_builtin: crate::wasm::regexp_builtin_kind(ctx.source, sid),
             is_gen: script.is_generator_or_async,
+            uncaught,
             mapped_formals: script.has_mapped_args && script.nargs > 0,
             inline_layouts: f
                 .inline_frames
@@ -224,6 +250,7 @@ pub fn translate_script(
         ctx.path_roots,
         gname_fused,
         add_preds,
+        resumes,
     ) {
         Ok(l) => l,
         Err(reason) => return Ok(Err(reason)),
@@ -296,6 +323,7 @@ pub fn translate_script(
             body_off_patches: base.body_off_patches,
             main_call_patches: base.main_calls,
             prop_ic_patches: base.prop_ic_patches,
+            onramps,
         }],
         extra_call_patches: lowered.baseline_calls.into_iter().map(|v| (v, 0)).collect(),
     }))

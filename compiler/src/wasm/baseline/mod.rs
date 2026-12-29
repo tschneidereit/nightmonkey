@@ -28,7 +28,7 @@ pub const FORCE_INTERPRETER: &str = "ForceInterpreter";
 /// Translate one script to a baseline body, or decline. Same contract as
 /// `mir::translate_script`: `Outcome::Compiled` with a `night_abi_sig2`
 /// body, or `Outcome::Skipped` with the reason (the script is then
-/// interpreted).
+/// interpreted). `resumes` are those from callers that inline the script.
 pub fn translate_script(
     ctx: &TranslateCtx,
     m: &mut Module,
@@ -36,9 +36,10 @@ pub fn translate_script(
     source_id: ScriptId,
     script: &Script,
     is_global: bool,
+    resumes: &[layout::ResumeWord],
 ) -> Result<Outcome, String> {
     Ok(
-        match build_body(ctx, m, atoms, source_id, script, is_global, &[], &[])? {
+        match build_body(ctx, m, atoms, source_id, script, is_global, resumes, &[])? {
             Ok(b) => Outcome::Compiled {
                 sig: b.sig,
                 body: b.body,
@@ -75,9 +76,11 @@ pub struct Built {
 /// Build a script's baseline body; `Ok(Err(reason))` is a decline.
 ///
 /// For the MIR tier (`docs/BASELINE.md` §4, §7):
-/// - `resumes` are the resume words the MIR body's exits and throws
-///   carry. The body then also accepts an `ARGC_RESUME_BIT` entry that
-///   routes to them.
+/// - `resumes` are the resume words of the MIR body's exits and throws,
+///   and of the exits from copies of the script inlined into callers. The
+///   body then also accepts an `ARGC_RESUME_BIT` entry that routes to them.
+///   Their numbers in the frame are their positions, from 1
+///   (`layout::ResumeNumbers`).
 /// - `onramps` are the loop headers at which the MIR body has an onramp
 ///   root, each with the resume words its root reaches. At each, the body
 ///   calls the MIR body (`main_calls`) unless the frame's backoff says to
@@ -132,22 +135,6 @@ pub fn build_body(
             return Ok(Err(reason));
         }
     }
-    // A script MIR callers may inline resumes at any op: an exit inside
-    // an inlined copy finishes the call in this body (docs/MIR.md §5.5).
-    let mut all_resumes;
-    let resumes = if crate::wasm::mir::inline_eligible(ctx, source_id, script) {
-        all_resumes = resumes.to_vec();
-        for (pc, _) in depths.iter() {
-            for mode in [layout::ResumeMode::Continue, layout::ResumeMode::Throw] {
-                all_resumes.push(layout::ResumeWord { pc, mode });
-            }
-        }
-        all_resumes.sort();
-        all_resumes.dedup();
-        &all_resumes[..]
-    } else {
-        resumes
-    };
     // While the body is too large, build it again with fewer inline fast paths.
     let max_size = ctx.opts.body_size_limit();
     let mut size = 0;
@@ -172,6 +159,20 @@ pub fn build_body(
         }
     }
     Ok(Err(format!("body too large for Wasm ({size} bytes)")))
+}
+
+/// A body for a MIR script's baseline body that nothing enters.
+pub fn unreachable_body(ctx: &TranslateCtx, m: &Module) -> Built {
+    let sig = ctx.helpers.night_abi_sig2;
+    let mut body = FunctionBody::new(m, sig);
+    body.set_terminator(body.entry, waffle::Terminator::Unreachable);
+    Built {
+        sig,
+        body,
+        body_off_patches: vec![],
+        main_calls: vec![],
+        prop_ic_patches: vec![],
+    }
 }
 
 /// Generate the body; `Err(reason)` is a decline.

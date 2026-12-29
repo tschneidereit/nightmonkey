@@ -64,8 +64,8 @@ use crate::opsem::{
     PRIM_UNDEFINED,
 };
 use crate::wasm::baseline::layout::{
-    FrameLayout, ResumeMode, ResumeWord, SiteWord, ARGC_FLAGS, ARGC_ONRAMP_BIT, ARGC_RESUME_BIT, ERR_DEOPT,
-    ONRAMP_BACKOFF,
+    FrameLayout, ResumeMode, ResumeNumbers, ResumeWord, SiteWord, ARGC_FLAGS, ARGC_ONRAMP_BIT, ARGC_RESUME_BIT, ERR_DEOPT,
+    ONRAMP_BACKOFF, throw_returns,
 };
 use crate::wasm::mir::abi::{
     GEN_ENV_SLOT, GEN_RESUME_INDEX_RUNNING, GEN_RESUME_INDEX_SLOT, GEN_STACK_STORAGE_SLOT, MAX_FIXED_SLOTS, CALLOBJ_CALLEE_OFFSET, CALLOBJ_ENCLOSING_OFFSET, ENV_CELL_ARMED, ENV_CELL_CLASS_WORD, ENV_CELL_GEN,
@@ -139,7 +139,8 @@ const CANONICAL_NAN_BITS: u64 = 0x7FF8_0000_0000_0000;
 /// How much of an inline frame's fixed slots (env, arguments object,
 /// new.target, rval, resume word, backoff) its `inline.enter` writes.
 /// Only an exit into the callee's baseline body reads the rest, so the
-/// exit hub writes what the entry left out, and the frame's GC scan (`frame_top`) stops below it.
+/// exit hub writes what the entry left out, except for the rval, which the exit
+/// writes. The frame's GC scan (`frame_top`) stops below it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Fixed {
     /// All six: the callee reads its arguments object or new.target from
@@ -359,18 +360,46 @@ const RESUME_CHAIN_MAX: usize = 4;
 
 /// The resume words `f`'s exits and throws carry: the set the baseline
 /// body must accept (`docs/BASELINE.md` §4).
-pub fn resume_words(f: &mir::Func) -> Vec<ResumeWord> {
+pub fn resume_words(f: &mir::Func, uncaught: &BTreeSet<Pc>) -> BTreeSet<ResumeWord> {
     let mut out = BTreeSet::new();
-    for (_, d) in f.insts.iter() {
+    for &i in f.layout.iter().flat_map(|&b| &f.blocks[b].insts) {
+        let d = &f.insts[i];
         let mode = match d.op {
             Opcode::Exit { .. } => ResumeMode::Continue,
-            Opcode::ExitThrow { .. } => ResumeMode::Throw,
+            Opcode::ExitThrow { pc, .. } if !uncaught.contains(&pc) => ResumeMode::Throw,
             _ => continue,
         };
         let (pc, _, _) = d.op.exit_shape().unwrap();
         out.insert(ResumeWord { pc, mode });
     }
-    out.into_iter().collect()
+    out
+}
+
+/// The pcs of `f`'s throw exits that return the error to the caller. The others
+/// resume `script`'s baseline body, which runs handlers and iterator closes.
+pub fn uncaught_throws(f: &mir::Func, script: &crate::bytecode::Script) -> BTreeSet<Pc> {
+    let insts = f.layout.iter().flat_map(|&b| &f.blocks[b].insts);
+    insts
+        .filter_map(|&i| match f.insts[i].op {
+            Opcode::ExitThrow { pc, .. } => Some(pc),
+            _ => None,
+        })
+        .filter(|&pc| throw_returns(script, pc))
+        .collect()
+}
+
+/// The resume words of the exits from callees inlined into `f`, with the
+/// callee whose baseline body each one resumes.
+pub fn inline_resume_words(f: &mir::Func) -> BTreeSet<(ScriptId, ResumeWord)> {
+    let mut out = BTreeSet::new();
+    for &i in f.layout.iter().flat_map(|&b| &f.blocks[b].insts) {
+        if let Opcode::ExitInline { pc, throw, .. } = f.insts[i].op {
+            let mode = if throw { ResumeMode::Throw } else { ResumeMode::Continue };
+            let frame = &f.inline_frames[f.inst_frame[i] as usize - 1];
+            out.insert((frame.script, ResumeWord { pc, mode }));
+        }
+    }
+    out
 }
 
 /// Whether a Value of type `t` is an object with a layout claim or `null`:
@@ -395,7 +424,7 @@ fn value_tags(t: &MType) -> TagSet {
 
 /// The resume words of the exits and throws reachable from `root`: where
 /// an activation entered there can resume baseline.
-pub fn resume_words_from(f: &mir::Func, root: mir::Block) -> Vec<ResumeWord> {
+pub fn resume_words_from(f: &mir::Func, root: mir::Block, uncaught: &BTreeSet<Pc>) -> Vec<ResumeWord> {
     let mut seen = BTreeSet::new();
     let mut work = vec![root];
     let mut out = BTreeSet::new();
@@ -409,6 +438,8 @@ pub fn resume_words_from(f: &mir::Func, root: mir::Block) -> Vec<ResumeWord> {
             if let Some((pc, _, _)) = op.exit_shape() {
                 let mode = if matches!(op, Opcode::Exit { .. }) {
                     ResumeMode::Continue
+                } else if uncaught.contains(&pc) {
+                    continue;
                 } else {
                     ResumeMode::Throw
                 };
@@ -429,34 +460,6 @@ fn machine(t: &MType) -> Option<Type> {
     }
 }
 
-/// An exit operand's representation, as far as boxing it goes: exits
-/// whose operands agree on these share an exit hub.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-enum BoxKind {
-    Val,
-    I32,
-    Int,
-    F64,
-    Bool,
-    Obj,
-    Str,
-}
-
-impl BoxKind {
-    fn of(t: &MType) -> R<BoxKind> {
-        Ok(match t {
-            MType::Val(_) => BoxKind::Val,
-            MType::I32(_) => BoxKind::I32,
-            MType::Int(_) => BoxKind::Int,
-            MType::F64(_) => BoxKind::F64,
-            MType::Bool => BoxKind::Bool,
-            MType::Obj(_) => BoxKind::Obj,
-            MType::Str(_) => BoxKind::Str,
-            t => return Err(format!("exit: cannot box {}", mir::print::type_str(t))),
-        })
-    }
-}
-
 fn is_managed(t: &MType) -> bool {
     // By representation, not by `may_hold_gc_thing`: rooting a boxed
     // int32 too keeps overwriting home slots whose last GC thing is dead,
@@ -471,6 +474,9 @@ struct Lower<'a> {
     /// its ToBoolean (`only_branches`).
     branch_value: Option<(Value, TagSet)>,
     f: &'a mir::Func,
+    /// The numbers that exits write into the resume slot, by the script whose
+    /// baseline body they resume.
+    resumes: &'a BTreeMap<ScriptId, ResumeNumbers>,
     layout: FrameLayout,
     body: FunctionBody,
     cur: Block,
@@ -522,8 +528,10 @@ struct Lower<'a> {
     /// The scan limit (offset from `sp`) of the last `root`: the top a
     /// may-GC call passes (`top_off`).
     gc_top: u32,
-    /// Per (frame, slot): the value a `frame.store` put there, along the
-    /// emission path; a store of the same value again is dropped.
+    /// Per (frame, slot): the value it holds along the emission path, from a
+    /// `frame.store` or, in the function's own frame, since the root it was
+    /// entered at. Storing the same value again is dropped, and exits leave
+    /// such a slot as it is.
     framed: BTreeMap<(u32, u32), mir::Value>,
     /// The builder's retaining frame stores before the next instruction:
     /// emitted where that instruction can GC (`root`), not before it.
@@ -583,8 +591,8 @@ struct Lower<'a> {
     /// theirs (or of a frame inlined into them) reached since. A merge
     /// takes the union.
     unmat: BTreeSet<u32>,
-    /// While an `exit.inline` roots: its own frame, which its hub writes
-    /// whole, so `root` leaves it as it is.
+    /// While an `exit.inline` roots: its own frame, which it completes itself,
+    /// so `root` leaves it as it is.
     mat_skip: Option<u32>,
     frame_layouts: Vec<FrameLayout>,
     /// The frame of the instruction being lowered.
@@ -624,6 +632,9 @@ struct Lower<'a> {
     construct_cell_patches: Vec<(Value, u32)>,
     /// Call value cell placeholders (one cell per site; 0: the trash row).
     call_cell_patches: Vec<(Value, u32)>,
+    /// The blocks that return, normally and with an exception, and how many sites branch
+    /// to the last one (`shared_return`).
+    returns: [(Vec<Block>, usize); 2],
     likely_patches: Vec<(Value, Value, u32)>,
     alloc_cell_patches: Vec<(Value, u32)>,
     intrinsic_cell_patches: Vec<(Value, u32)>,
@@ -655,16 +666,15 @@ struct Lower<'a> {
     /// Retaining stores handed to a block's sole predecessor's successor:
     /// still pending on entry, written at its first GC point (`root`).
     carried_retain: BTreeMap<mir::Block, Vec<((u32, u32), mir::Value)>>,
-    /// One exit hub per frame shape (`exit_hub`).
-    exit_hubs: BTreeMap<Vec<Option<BoxKind>>, Block>,
-    /// One `exit.inline` hub per inline frame: its entry and last blocks,
-    /// its site-index param and call status, and each site's tail
-    /// (`exit_inline`).
-    inline_hubs: BTreeMap<u32, (Block, Block, Value, Value, Value, Vec<Block>)>,
+    /// Where the exits go once they have written the frame (`exit_hub`).
+    exit_hub: Option<Block>,
+    /// One `exit.inline` hub per inline frame.
+    inline_hubs: BTreeMap<u32, InlineHub>,
     typed_arrays: bool,
     strict: bool,
     plain_env: bool,
     own_env: bool,
+    uncaught: BTreeSet<Pc>,
     forward_resume: bool,
     regexp_builtin: Option<u32>,
     is_gen: bool,
@@ -693,6 +703,33 @@ struct Lower<'a> {
     loaded_stores: BTreeSet<mir::Inst>,
 }
 
+/// Where the `exit.inline`s of an inline frame run the callee's baseline body
+/// (`inline_hub`).
+struct InlineHub {
+    entry: Block,
+    /// Its last block, which dispatches on `site` to the `tails` once every
+    /// exit is lowered.
+    last: Block,
+    site: Value,
+    /// The baseline body's error result, and whether the epoch is the same.
+    err: Value,
+    same: Value,
+    tails: Vec<InlineTail>,
+}
+
+/// Where exits from an inline frame continue in the caller.
+struct InlineTail {
+    block: Block,
+    succs: Vec<Edge>,
+    /// The emission state there.
+    dirty: BTreeSet<u32>,
+    framed: BTreeMap<(u32, u32), mir::Value>,
+    unmat: BTreeSet<u32>,
+}
+
+/// In `framed`: the slot holds undefined.
+const UNDEFINED_SLOT: mir::Value = mir::Value::from_u32(u32::MAX - 1);
+
 /// An edge into a block not entered yet: its own waffle block, filled in
 /// when the block's entry state is decided, with the edge's explicit
 /// args and where each managed live-in of the target is along it (its
@@ -700,6 +737,8 @@ struct Lower<'a> {
 struct PendingEdge {
     tb: Block,
     args: Vec<Value>,
+    /// The MIR values of the block's params along the edge, where known.
+    params: Vec<Option<mir::Value>>,
     snap: BTreeMap<mir::Value, (Option<Value>, bool)>,
     dirty: BTreeSet<u32>,
     framed: BTreeMap<(u32, u32), mir::Value>,
@@ -721,6 +760,9 @@ enum Loc {
 /// The predicted (layout, offset) pairs of a name for which they aren't known:
 /// no object has the layout 0.
 pub(super) const UNKNOWN_ADD_PREDS: &[(u32, u32)] = &[(0, 0)];
+
+/// How many blocks may branch to a block that leads to a return.
+const RETURN_FAN_IN: usize = 16;
 
 /// Per-script lowering choices besides the function itself.
 #[derive(Clone, Default)]
@@ -764,6 +806,8 @@ pub struct LowerOpts {
     /// Each inline frame's callee layout (`FrameLayout::of`); empty for
     /// hand-written MIR, whose inline frames take the full layout.
     pub inline_layouts: Vec<FrameLayout>,
+    /// The pcs of [`uncaught_throws`].
+    pub uncaught: BTreeSet<Pc>,
 }
 
 /// Lower `f` (a function of `mm`, whose baseline frame is `layout`) into a
@@ -853,6 +897,7 @@ pub fn lower<'a>(
     path_roots: &'a rustc_hash::FxHashSet<u32>,
     gname_fused: BTreeMap<mir::entity::AtomId, crate::wasm::translate::FusedGname>,
     add_preds: BTreeMap<mir::entity::AtomId, Vec<(u32, u32)>>,
+    resumes: &'a BTreeMap<ScriptId, ResumeNumbers>,
 ) -> R<Lowered> {
     let body = FunctionBody::new(m, h.night_abi_sig2);
     let entry = body.entry;
@@ -870,6 +915,7 @@ pub fn lower<'a>(
         h,
         branch_value: None,
         f,
+        resumes,
         layout,
         body,
         cur: entry,
@@ -936,6 +982,7 @@ pub fn lower<'a>(
         iof_cell_patches: vec![],
         construct_cell_patches: vec![],
         call_cell_patches: vec![],
+        returns: Default::default(),
         likely_patches: vec![],
         alloc_cell_patches: vec![],
         intrinsic_cell_patches: vec![],
@@ -951,12 +998,13 @@ pub fn lower<'a>(
         block_enters: None,
         used_frames: BTreeMap::new(),
         carried_retain: BTreeMap::new(),
-        exit_hubs: BTreeMap::new(),
+        exit_hub: None,
         inline_hubs: BTreeMap::new(),
         strict: o.strict,
         typed_arrays: o.typed_arrays,
         plain_env: o.plain_env,
         own_env: o.own_env,
+        uncaught: o.uncaught,
         forward_resume: o.forward_resume,
         regexp_builtin: o.regexp_builtin,
         is_gen: o.is_gen,
@@ -1092,6 +1140,45 @@ impl<'a> Lower<'a> {
         self.terminate(Terminator::Return {
             values: vec![err, flags],
         });
+    }
+
+    /// Return from the activation, normally or with an exception. The sites lead to one
+    /// return (`finish_returns`), because Cranelift emits the whole epilogue for each.
+    fn shared_return(&mut self, err: bool) {
+        let (blocks, sites) = &mut self.returns[usize::from(err)];
+        if blocks.is_empty() || *sites == RETURN_FAN_IN {
+            blocks.push(self.body.add_block());
+            *sites = 0;
+        }
+        *sites += 1;
+        let block = *blocks.last().unwrap();
+        self.terminate(Terminator::Br { target: Self::to(block) });
+    }
+
+    /// Lead the blocks of `shared_return` to one return each, through a tree of blocks. If
+    /// all sites branched to the same block, computing dominators would take quadratic
+    /// time in a huge body.
+    fn finish_returns(&mut self) {
+        for (err, (mut blocks, _)) in std::mem::take(&mut self.returns).into_iter().enumerate() {
+            while blocks.len() > 1 {
+                let joins: Vec<Block> = blocks
+                    .chunks(RETURN_FAN_IN)
+                    .map(|group| {
+                        let join = self.body.add_block();
+                        for &b in group {
+                            self.body.set_terminator(b, Terminator::Br { target: Self::to(join) });
+                        }
+                        join
+                    })
+                    .collect();
+                blocks = joins;
+            }
+            if let Some(b) = blocks.pop() {
+                self.cur = b;
+                let e = self.i32c(u32::try_from(err).unwrap());
+                self.ret(e);
+            }
+        }
     }
 
     // --- boxing ------------------------------------------------------------------
@@ -1758,24 +1845,17 @@ impl<'a> Lower<'a> {
             return Err(format!("lowering: an edge into {b} was never placed"));
         }
         self.value_tag("(hubs)");
+        self.finish_returns();
         // Each `exit.inline` hub continues at its site's tail.
-        for (_, last, site, err, same, tails) in std::mem::take(&mut self.inline_hubs).into_values() {
-            let targets: Vec<BlockTarget> = tails
-                .iter()
-                .map(|&t| BlockTarget {
-                    block: t,
-                    args: vec![err, same],
-                })
-                .collect();
+        for hub in std::mem::take(&mut self.inline_hubs).into_values() {
+            let targets: Vec<BlockTarget> = hub.tails.iter().map(|t| Self::to(t.block)).collect();
             let default = targets[0].clone();
-            self.body.set_terminator(
-                last,
-                Terminator::Select {
-                    value: site,
-                    targets,
-                    default,
-                },
-            );
+            let t = if targets.len() == 1 {
+                Terminator::Br { target: default }
+            } else {
+                Terminator::Select { value: hub.site, targets, default }
+            };
+            self.body.set_terminator(hub.last, t);
         }
         crate::wasm::remove_unused(&mut self.body);
         waffle::passes::empty_blocks::run(&mut self.body);
@@ -2136,10 +2216,42 @@ impl<'a> Lower<'a> {
         for p in pend.iter().skip(1) {
             framed.retain(|k, v| p.framed.get(k) == Some(v));
         }
+        // A param is in a slot if each edge passes what the slot holds.
+        let mut in_params: BTreeMap<(u32, u32), mir::Value> = BTreeMap::new();
+        if !pend.is_empty() && pend.iter().all(|p| p.params.len() == f.blocks[b].params.len()) {
+            let held: Vec<BTreeMap<mir::Value, BTreeSet<(u32, u32)>>> = pend
+                .iter()
+                .map(|p| {
+                    let mut by_value: BTreeMap<mir::Value, BTreeSet<(u32, u32)>> = BTreeMap::new();
+                    for (&k, &o) in &p.framed {
+                        by_value.entry(self.source_value(o)).or_default().insert(k);
+                    }
+                    by_value
+                })
+                .collect();
+            for (n, &v) in f.blocks[b].params.iter().enumerate() {
+                // A back edge has to pass the param itself.
+                if !later.iter().all(|&l| self.passes_own_param(l, b, n)) {
+                    continue;
+                }
+                let slots = |p: usize| held[p].get(&self.source_value(pend[p].params[n]?));
+                let Some(mut keys) = slots(0).cloned() else { continue };
+                for p in 1..pend.len() {
+                    keys.retain(|k| slots(p).is_some_and(|s| s.contains(k)));
+                }
+                for k in keys {
+                    in_params.entry(k).or_insert(v);
+                }
+            }
+        }
+        for (k, v) in in_params {
+            framed.entry(k).or_insert(v);
+        }
         if !later.is_empty() {
             let (stores, entered) = self.loop_frame_writes(b, &later);
             framed.retain(|k, v| !entered.contains(&k.0) && stores.get(k).is_none_or(|s| s.iter().all(|w| w == v)));
         }
+        framed.extend(self.root_slots(b));
         self.entry_dirty.insert(b, dirty.clone());
         // The lazy frames not yet valid on some edge (a merge takes the
         // union). A loop that may GC starts with its frames valid, as with
@@ -2281,7 +2393,8 @@ impl<'a> Lower<'a> {
     /// An edge into MIR block `b` with explicit waffle args `args`, from
     /// the emission point: its own waffle block, filled now if `b` has been
     /// entered (a back edge), else when it is.
-    fn edge_into(&mut self, b: mir::Block, args: Vec<Value>) -> R<BlockTarget> {
+    /// `params` are the MIR values of its params, where known.
+    fn edge_into(&mut self, b: mir::Block, args: Vec<Value>, params: Vec<Option<mir::Value>>) -> R<BlockTarget> {
         let tb = self.body.add_block();
         let mut snap = BTreeMap::new();
         if let Some(l) = self.live_in.get(&b) {
@@ -2294,6 +2407,7 @@ impl<'a> Lower<'a> {
         let p = PendingEdge {
             tb,
             args,
+            params,
             snap,
             dirty: self.dirty.clone(),
             framed: self.framed.clone(),
@@ -2309,7 +2423,7 @@ impl<'a> Lower<'a> {
     }
 
     /// The entry. Under `ARGC_ONRAMP_BIT` (baseline at a loop header),
-    /// enter the onramp root the resume word names, with its params read
+    /// enter the onramp root whose pc the resume slot holds, with its params read
     /// from the baseline frame. Otherwise, pad the formals the caller did
     /// not pass with undefined (the frame below the rooting slots must hold
     /// valid Values), then enter the entry root with callee, `this` and the
@@ -2357,14 +2471,10 @@ impl<'a> Lower<'a> {
             let fresh = self.body.add_block();
             self.cond_br(self.onramp_flag, Self::to(disp), Self::to(fresh));
             self.cur = disp;
-            let word = self.load_i32(self.vp, self.layout.resume());
+            let header = self.load_i32(self.vp, self.layout.resume());
             for (pc, root) in onramps {
-                let w = ResumeWord {
-                    pc,
-                    mode: ResumeMode::Continue,
-                };
-                let k = self.i32c(w.encode() as u32);
-                let hit = self.bin(Operator::I32Eq, word, k, Type::I32);
+                let k = self.i32c(pc.get());
+                let hit = self.bin(Operator::I32Eq, header, k, Type::I32);
                 let (yes, no) = (self.body.add_block(), self.body.add_block());
                 self.cond_br(hit, Self::to(yes), Self::to(no));
                 self.cur = yes;
@@ -2516,7 +2626,7 @@ impl<'a> Lower<'a> {
                 args.push(self.unboxed_managed(&t, v));
             }
         }
-        let t = self.edge_into(root, args)?;
+        let t = self.edge_into(root, args, vec![])?;
         self.terminate(Terminator::Br { target: t });
         Ok(())
     }
@@ -2743,7 +2853,7 @@ impl<'a> Lower<'a> {
         }
         // After reading the operands: the rooting area overlaps them.
         self.init_root_area();
-        let t = self.edge_into(root, vals)?;
+        let t = self.edge_into(root, vals, vec![])?;
         self.terminate(Terminator::Br { target: t });
         Ok(())
     }
@@ -2779,7 +2889,11 @@ impl<'a> Lower<'a> {
                     .ok_or_else(|| format!("lowering: no output %{k}"))?,
             });
         }
-        self.edge_into(e.block, args)
+        let values = e.args.iter().map(|a| match *a {
+            EdgeArg::Value(v) => Some(v),
+            EdgeArg::Out(_) => None,
+        });
+        self.edge_into(e.block, args, values.collect())
     }
 
     /// Branch to MIR edge `e` from a fresh block, returning that block's
@@ -3206,6 +3320,82 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// The value that `v` was guarded, boxed or unboxed from. As a JS value it
+    /// is the same.
+    fn source_value(&self, mut v: mir::Value) -> mir::Value {
+        if v == UNDEFINED_SLOT {
+            return v;
+        }
+        loop {
+            v = match self.f.values[v].def {
+                mir::func::ValueDef::Result(i, 0) => match self.f.insts[i].op {
+                    Opcode::Box | Opcode::Unbox(_) | Opcode::Weaken => self.f.insts[i].args[0],
+                    Opcode::ConstVal(ConstVal::Undefined) => return UNDEFINED_SLOT,
+                    _ => return v,
+                },
+                mir::func::ValueDef::Param(b, n) => {
+                    let Some(&[p]) = self.preds.get(&b).map(Vec::as_slice) else { return v };
+                    let Some(t) = self.f.terminator(p) else { return v };
+                    let t = &self.f.insts[t];
+                    let mut edges = t.succs.iter().filter(|e| e.block == b);
+                    let (Some(e), None) = (edges.next(), edges.next()) else { return v };
+                    match (e.args.get(n as usize), &t.op) {
+                        (Some(&EdgeArg::Value(w)), _) => w,
+                        (Some(EdgeArg::Out(0)), Opcode::GuardUnbox(_) | Opcode::GuardTags(_) | Opcode::GuardKind(_)) => {
+                            t.args[0]
+                        }
+                        _ => return v,
+                    }
+                }
+                _ => return v,
+            };
+        }
+    }
+
+    /// Whether every edge from `p` to `b` passes `b`'s param `n` itself.
+    fn passes_own_param(&self, p: mir::Block, b: mir::Block, n: usize) -> bool {
+        let param = self.f.blocks[b].params[n];
+        self.f.terminator(p).is_some_and(|t| {
+            self.f.insts[t]
+                .succs
+                .iter()
+                .filter(|e| e.block == b)
+                .all(|e| matches!(e.args.get(n), Some(&EdgeArg::Value(v)) if v == param))
+        })
+    }
+
+    /// What the function's own frame holds on entry to `b`, if it is a root:
+    /// the formals and undefined locals at the function's entry, or the frame
+    /// that an onramp or a generator's resume read its params from. Slots that
+    /// the runtime may write aren't included.
+    fn root_slots(&self, b: mir::Block) -> BTreeMap<(u32, u32), mir::Value> {
+        let mut slots = BTreeMap::new();
+        let Some(root) = self.f.roots.iter().find(|r| r.block == b) else { return slots };
+        let (nargs, nlocals) = (self.layout.nargs, self.layout.nlocals);
+        let rval = 1 + nargs + nlocals;
+        let params = &self.f.blocks[b].params;
+        for k in 0..=rval {
+            if self.mapped_formals && (1..=nargs).contains(&k) || self.is_gen && k == rval {
+                continue;
+            }
+            let v = match root.kind {
+                // The first param is the callee.
+                RootKind::Entry if k <= nargs => params.get(1 + k as usize).copied(),
+                RootKind::Entry => Some(UNDEFINED_SLOT),
+                RootKind::Onramp(_) | RootKind::Resume { .. } => params.get(k as usize).copied(),
+            };
+            if let Some(v) = v {
+                slots.insert((0, k), v);
+            }
+        }
+        slots
+    }
+
+    /// Whether slot `key` holds `v`.
+    fn slot_holds(&self, key: (u32, u32), v: mir::Value) -> bool {
+        self.framed.get(&key).is_some_and(|&o| o == v || self.source_value(o) == self.source_value(v))
+    }
+
     /// The frames active at an instruction of frame `fid`: itself and those it is
     /// inlined into.
     fn frame_chain(&self, mut fid: u32) -> Vec<u32> {
@@ -3277,7 +3467,7 @@ impl<'a> Lower<'a> {
             if !active.contains(&key.0) {
                 return Err(format!("lowering: a store into frame {}, which was left", key.0));
             }
-            if self.framed.get(&key) == Some(&v) {
+            if self.slot_holds(key, v) {
                 continue;
             }
             if let Some(live) = live {
@@ -3373,7 +3563,7 @@ impl<'a> Lower<'a> {
     /// GC scan covers: each of `this`, the formals and the locals that
     /// holds no retained value (`framed`) becomes undefined. A live value
     /// is rooted in its home slot anyway; a dead one the frame no longer
-    /// needs, and the exit hub writes the whole frame. Not `mat_skip`, an
+    /// needs, and an exit completes the whole frame. Not `mat_skip`, an
     /// exit's own frame. Returns the stores made.
     fn materialize(&mut self, mut fid: u32) -> u32 {
         let mut stores = 0;
@@ -3529,7 +3719,7 @@ impl<'a> Lower<'a> {
             if !aliased {
                 // A retaining store (the builder's `retain_locals`): held
                 // for the next instruction's GC points.
-                if self.framed.get(&key) != Some(&d.args[0]) {
+                if !self.slot_holds(key, d.args[0]) {
                     self.pending_retain.push((key, d.args[0]));
                 }
                 return Ok(());
@@ -3789,8 +3979,7 @@ impl<'a> Lower<'a> {
             Opcode::Restamp(i) => self.restamp(a[0], self.mm.restamps[i as usize]),
             Opcode::Return => {
                 self.store_i64(self.retval_out, 0, a[0]);
-                let z = self.i32c(0);
-                self.ret(z);
+                self.shared_return(false);
             }
             Opcode::Unreachable => self.terminate(Terminator::Unreachable),
             Opcode::GenSuspend { index, nargs, nlocals, initial, .. } => {
@@ -3801,21 +3990,29 @@ impl<'a> Lower<'a> {
                 let r = self.bin(Operator::I64Eq, a[0], m, Type::I32);
                 self.def(inst, r);
             }
+            Opcode::ExitThrow { pc, .. } if self.uncaught.contains(&pc) => {
+                self.census_exit(self.f.script, pc, "Throw");
+                self.shared_return(true);
+            }
             Opcode::Exit { pc, nargs, nlocals } | Opcode::ExitThrow { pc, nargs, nlocals } => {
                 let mode = if matches!(d.op, Opcode::Exit { .. }) {
                     ResumeMode::Continue
                 } else {
                     ResumeMode::Throw
                 };
+                // Dead, or in its slot already. A generator's rval slot may
+                // have been written by the runtime.
+                let rval = 1 + nargs + nlocals;
                 let dead: Vec<bool> = d
                     .args
                     .iter()
-                    .map(|&v| {
+                    .zip(0u32..)
+                    .map(|(&v, k)| {
                         matches!(
                             self.f.values[v].def,
                             mir::func::ValueDef::Result(i, _)
                                 if self.f.insts[i].op == Opcode::ConstVal(ConstVal::Dead)
-                        )
+                        ) || k <= rval && !(self.is_gen && k == rval) && self.slot_holds((0, k), v)
                     })
                     .collect();
                 let tys: Vec<MType> = d.args.iter().map(|&v| self.ty(v)).collect();
@@ -11815,6 +12012,12 @@ impl<'a> Lower<'a> {
         for j in 0..l.nlocals {
             self.store_i64(sp, vbase + l.local(j), undef);
         }
+        for (k, &mv) in (0..=l.nargs).zip(&d.args[1..]) {
+            self.framed.insert((fid as u32, k), mv);
+        }
+        for k in 0..l.nlocals {
+            self.framed.insert((fid as u32, 1 + l.nargs + k), UNDEFINED_SLOT);
+        }
         if self.fixed[fid] == Fixed::None {
             return Ok(());
         }
@@ -11841,8 +12044,8 @@ impl<'a> Lower<'a> {
         self.store_i64(sp, vbase + l.resume(), zero);
         self.store_i64(sp, vbase + l.backoff(), zero);
         // The operand stack is past the frame's GC scan limit
-        // (`frame_top`): its exits write it, as they write the fixed slots
-        // a leaner frame leaves out (`Fixed`).
+        // (`frame_top`): its exits write it. Their hub writes the fixed slots
+        // that a leaner frame leaves out (`Fixed`).
         Ok(())
     }
 
@@ -11878,64 +12081,62 @@ impl<'a> Lower<'a> {
     ) -> R<()> {
         let fid = self.cur_frame;
         let callee = self.f.inline_frames[fid as usize - 1].script;
-        let max_depth = self.f.inline_frames[fid as usize - 1].max_depth;
         let what = format!("inline{} in sid#{}", if throw { " throw" } else { "" }, self.f.script);
         self.census_exit(callee, pc, &what);
         // Rooted here, on the site's own state: the caller's managed values
         // live across the call (the same set at every exit of this frame,
         // which all continue at the call's join).
         let live = self.live_across(inst);
-        // (Its own frame its hub writes whole.)
+        // (Its own frame is completed below.)
         self.mat_skip = Some(fid);
         self.root(&live)?;
         self.mat_skip = None;
-        // The whole frame, boxed: a dead slot and the stack above this
-        // pc's depth as undefined (baseline writes those before reading).
-        let undef = self.i64c(UNDEF);
-        let mut ops = vec![];
-        for (&v, &mv) in a.iter().zip(&d.args) {
-            let dead = matches!(
-                self.f.values[mv].def,
-                mir::func::ValueDef::Result(i, _)
-                    if self.f.insts[i].op == Opcode::ConstVal(ConstVal::Dead)
-            );
-            ops.push(if dead {
-                undef
-            } else {
-                let t = self.ty(mv);
-                self.boxed(&t, v)?
-            });
-        }
-        let full = (3 + nargs + nlocals + max_depth) as usize;
-        if ops.len() > full {
-            return Err("lowering: an exit.inline deeper than its frame".into());
-        }
-        ops.resize(full, undef);
+        self.write_inline_frame(fid, d, a, nargs, nlocals)?;
         if !self.inline_hubs.contains_key(&fid) {
-            let hub = self.inline_hub(fid, nargs, nlocals, max_depth)?;
+            let hub = self.inline_hub(fid, nargs)?;
             self.inline_hubs.insert(fid, hub);
         }
-        let (hub, _, _, _, _, tails) = self.inline_hubs.get_mut(&fid).unwrap();
-        let hub = *hub;
-        let idx = u32::try_from(tails.len()).unwrap();
-        let tail = self.body.add_block();
-        let err = self.body.add_blockparam(tail, Type::I32);
-        let same = self.body.add_blockparam(tail, Type::I32);
-        self.inline_hubs.get_mut(&fid).unwrap().5.push(tail);
         let mode = if throw {
             ResumeMode::Throw
         } else {
             ResumeMode::Continue
         };
-        let w = ResumeWord { pc, mode };
-        let mut args = vec![self.i32c(w.encode() as u32), self.i32c(idx)];
-        args.extend(ops);
-        self.terminate(Terminator::Br {
-            target: BlockTarget { block: hub, args },
+        let number = self.resume_number(callee, ResumeWord { pc, mode })?;
+        // The callee's frame is gone after this, so only what the frames around
+        // it hold matters.
+        let mut around = vec![0];
+        let mut fr = self.f.inline_frames[fid as usize - 1].parent;
+        while fr != 0 {
+            around.push(fr);
+            fr = self.f.inline_frames[fr as usize - 1].parent;
+        }
+        self.framed.retain(|(f, _), _| around.contains(f));
+        self.unmat.retain(|f| around.contains(f));
+        // Exits that continue at the same edges share a tail, if what it
+        // assumes about the frames holds here too.
+        let tails = &self.inline_hubs[&fid].tails;
+        let shared = tails.iter().position(|t| {
+            t.succs == d.succs
+                && self.dirty.is_subset(&t.dirty)
+                && self.unmat.is_subset(&t.unmat)
+                && t.framed.iter().all(|(k, v)| self.framed.get(k) == Some(v))
         });
+        let site = shared.unwrap_or(tails.len());
+        let args = vec![self.i32c(number), self.i32c(u32::try_from(site).unwrap())];
+        self.terminate(Terminator::Br {
+            target: BlockTarget { block: self.inline_hubs[&fid].entry, args },
+        });
+        if shared.is_some() {
+            return Ok(());
+        }
         // The site's tail: back from the callee's baseline body, with the
         // site's own state after the call.
-        self.cur = tail;
+        let block = self.body.add_block();
+        let (dirty, framed, unmat) = (self.dirty.clone(), self.framed.clone(), self.unmat.clone());
+        let hub = self.inline_hubs.get_mut(&fid).unwrap();
+        hub.tails.push(InlineTail { block, succs: d.succs.clone(), dirty, framed, unmat });
+        let (err, same) = (hub.err, hub.same);
+        self.cur = block;
         self.after_gc(&live);
         let end = self.frame_end[fid as usize];
         let result = self.load_i64(self.vp, end);
@@ -11943,53 +12144,69 @@ impl<'a> Lower<'a> {
         self.clean_or_dirty(inst, ok, same, &[result])
     }
 
-    /// The `exit.inline` hub for inline frame `fid`: params the resume
-    /// word, the site index, and the whole frame boxed (`this`, formals,
-    /// locals, rval, the stack to its deepest); it writes the callee's
-    /// frame, the resume word and the backoff, then runs the callee's
-    /// baseline body on it. Its terminator, a dispatch to the sites'
-    /// tails, is set once every site is lowered.
-    fn inline_hub(
-        &mut self,
-        fid: u32,
-        nargs: u32,
-        nlocals: u32,
-        max_depth: u32,
-    ) -> R<(Block, Block, Value, Value, Value, Vec<Block>)> {
+    /// Complete inline frame `fid` for an exit with operands `a` (`d`'s): write
+    /// each live one that its slot doesn't hold, and zero, a valid Value, to
+    /// the dead slots that may hold anything. Baseline writes the stack above
+    /// the exit's depth before it reads it.
+    fn write_inline_frame(&mut self, fid: u32, d: &mir::func::InstData, a: &[Value], nargs: u32, nlocals: u32) -> R<()> {
+        let f = fid as usize;
+        let (base, vbase, l) = (self.frame_off[f], self.frame_voff[f], self.frame_layouts[f]);
+        let rval = 1 + nargs + nlocals;
+        if a.len() > (rval + 1 + self.f.inline_frames[f - 1].max_depth) as usize {
+            return Err("lowering: an exit.inline deeper than its frame".into());
+        }
+        let mut stores = vec![];
+        for ((&v, &mv), k) in a.iter().zip(&d.args).zip(0u32..) {
+            let off = match k {
+                0 => base + FrameLayout::THIS,
+                k if k <= nargs => base + l.arg(k - 1),
+                k if k < rval => vbase + l.local(k - 1 - nargs),
+                k if k == rval => vbase + l.rval(),
+                k => vbase + l.operand(k - rval - 1),
+            };
+            let dead = matches!(
+                self.f.values[mv].def,
+                mir::func::ValueDef::Result(i, _)
+                    if self.f.insts[i].op == Opcode::ConstVal(ConstVal::Dead)
+            );
+            // Whether the slot holds a valid Value.
+            let valid = if k < rval {
+                !self.unmat.contains(&fid) || self.framed.contains_key(&(fid, k))
+            } else {
+                k == rval && self.fixed[f] == Fixed::All
+            };
+            if dead && valid || !dead && k <= rval && self.slot_holds((fid, k), mv) {
+                continue;
+            }
+            let b = if dead {
+                self.i64c(0)
+            } else {
+                let t = self.ty(mv);
+                self.boxed(&t, v)?
+            };
+            stores.push((off, b));
+        }
+        for (off, b) in stores {
+            self.store_i64(self.vp, off, b);
+        }
+        Ok(())
+    }
+
+    /// The `exit.inline` hub for inline frame `fid`, whose operands the exit
+    /// wrote: its params are the resume number and the index of the exit's
+    /// tail. It writes the rest of the callee's frame, then runs the callee's
+    /// baseline body on it.
+    fn inline_hub(&mut self, fid: u32, nargs: u32) -> R<InlineHub> {
         let saved = self.cur;
-        let hub = self.body.add_block();
-        let word = self.body.add_blockparam(hub, Type::I32);
-        let site = self.body.add_blockparam(hub, Type::I32);
-        let n = 3 + nargs + nlocals + max_depth;
-        let ops: Vec<Option<Value>> = (0..n).map(|_| Some(self.body.add_blockparam(hub, Type::I64))).collect();
-        self.cur = hub;
-        let fp = frame_parts(&ops, nargs, nlocals).ok_or("lowering: malformed exit.inline")?;
+        let entry = self.body.add_block();
+        let number = self.body.add_blockparam(entry, Type::I32);
+        let site = self.body.add_blockparam(entry, Type::I32);
+        self.cur = entry;
         let f = fid as usize;
         let (base, vbase, end, l) = (self.frame_off[f], self.frame_voff[f], self.frame_end[f], self.frame_layouts[f]);
         // Inline frames are placed from `vp`.
         let sp = self.vp;
-        if let Some(v) = *fp.this {
-            self.store_i64(sp, base + FrameLayout::THIS, v);
-        }
-        for (i, v) in fp.args.iter().enumerate() {
-            if let Some(v) = *v {
-                self.store_i64(sp, base + l.arg(u32::try_from(i).unwrap()), v);
-            }
-        }
-        for (j, v) in fp.locals.iter().enumerate() {
-            if let Some(v) = *v {
-                self.store_i64(sp, vbase + l.local(u32::try_from(j).unwrap()), v);
-            }
-        }
-        if let Some(v) = *fp.rval {
-            self.store_i64(sp, vbase + l.rval(), v);
-        }
-        for (k, v) in fp.stack.iter().enumerate() {
-            if let Some(v) = *v {
-                self.store_i64(sp, vbase + l.operand(u32::try_from(k).unwrap()), v);
-            }
-        }
-        let w64 = self.un(Operator::I64ExtendI32U, word, Type::I64);
+        let w64 = self.un(Operator::I64ExtendI32U, number, Type::I64);
         let tag = self.i64c(TAG_INT32 << 32);
         let wv = self.bin(Operator::I64Or, w64, tag, Type::I64);
         self.store_i64(sp, vbase + l.resume(), wv);
@@ -12053,86 +12270,67 @@ impl<'a> Lower<'a> {
         // The dispatch goes where the body ends (classify branches).
         let last = self.cur;
         self.cur = saved;
-        Ok((hub, last, site, err, same, vec![]))
+        Ok(InlineHub { entry, last, site, err, same, tails: vec![] })
     }
 
-    /// Leave MIR at `w` with the frame state `ops` (this, formals,
-    /// locals, rval, stack; of types `tys`, `dead` ones left as the frame
-    /// has them): a branch to the function's exit hub for this shape of
-    /// frame, carrying the resume word and the operands as they are.
+    /// The number of resume `w` in `script`'s baseline body.
+    fn resume_number(&self, script: ScriptId, w: ResumeWord) -> R<u32> {
+        self.resumes
+            .get(&script)
+            .and_then(|r| r.get(w))
+            .ok_or_else(|| format!("BUG: sid#{script} doesn't resume at {w:?}"))
+    }
+
+    /// Leave MIR at `w` with the frame state `ops` (this, formals, locals,
+    /// rval, stack), of types `tys`: write it to the frame, except for the
+    /// `kept` ones, and go to the function's exit hub.
     fn exit(
         &mut self,
         w: ResumeWord,
         ops: &[Value],
         tys: &[MType],
-        dead: &[bool],
+        kept: &[bool],
         nargs: u32,
         nlocals: u32,
     ) -> R<()> {
         self.census_exit(self.f.script, w.pc, &format!("{:?}", w.mode));
-        let mut shape = Vec::with_capacity(ops.len());
-        for (t, &d) in tys.iter().zip(dead) {
-            shape.push(if d { None } else { Some(BoxKind::of(t)?) });
+        let number = self.resume_number(self.f.script, w)?;
+        let mut boxed = vec![];
+        for ((&v, t), &kept) in ops.iter().zip(tys).zip(kept) {
+            boxed.push(if kept { None } else { Some(self.boxed(t, v)?) });
         }
-        let hub = match self.exit_hubs.get(&shape) {
-            Some(&b) => b,
+        self.write_frame(&boxed, nargs, nlocals)?;
+        let hub = match self.exit_hub {
+            Some(b) => b,
             None => {
-                let b = self.exit_hub(&shape, tys, nargs, nlocals)?;
-                self.exit_hubs.insert(shape.clone(), b);
+                let b = self.exit_hub();
+                self.exit_hub = Some(b);
                 b
             }
         };
-        let mut args = vec![self.i32c(w.encode() as u32)];
-        args.extend(ops.iter().zip(dead).filter(|(_, &d)| !d).map(|(&v, _)| v));
+        let args = vec![self.i32c(number)];
         self.terminate(Terminator::Br {
             target: BlockTarget { block: hub, args },
         });
         Ok(())
     }
 
-    /// The exit hub for frames of `shape` (§5.1): its params are the
-    /// resume word and the live operands in their own representations. It
-    /// boxes each once, writes the baseline frame, then runs the baseline
-    /// body from there (or returns DEOPT to an onramping baseline caller).
-    /// One hub serves every exit of the same shape, so a function's exit
-    /// code grows with its distinct frame shapes, not with its exits.
-    fn exit_hub(&mut self, shape: &[Option<BoxKind>], tys: &[MType], nargs: u32, nlocals: u32) -> R<Block> {
+    /// The exit hub (§5.1): its param is the resume number. With the frame
+    /// written, it runs the baseline body from there, or returns DEOPT to an
+    /// onramping baseline caller.
+    fn exit_hub(&mut self) -> Block {
         let saved = self.cur;
         let hub = self.body.add_block();
-        let word = self.body.add_blockparam(hub, Type::I32);
-        let mut raw = vec![];
-        for (k, t) in shape.iter().zip(tys) {
-            if k.is_some() {
-                let m = machine(t).ok_or("lowering: an exit operand without a representation")?;
-                raw.push(Some(self.body.add_blockparam(hub, m)));
-            } else {
-                raw.push(None);
-            }
-        }
+        let number = self.body.add_blockparam(hub, Type::I32);
         self.cur = hub;
-        let mut boxed = vec![];
-        for (v, t) in raw.iter().zip(tys) {
-            boxed.push(match v {
-                Some(v) => Some(self.boxed(t, *v)?),
-                None => None,
-            });
-        }
-        self.write_frame(&boxed, nargs, nlocals)?;
         let vp = self.vp;
         let l = self.layout;
-        // The fixed slots MIR does not keep current. The env slot is
-        // written through (scopes), and the arguments-object slot holds the
-        // one `args.object` made, if any (the fresh entry cleared it). The
-        // new.target slot was written on entry, and a GC since then may have
-        // updated it.
-        let w64 = self.un(Operator::I64ExtendI32U, word, Type::I64);
-        let tag = self.i64c(TAG_INT32 << 32);
-        let wv = self.bin(Operator::I64Or, w64, tag, Type::I64);
-        self.store_i64(vp, l.resume(), wv);
-        // Baseline waits this many loop-header visits before it tries an
-        // onramp again, so it makes progress from here.
-        let backoff = self.i64c((TAG_INT32 << 32) | u64::from(ONRAMP_BACKOFF));
-        self.store_i64(vp, l.backoff(), backoff);
+        // Both slots hold int32 Values. Baseline waits this many loop-header
+        // visits before it tries an onramp again, so it makes progress from
+        // here.
+        self.store_i32(vp, l.resume(), number);
+        let backoff = self.i32c(ONRAMP_BACKOFF);
+        self.store_i32(vp, l.backoff(), backoff);
         if self.has_onramps {
             // Entered by an onramp: the baseline caller resumes itself.
             let (deopt, call_blk) = (self.body.add_block(), self.body.add_block());
@@ -12146,12 +12344,12 @@ impl<'a> Lower<'a> {
         let argc = self.bin(Operator::I32Or, self.argc, bit, Type::I32);
         self.tail_to_baseline(argc);
         self.cur = saved;
-        Ok(hub)
+        hub
     }
 
-    /// Write frame state `boxed` (this, formals, locals, rval, stack; a
-    /// dead operand's slot keeps the frame's valid value) to the baseline
-    /// frame.
+    /// Write frame state `boxed` (this, formals, locals, rval, stack) to the
+    /// baseline frame. A slot without a value keeps the one it has, except in
+    /// the stack.
     fn write_frame(&mut self, boxed: &[Option<Value>], nargs: u32, nlocals: u32) -> R<()> {
         let fp = frame_parts(boxed, nargs, nlocals).ok_or("lowering: malformed exit")?;
         let (sp, vp) = (self.sp, self.vp);

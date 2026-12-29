@@ -154,8 +154,6 @@ pub struct Helpers {
     pub binop: Func,
     /// `night_runtime_compare(cx, kind, a, b, out) -> ok` (generic compares -> boolean).
     pub compare: Func,
-    /// `night_runtime_string(cx, atomId, out) -> ok` (string constant from atom table).
-    pub string: Func,
     /// `night_runtime_get_intrinsic_cell(cx, top, atomId, cellAddr) -> ok`: resolve a
     /// self-hosted intrinsic by name and populate the per-intrinsic value
     /// cell (tenured values only; the region is zeroed on major GC). The
@@ -230,6 +228,9 @@ pub struct Helpers {
     /// live operands into the generator's stack storage and mark it
     /// suspended at resume index `k`. Leaf (in-capacity dense writes; no GC).
     pub gen_suspend: Func,
+    /// `night_runtime_box_numbers(slots i32, n i32)`: turn each double among
+    /// the `n` Values at `slots` that is an int32 into one. Leaf (no GC).
+    pub box_numbers: Func,
     /// `night_runtime_gen_restore(cx, gen i64, locals_ptr i32, nlocals i32,
     /// env_ptr i32, ops_ptr i32) -> i32`: copy the generator's saved state
     /// back into the frame (locals, operands, env head), mark it running.
@@ -1480,6 +1481,8 @@ pub struct ExtraBody {
     /// Property-IC way-address placeholders in this body, as
     /// `prop_ic_patches`.
     pub prop_ic_patches: Vec<(Value, u32)>,
+    /// The onramps the body was built with (`baseline::build_body`).
+    pub onramps: Vec<(Pc, Vec<crate::wasm::baseline::layout::ResumeWord>)>,
 }
 
 /// Point the placeholder `Call` at `v` in `body` to `target`.
@@ -2877,7 +2880,7 @@ mod tests {
         opts: &Options,
     ) -> Result<Outcome, String> {
         let ctx = empty_ctx(helpers, source, opts);
-        crate::wasm::baseline::translate_script(&ctx, m, atoms, ScriptId::new(source_id), script, false)
+        crate::wasm::baseline::translate_script(&ctx, m, atoms, ScriptId::new(source_id), script, false, &[])
     }
 
     /// Define a `fn $name() -> &'static $ty` returning a process-shared
@@ -3162,7 +3165,6 @@ mod tests {
         });
         let binop = stub(&mut m, binop_sig, true, "night_runtime_binop");
         let compare = stub(&mut m, binop_sig, true, "night_runtime_compare");
-        let string = stub(&mut m, getg_sig, true, "night_runtime_string");
         let get_intrinsic = stub(&mut m, getg_sig, true, "night_runtime_get_intrinsic");
         // get_intrinsic_cell: (cx, top, atomId, cellAddr) -> i32.
         let gic_sig = m.signatures.push(SignatureData {
@@ -3280,6 +3282,12 @@ mod tests {
             returns: vec![Type::I32],
         });
         let gen_suspend = stub(&mut m, gen_suspend_sig, true, "night_runtime_gen_suspend");
+        // box_numbers: (slots i32, n i32) -> ().
+        let box_numbers_sig = m.signatures.push(SignatureData {
+            params: vec![Type::I32, Type::I32],
+            returns: vec![],
+        });
+        let box_numbers = stub(&mut m, box_numbers_sig, false, "night_runtime_box_numbers");
         // gen_restore: (cx, gen i64, locals i32, nlocals i32, env i32,
         // ops i32) -> i32. Leaf (no top).
         let gen_restore_sig = m.signatures.push(SignatureData {
@@ -4008,7 +4016,6 @@ mod tests {
                 set_element,
                 binop,
                 compare,
-                string,
                 get_intrinsic,
                 get_intrinsic_cell,
                 str_chars_eq,
@@ -4050,6 +4057,7 @@ mod tests {
                 check_class_heritage,
                 create_generator,
                 gen_suspend,
+                box_numbers,
                 gen_restore,
                 gen_check_resume,
                 gen_closing,
@@ -4585,6 +4593,10 @@ mod tests {
             for f in &mm.funcs {
                 let layout = FrameLayout::full(f.frame.formals, f.frame.locals);
                 let mut atoms = AtomTable::new(Names::default());
+                let mut resumes = std::collections::BTreeMap::new();
+                let numbers: &mut crate::wasm::baseline::layout::ResumeNumbers =
+                    resumes.entry(f.script).or_default();
+                crate::wasm::mir::lower::resume_words(f, &Default::default()).into_iter().for_each(|w| numbers.add(w));
                 let lowered = crate::wasm::mir::lower::lower(
                     &mut m,
                     helpers,
@@ -4601,6 +4613,7 @@ mod tests {
                     &Default::default(),
                     Default::default(),
                     Default::default(),
+                    &resumes,
                 )
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
                 let mut body = lowered.body;

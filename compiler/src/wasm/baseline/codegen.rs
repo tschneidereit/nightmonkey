@@ -23,7 +23,7 @@ use waffle::{
 };
 
 use super::layout::{
-    self, FrameLayout, ResumeMode, ResumeWord, SiteWord, StackDepths, ARGC_FLAGS, ARGC_ONRAMP_BIT,
+    self, FrameLayout, ResumeMode, ResumeNumbers, ResumeWord, SiteWord, StackDepths, ARGC_FLAGS, ARGC_ONRAMP_BIT,
     ARGC_RESUME_BIT, ERR_DEOPT, ONRAMP_BACKOFF, ONRAMP_COUNT_MASK, ONRAMP_LEVEL_MAX,
     ONRAMP_LEVEL_SHIFT,
 };
@@ -55,9 +55,8 @@ const MAX_FRAME_BYTES: u32 = 48 * 1024;
 
 const UNDEF: u64 = TAG_UNDEFINED << 32;
 
-/// The resume word's "not resuming" payload: no encoded pc is `u32::MAX`
-/// (`ResumeWord::MAX_PC` leaves the top bit clear).
-const RESUME_NONE: u32 = u32::MAX;
+/// How many blocks may branch to a block of `error_return`'s tree.
+const ERROR_FAN_IN: usize = 16;
 
 /// One try-note-driven unwinding step on the way to a handler.
 #[derive(Clone, Copy)]
@@ -143,6 +142,9 @@ pub(super) struct Gen<'a> {
     new_target: Value,
     blocks: BTreeMap<Pc, Block>,
     error_blk: Option<Block>,
+    /// The blocks for errors without a handler (`error_return`), and how many
+    /// sites branch to the last one.
+    error_joins: (Vec<Block>, usize),
     finally_landing: BTreeMap<Pc, Block>,
     exc_targets: BTreeMap<(Pc, u32), BlockTarget>,
     /// Generator or async body: suspend/resume through the generator
@@ -154,9 +156,9 @@ pub(super) struct Gen<'a> {
     loops: Vec<(Pc, Pc)>,
     /// Every pc a resume may land on (`docs/BASELINE.md` §4).
     resume_targets: BTreeSet<Pc>,
-    /// Every resume word a resume may carry: the generator landings and
-    /// the MIR body's exit and throw pcs (`resumes`).
-    resume_words: BTreeSet<ResumeWord>,
+    /// Every resume that the body accepts: `ext_resumes` and the generator
+    /// landings.
+    resumes: ResumeNumbers,
     /// Resume words the caller asked for (a MIR body's exits), entered
     /// through the `ARGC_RESUME_BIT` fork.
     ext_resumes: Vec<ResumeWord>,
@@ -190,8 +192,6 @@ pub(super) struct Gen<'a> {
     fast_paths: FastPathLimits,
     /// The outermost loops, disjoint and in order.
     outer_loops: Vec<(Pc, Pc)>,
-    /// Whether the script is the engine's own: only those use intrinsics.
-    self_hosted: bool,
     /// The op being lowered and its entry depth.
     pc: Pc,
     d: u32,
@@ -291,13 +291,14 @@ impl<'a> Gen<'a> {
             new_target,
             blocks: BTreeMap::new(),
             error_blk: None,
+            error_joins: (vec![], 0),
             finally_landing: BTreeMap::new(),
             exc_targets: BTreeMap::new(),
             is_gen: script.is_generator_or_async,
             gen_resume: vec![],
             loops: vec![],
             resume_targets: BTreeSet::new(),
-            resume_words: BTreeSet::new(),
+            resumes: ResumeNumbers::default(),
             ext_resumes: resumes.to_vec(),
             argc_raw: argc,
             script_param,
@@ -312,7 +313,6 @@ impl<'a> Gen<'a> {
             iter_starts: layout::iter_starts(script),
             fast_paths,
             outer_loops: vec![],
-            self_hosted: script.parser().opcodes().any(|op| op == JSOp::GetIntrinsic),
             pc: Pc::new(0),
             d: 0,
         })
@@ -676,24 +676,45 @@ impl<'a> Gen<'a> {
         self.live = true;
     }
 
-    /// Where an exception with no handler goes. Outside a generator, each
-    /// throwing pc gets its own two-instruction return block rather than a
-    /// shared one: a shared block would have one predecessor per helper
-    /// call in the body, and on a huge body that fan-in makes dominator
-    /// computation (here, and in waffle's backend) quadratic.
+    /// Where an exception with no handler goes. Outside a generator, up to
+    /// `ERROR_FAN_IN` sites share a block, which `finalize_errors` connects to
+    /// the return.
     fn error_return(&mut self) -> Block {
         if self.is_gen {
             return self.error_block();
         }
-        let saved = (self.cur, self.live);
-        let b = self.fresh();
-        let one = self.i32c(1);
-        let flags = self.i32c(FLAGS_ALL);
-        self.terminate(Terminator::Return {
-            values: vec![one, flags],
-        });
-        (self.cur, self.live) = saved;
-        b
+        let (blocks, sites) = &mut self.error_joins;
+        if blocks.is_empty() || *sites == ERROR_FAN_IN {
+            blocks.push(self.body.add_block());
+            *sites = 0;
+        }
+        *sites += 1;
+        *blocks.last().unwrap()
+    }
+
+    /// Lead the blocks of `error_return` to one return, through a tree of
+    /// blocks. If all sites branched to the same block, computing dominators
+    /// would take quadratic time in a huge body.
+    fn finalize_errors(&mut self) {
+        let mut blocks = std::mem::take(&mut self.error_joins.0);
+        while blocks.len() > 1 {
+            blocks = blocks
+                .chunks(ERROR_FAN_IN)
+                .map(|group| {
+                    let join = self.body.add_block();
+                    for &b in group {
+                        self.body.set_terminator(b, Terminator::Br { target: Self::goto(join) });
+                    }
+                    join
+                })
+                .collect();
+        }
+        if let Some(b) = blocks.pop() {
+            (self.cur, self.live) = (b, true);
+            let one = self.i32c(1);
+            let flags = self.i32c(FLAGS_ALL);
+            self.terminate(Terminator::Return { values: vec![one, flags] });
+        }
     }
 
     fn error_block(&mut self) -> Block {
@@ -1141,7 +1162,7 @@ impl<'a> Gen<'a> {
                 return Err(format!("resume at pc {} with no stack depth", w.pc));
             }
             self.resume_targets.insert(w.pc);
-            self.resume_words.insert(w);
+            self.resumes.add(w);
         }
         if self.is_gen {
             self.scan_resumes()?;
@@ -1179,9 +1200,6 @@ impl<'a> Gen<'a> {
             Some(disp)
         };
         self.resume_disp = resume_blk;
-        if !self.onramps.is_empty() && resume_blk.is_none() {
-            return Err("BUG: onramps without resume words".into());
-        }
         self.prologue();
         let mut leaders = layout::leaders(self.script);
         // A suspend returns, so the code after it is entered only by a
@@ -1243,6 +1261,7 @@ impl<'a> Gen<'a> {
         if let Some(disp) = resume_blk {
             self.finalize_resume_dispatch(disp);
         }
+        self.finalize_errors();
         // Every block must end somewhere: an unterminated one would be
         // emitted as a trap. Declining is always safe; trapping is not.
         for (b, data) in self.body.blocks.entries() {
@@ -1268,7 +1287,7 @@ impl<'a> Gen<'a> {
                     let landing = pc + op.len();
                     self.gen_resume.push((k, landing, d - popped));
                     self.resume_targets.insert(landing);
-                    self.resume_words.insert(ResumeWord {
+                    self.resumes.add(ResumeWord {
                         pc: landing,
                         mode: ResumeMode::Continue,
                     });
@@ -1280,20 +1299,24 @@ impl<'a> Gen<'a> {
         Ok(())
     }
 
-    fn resume_word(&mut self) -> Value {
+    fn resume_slot(&mut self) -> Value {
         self.load_i32(self.vp, self.layout.resume())
     }
 
-    fn set_resume_word(&mut self, payload: u32) {
-        let v = self.i64c((TAG_INT32 << 32) | u64::from(payload));
-        self.store_i64(self.vp, self.layout.resume(), v);
+    /// Set the payload of the resume slot, which holds an int32 Value.
+    fn set_resume_slot(&mut self, payload: Value) {
+        self.store_i32(self.vp, self.layout.resume(), payload);
+    }
+
+    fn resume_number(&self, w: ResumeWord) -> u32 {
+        self.resumes.get(w).expect("a known resume")
     }
 
     /// A MIR onramp at loop header `h`, before the header's code: count the
     /// frame's backoff down, or, when it is zero, call the MIR body at its
     /// onramp root for `h` with this frame. The MIR body returns normally
     /// (baseline returns its result), or DEOPT with the frame rewritten
-    /// and a resume word set (baseline resumes through its dispatch). MIR
+    /// and a resume number set (baseline resumes through its dispatch). MIR
     /// exits set the backoff, so baseline runs some iterations before it
     /// tries again.
     ///
@@ -1321,11 +1344,8 @@ impl<'a> Gen<'a> {
         self.br(Self::goto(cont));
         self.cur = try_blk;
         self.live = true;
-        let w = ResumeWord {
-            pc: h,
-            mode: ResumeMode::Continue,
-        };
-        self.set_resume_word(w.encode() as u32);
+        let header = self.i32c(h.get());
+        self.set_resume_slot(header);
         let bit = self.i32c(ARGC_ONRAMP_BIT);
         let argc = self.binop(Operator::I32Or, self.argc, bit, Type::I32);
         let args = [
@@ -1370,21 +1390,21 @@ impl<'a> Gen<'a> {
         let is_deopt = self.binop(Operator::I32Eq, err, d, Type::I32);
         let error = self.error_return();
         self.cond_br(is_deopt, Self::goto(deopt), Self::goto(error));
-        // DEOPT: route by the resume word the MIR exit wrote, among those
+        // DEOPT: route by the resume number the MIR exit wrote, among those
         // this onramp's root reaches -- only pcs inside the loops around
         // it or after it, which route reducibly (`deopt_route`). Not
         // through the entry's resume dispatch: that block is also entered
         // from the function entry, so a loop reaching it would have two
         // entries.
         let words = self.onramps[&h].clone();
-        let hops: Vec<(ResumeWord, Block)> =
-            words.iter().map(|&w| (w, self.deopt_route(h, w))).collect();
+        let hops: Vec<(u32, Block)> =
+            words.iter().map(|&w| (self.resume_number(w), self.deopt_route(h, w))).collect();
         self.cur = deopt;
         self.live = true;
-        let word = self.resume_word();
-        self.escalate_backoff(h, word, backoff);
+        let number = self.resume_slot();
+        self.escalate_backoff(h, number, backoff);
         let bad = self.body.add_block();
-        self.dispatch_on(word, hops, Self::goto(bad));
+        self.dispatch_on(number, &hops, bad);
         self.cur = bad;
         self.live = true;
         self.terminate(Terminator::Unreachable);
@@ -1403,13 +1423,16 @@ impl<'a> Gen<'a> {
     /// exit elsewhere made progress, and keeps the exit's own (level-0)
     /// backoff. `before` is the backoff read before the attempt: its count
     /// was zero, so it holds just the level.
-    fn escalate_backoff(&mut self, h: Pc, word: Value, before: Value) {
+    fn escalate_backoff(&mut self, h: Pc, number: Value, before: Value) {
         let at_h = ResumeWord {
             pc: h,
             mode: ResumeMode::Continue,
         };
-        let hw = self.i32c(at_h.encode() as u32);
-        let stuck = self.binop(Operator::I32Eq, word, hw, Type::I32);
+        let Some(at_h) = self.resumes.get(at_h) else {
+            return;
+        };
+        let at_h = self.i32c(at_h);
+        let stuck = self.binop(Operator::I32Eq, number, at_h, Type::I32);
         let shift = self.i32c(ONRAMP_LEVEL_SHIFT);
         let level = self.binop(Operator::I32ShrU, before, shift, Type::I32);
         let one = self.i32c(1);
@@ -1457,74 +1480,115 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// The last hop for resume word `w`: clear the resume word, then
+    /// The last hop for resume word `w`:
     /// - `Continue`: enter `w.pc`, through its own dispatch block if it is
     ///   a dispatching header, so no loop is entered anywhere but its
     ///   header node;
     /// - `Throw` (a MIR throw exit, the exception pending): take `w.pc`'s
     ///   exception landing, as the op there would have on failure.
     fn resume_landing(&mut self, w: ResumeWord) -> Block {
-        let saved = (self.cur, self.live, self.pc, self.d);
-        let l = self.fresh();
-        self.set_resume_word(RESUME_NONE);
-        let target = match w.mode {
-            ResumeMode::Continue => Self::goto(self.block(w.pc)),
+        match w.mode {
+            ResumeMode::Continue => self.block(w.pc),
             ResumeMode::Throw => {
+                let saved = (self.pc, self.d);
                 let d = self.depths.at(w.pc).expect("resume pcs have a depth");
                 (self.pc, self.d) = (w.pc, d);
-                self.exc_target(w.pc, d)
+                let target = self.exc_target(w.pc, d);
+                (self.pc, self.d) = saved;
+                target.block
             }
-        };
-        self.br(target);
-        (self.cur, self.live, self.pc, self.d) = saved;
-        l
+        }
     }
 
-    /// Emit each dispatching header's dispatch block: not resuming, run the
-    /// header; resuming to a target inside, take the next hop toward it.
+    /// Emit each dispatching header's dispatch block. If no resume is on its
+    /// way, it runs the header. Otherwise it clears the resume slot and takes
+    /// the next hop toward the target. A hop to an inner header sets the slot
+    /// again.
+    ///
+    /// The other dispatches don't clear it. The number of a target outside of
+    /// the loop is in none of the loop's hops, so a header that finds it clears
+    /// it and runs on.
     fn finalize_dispatch(&mut self) {
         let headers: Vec<(Pc, Block, Block)> = self
             .dispatch
             .iter()
             .map(|(&h, &(d, c))| (h, d, c))
             .collect();
-        let targets: Vec<ResumeWord> = self.resume_words.iter().copied().collect();
+        let targets: Vec<(ResumeWord, Vec<Pc>)> =
+            self.resumes.words().iter().map(|&w| (w, self.dispatch_chain(w.pc))).collect();
         for (h, disp, code) in headers {
-            let mut hops = vec![];
-            for &t in &targets {
-                let chain = self.dispatch_chain(t.pc);
-                if let Some(i) = chain.iter().position(|&x| x == h) {
-                    let next = match chain.get(i + 1) {
-                        Some(&inner) => self.block(inner),
-                        None => self.resume_landing(t),
-                    };
-                    hops.push((t, next));
-                }
-            }
             self.cur = disp;
             self.live = true;
-            let w = self.resume_word();
-            self.dispatch_on(w, hops, Self::goto(code));
-        }
-    }
-
-    /// Branch on the resume word `w` to each hop's block; anything else
-    /// goes to `default`.
-    fn dispatch_on(&mut self, w: Value, hops: Vec<(ResumeWord, Block)>, default: BlockTarget) {
-        for (t, next) in hops {
-            let k = self.i32c(t.encode() as u32);
-            let hit = self.binop(Operator::I32Eq, w, k, Type::I32);
-            let no = self.body.add_block();
-            self.cond_br(hit, Self::goto(next), Self::goto(no));
-            self.cur = no;
+            let number = self.resume_slot();
+            let resuming = self.body.add_block();
+            self.cond_br(number, Self::goto(resuming), Self::goto(code));
+            let mut inner_hops: BTreeMap<Pc, Block> = BTreeMap::new();
+            let mut hops = vec![];
+            for (t, chain) in &targets {
+                let Some(i) = chain.iter().position(|&x| x == h) else {
+                    continue;
+                };
+                let next = match chain.get(i + 1) {
+                    Some(&inner) => match inner_hops.get(&inner) {
+                        Some(&b) => b,
+                        None => {
+                            let b = self.fresh();
+                            self.set_resume_slot(number);
+                            let header = self.block(inner);
+                            self.br(Self::goto(header));
+                            inner_hops.insert(inner, b);
+                            b
+                        }
+                    },
+                    None => self.resume_landing(*t),
+                };
+                hops.push((self.resume_number(*t), next));
+            }
+            self.cur = resuming;
             self.live = true;
+            let none = self.i32c(ResumeNumbers::NONE);
+            self.set_resume_slot(none);
+            self.dispatch_on(number, &hops, code);
         }
-        self.br(default);
     }
 
-    /// The `ARGC_RESUME_BIT` entry (a MIR exit): route by the resume word
+    /// Branch on the resume `number` to its hop's block, or to `default` if
+    /// there is none.
+    fn dispatch_on(&mut self, number: Value, hops: &[(u32, Block)], default: Block) {
+        // The size of a comparison with its branch, and of a table entry.
+        const COMPARE_BYTES: usize = 10;
+        const ENTRY_BYTES: usize = 2;
+        let first = hops.iter().map(|h| h.0).min().unwrap_or(0);
+        let last = hops.iter().map(|h| h.0).max().unwrap_or(0);
+        let entries = (last - first + 1) as usize;
+        if hops.len() * COMPARE_BYTES <= entries * ENTRY_BYTES + COMPARE_BYTES {
+            for &(n, next) in hops {
+                let k = self.i32c(n);
+                let hit = self.binop(Operator::I32Eq, number, k, Type::I32);
+                let no = self.body.add_block();
+                self.cond_br(hit, Self::goto(next), Self::goto(no));
+                self.cur = no;
+                self.live = true;
+            }
+            self.br(Self::goto(default));
+            return;
+        }
+        let mut targets = vec![Self::goto(default); entries];
+        for &(n, next) in hops {
+            targets[(n - first) as usize] = Self::goto(next);
+        }
+        let k = self.i32c(first);
+        let value = self.binop(Operator::I32Sub, number, k, Type::I32);
+        self.terminate(Terminator::Select {
+            value,
+            targets,
+            default: Self::goto(default),
+        });
+    }
+
+    /// The `ARGC_RESUME_BIT` entry (a MIR exit): route by the resume number
     /// to one of `ext_resumes`. The MIR body wrote the whole frame, so the
-    /// prologue does not run. A word outside the set is a compiler bug.
+    /// prologue does not run. Any other number is a compiler bug.
     fn finalize_resume_dispatch(&mut self, disp: Block) {
         self.cur = disp;
         self.live = true;
@@ -1532,24 +1596,25 @@ impl<'a> Gen<'a> {
         // formals, locals and rval as this body would (an integral double
         // an int32), since it passes them on to callees whose MIR entries
         // guard int32 formals.
-        for i in 0..self.layout.nargs {
-            let off = self.layout.arg(i);
-            self.canon_slot(self.sp, off);
+        let box_numbers = self.h.box_numbers;
+        if self.layout.nargs > 0 {
+            let args = self.add_off(self.sp, self.layout.arg(0));
+            let n = self.i32c(self.layout.nargs);
+            self.call(box_numbers, &[args, n], None);
         }
-        for j in 0..self.layout.nlocals {
-            let off = self.layout.local(j);
-            self.canon_slot(self.vp, off);
-        }
-        let off = self.layout.rval();
-        self.canon_slot(self.vp, off);
+        // The slots between the locals and rval hold no numbers.
+        let base = self.layout.local_base();
+        let slots = self.add_off(self.vp, base);
+        let n = self.i32c((self.layout.rval() - base) / 8 + 1);
+        self.call(box_numbers, &[slots, n], None);
         let bad = self.body.add_block();
         let words = self.ext_resumes.clone();
-        let hops: Vec<(ResumeWord, Block)> =
-            words.iter().map(|&w| (w, self.resume_route(w))).collect();
+        let hops: Vec<(u32, Block)> =
+            words.iter().map(|&w| (self.resume_number(w), self.resume_route(w))).collect();
         self.cur = disp;
         self.live = true;
-        let w = self.resume_word();
-        self.dispatch_on(w, hops, Self::goto(bad));
+        let number = self.resume_slot();
+        self.dispatch_on(number, &hops, bad);
         self.cur = bad;
         self.live = true;
         self.terminate(Terminator::Unreachable);
@@ -1585,7 +1650,7 @@ impl<'a> Gen<'a> {
         }
         let zero = self.i64c(TAG_INT32 << 32);
         self.store_i64(self.vp, self.layout.backoff(), zero);
-        self.set_resume_word(RESUME_NONE);
+        self.store_i64(self.vp, self.layout.resume(), zero);
         let lp = self.add_off(self.vp, self.layout.local_base());
         let nl = self.i32c(self.layout.nlocals);
         let ep = if self.needs_env {
@@ -1606,16 +1671,13 @@ impl<'a> Gen<'a> {
             self.set_slot(depth + 1, rgen);
             let kb = self.boxed_int32(rkind);
             self.set_slot(depth + 2, kb);
-            let enc = layout::ResumeWord {
-                pc: landing,
-                mode: layout::ResumeMode::Continue,
-            }
-            .encode() as u32;
-            self.set_resume_word(enc);
-            let first = self.resume_route(ResumeWord {
+            let w = ResumeWord {
                 pc: landing,
                 mode: ResumeMode::Continue,
-            });
+            };
+            let number = self.i32c(self.resume_number(w));
+            self.set_resume_slot(number);
+            let first = self.resume_route(w);
             self.br(Self::goto(first));
             targets[k as usize] = Self::goto(pre);
         }
@@ -1766,22 +1828,17 @@ impl<'a> Gen<'a> {
             IsConstructing => self.push_const(d, (TAG_MAGIC << 32) | MAGIC_IS_CONSTRUCTING),
             Void => self.push_const(d - 1, UNDEF),
             String => {
+                // This has to be the atom, not a copy: the engine looks a
+                // self-hosted method up by the atom that the method passes to it
+                // (`Call*MethodIfWrapped`).
                 let a = self.atom(p.next_uint32().unwrap())?;
-                if self.self_hosted {
-                    // The engine looks a self-hosted method up by the atom that
-                    // the method passes to it (`Call*MethodIfWrapped`).
-                    let slot = self.i32c(h.atom_table_slot);
-                    let table = self.load_i32(slot, 0);
-                    let atom = self.load_i32(table, 4 * a);
-                    let payload = self.unop(Operator::I64ExtendI32U, atom, Type::I64);
-                    let tag = self.i64c(TAG_STRING << 32);
-                    let r = self.binop(Operator::I64Or, payload, tag, Type::I64);
-                    self.set_slot(d, r);
-                } else {
-                    let av = self.i32c(a);
-                    let r = self.rt_value(h.string, &[av]);
-                    self.set_slot(d, r);
-                }
+                let slot = self.i32c(h.atom_table_slot);
+                let table = self.load_i32(slot, 0);
+                let atom = self.load_i32(table, 4 * a);
+                let payload = self.unop(Operator::I64ExtendI32U, atom, Type::I64);
+                let tag = self.i64c(TAG_STRING << 32);
+                let r = self.binop(Operator::I64Or, payload, tag, Type::I64);
+                self.set_slot(d, r);
             }
             GetIntrinsic => {
                 let a = self.atom(p.next_uint32().unwrap())?;
@@ -3275,18 +3332,6 @@ impl<'a> Gen<'a> {
     /// Box an f64 as the engine's `NumberValue` does: an int32 when it is
     /// one exactly (not -0), else a double, with NaN canonicalized (a
     /// non-canonical NaN could alias a boxed tag).
-    /// Rewrite the Value at `base + off` as `box_number` boxes it.
-    fn canon_slot(&mut self, base: Value, off: u32) {
-        let v = self.load_i64(base, off);
-        let tag = self.tag_of(v);
-        let k = self.i32c(TAG_CLEAR);
-        let is_dbl = self.binop(Operator::I32LtU, tag, k, Type::I32);
-        let f = self.unop(Operator::F64ReinterpretI64, v, Type::F64);
-        let b = self.box_number(f);
-        let nv = self.select(Type::I64, b, v, is_dbl);
-        self.store_i64(base, off, nv);
-    }
-
     fn box_number(&mut self, x: Value) -> Value {
         let i = self.unop(Operator::I32TruncSatF64S, x, Type::I32);
         let back = self.unop(Operator::F64ConvertI32S, i, Type::F64);
@@ -3426,9 +3471,10 @@ impl<'a> Gen<'a> {
     /// `==`/`===` decided inline: both values have the same tag, and it is
     /// int32, boolean, undefined, null or object. With one tag, loose and
     /// strict equality agree, and are identity of the raw bits (payloads
-    /// of undefined and null are not compared). Doubles (NaN, -0),
-    /// strings and BigInts are left to the helper. Returns (whether
-    /// inline, equal if so).
+    /// of undefined and null are not compared). Values with other tags are
+    /// equal inline if their bits are identical, except for doubles (NaN).
+    /// Everything else is left to the helper. Returns (whether inline, equal
+    /// if so).
     fn equality_inline(&mut self, a: Value, b: Value) -> (Value, Value) {
         let ta = self.tag_of(a);
         let tb = self.tag_of(b);
@@ -3442,6 +3488,9 @@ impl<'a> Gen<'a> {
         let kind_ok = self.binop(Operator::I32Or, prim, obj, Type::I32);
         let inline = self.binop(Operator::I32And, same, kind_ok, Type::I32);
         let bits_eq = self.binop(Operator::I64Eq, a, b, Type::I32);
+        let not_double = self.binop(Operator::I32GeU, ta, base, Type::I32);
+        let identical = self.binop(Operator::I32And, bits_eq, not_double, Type::I32);
+        let inline = self.binop(Operator::I32Or, inline, identical, Type::I32);
         let two = self.i32c(2);
         let unit = self.binop(Operator::I32GeU, rel, two, Type::I32);
         let unit = self.binop(Operator::I32And, unit, prim, Type::I32);

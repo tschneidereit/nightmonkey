@@ -201,14 +201,8 @@ struct GnameFuse {
 struct NightNameTables {
   // Property-name atom table, indexed by `atomId`, built at startup from
   // the merge-embedded table (UTF-16); source for the pre-interned `ids`
-  // below and for diagnostic messages. `latin1`/`latin1Ok` are pre-deflated
-  // Latin1 copies (index-parallel with `atoms`, valid where `latin1Ok` is
-  // nonzero) so the paths that can avoid UTF-16 -- e.g. copying a string
-  // literal's bytes -- need not re-scan and deflate the char16 data on
-  // every use.
+  // below and for diagnostic messages.
   std::vector<std::u16string> atoms;
-  std::vector<std::string> latin1;
-  std::vector<uint8_t> latin1Ok;
   // Pre-interned `PropertyKey` per `atomId`: the hot property paths take the
   // key straight out of here instead of re-atomizing per call. A deque for
   // stable element addresses (PersistentRooted registers itself by address).
@@ -1566,8 +1560,6 @@ static void BuildBindingOfAtom() {
 static void BuildAtoms(uint32_t atom_ptr, uint32_t atom_len) {
   JSContext* cx = CurrentNightContext();
   RtNames(cx).atoms.clear();
-  RtNames(cx).latin1.clear();
-  RtNames(cx).latin1Ok.clear();
   if (atom_len < sizeof(uint32_t)) {
     return;
   }
@@ -1586,22 +1578,6 @@ static void BuildAtoms(uint32_t atom_ptr, uint32_t atom_len) {
     s.resize(clen);
     memcpy(s.data(), br.p, size_t(clen) * 2);  // LE u16 == char16_t on LE
     br.p += size_t(clen) * 2;
-    bool latin1 = true;
-    for (char16_t c : s) {
-      if (c > 0xFF) {
-        latin1 = false;
-        break;
-      }
-    }
-    std::string l;
-    if (latin1) {
-      l.reserve(s.size());
-      for (char16_t c : s) {
-        l.push_back(char(c));
-      }
-    }
-    RtNames(cx).latin1Ok.push_back(latin1 ? 1 : 0);
-    RtNames(cx).latin1.push_back(std::move(l));
     RtNames(cx).atoms.push_back(std::move(s));
   }
   // The private names (`serialize_atom_table`).
@@ -2000,10 +1976,8 @@ bool night_runtime_install_env(JSContext* cx,
       *LinMem<uint32_t>(RtState(cx).dynCodeFuseAddr) = RtState(cx).dynCodeSeen ? 1u : 0u;
       // Inline string-literal block right after the args metadata
       // (NightStrLitBase, shared with mod.rs strlit_slot): [emptyString @0]
-      // (permanent atom, armed here, never zeroed) + the thin/fat replay
-      // triples [hdr, flags, total] the slow night_runtime_string fills (zeroed
-      // on major GC
-      // -- the header word embeds zone/alloc-site pointers).
+      // (permanent atom, armed here, never zeroed) and the words listed in
+      // NightRegionShape.h.
       RtState(cx).strLitBase = js::night::NightStrLitBase(env.propicGenPtr);
       *LinMem<uint32_t>(RtState(cx).strLitBase) =
           static_cast<uint32_t>(reinterpret_cast<uintptr_t>(cx->emptyString()));
@@ -5638,31 +5612,6 @@ bool night_runtime_compare(JSContext* cx, uint32_t top, uint32_t kind,
   return true;
 }
 
-// String constant: materialize the atom-table name as a JS string.
-bool night_runtime_string(JSContext* cx, uint32_t top, uint32_t atomId) {
-  SetNightTop(cx, top);
-  if (atomId >= RtNames(cx).atoms.size()) {
-    MOZ_CRASH("night_runtime_string: atomId out of range");
-  }
-  // NB: return a fresh copy rather than the pre-interned atom -- fresh short
-  // literals are cheap nursery inline strings with better locality than a
-  // tenured-atom pointer chase in a GC/latency-bound loop.
-  JSString* str;
-  if (RtNames(cx).latin1Ok[atomId]) {
-    const std::string& l = RtNames(cx).latin1[atomId];
-    str = js::NewStringCopyN<js::CanGC>(
-        cx, reinterpret_cast<const JS::Latin1Char*>(l.data()), l.size());
-  } else {
-    const std::u16string& s = RtNames(cx).atoms[atomId];
-    str = JS_NewUCStringCopyN(cx, s.data(), s.size());
-  }
-  if (!str) {
-    return false;
-  }
-  WriteNightOut(top, JS::StringValue(str).asRawBits());
-  return true;
-}
-
 // Leaf char-equality for the inline string-compare arm's residual: both
 // operands proven LINEAR same-length strings by the wasm guards; EqualChars
 // handles Latin1/two-byte mixes. Pure -- no GC, no throw, no rooting.
@@ -6354,6 +6303,18 @@ int32_t night_runtime_gen_suspend(JSContext* cx, uint64_t gen, uint32_t k,
   js::night::NightGenSuspend(cx, gen, k, LinMem<JS::Value>(localsPtr), nlocals,
                              LinMem<JS::Value>(opsPtr), nops, env);
   return 1;
+}
+
+// Box each double among the `n` Values at `slots` again, as an int32 if it is
+// one exactly (not -0). Leaf.
+void night_runtime_box_numbers(uint32_t slots, uint32_t n) {
+  JS::Value* v = LinMem<JS::Value>(slots);
+  for (uint32_t i = 0; i < n; i++) {
+    if (v[i].isDouble()) {
+      double d = JS::CanonicalizeNaN(v[i].toDouble());
+      v[i] = JS::NumberValue(d);
+    }
+  }
 }
 
 // Resume restore: copy the generator's saved state back into the frame

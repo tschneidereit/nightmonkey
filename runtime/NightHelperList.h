@@ -35,7 +35,6 @@
   NIGHT_RUNTIME_HELPER(night_runtime_set_element)                 \
   NIGHT_RUNTIME_HELPER(night_runtime_binop)                       \
   NIGHT_RUNTIME_HELPER(night_runtime_compare)                     \
-  NIGHT_RUNTIME_HELPER(night_runtime_string)                      \
   NIGHT_RUNTIME_HELPER(night_runtime_get_intrinsic)               \
   NIGHT_RUNTIME_HELPER(night_runtime_get_intrinsic_cell)          \
   NIGHT_RUNTIME_HELPER(night_runtime_census)                      \
@@ -67,6 +66,7 @@
   NIGHT_RUNTIME_HELPER(night_runtime_check_class_heritage)        \
   NIGHT_RUNTIME_HELPER(night_runtime_create_generator)            \
   NIGHT_RUNTIME_HELPER(night_runtime_gen_suspend)                 \
+  NIGHT_RUNTIME_HELPER(night_runtime_box_numbers)                 \
   NIGHT_RUNTIME_HELPER(night_runtime_gen_restore)                 \
   NIGHT_RUNTIME_HELPER(night_runtime_gen_check_resume)            \
   NIGHT_RUNTIME_HELPER(night_runtime_gen_closing)                 \

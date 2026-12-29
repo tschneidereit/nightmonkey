@@ -182,10 +182,6 @@ NIGHT_RUNTIME_EXPORT(night_runtime_compare)
 bool night_runtime_compare(JSContext* cx, uint32_t top, uint32_t kind,
                            uint64_t a, uint64_t b);
 
-// String constant from atom id; ToNumeric coercion.
-NIGHT_RUNTIME_EXPORT(night_runtime_string)
-bool night_runtime_string(JSContext* cx, uint32_t top, uint32_t atomId);
-
 // Self-hosted intrinsic value by atom-table name (JSOp::GetIntrinsic); may
 // lazily clone the intrinsic from the self-hosting zone (GC/throw).
 NIGHT_RUNTIME_EXPORT(night_runtime_get_intrinsic)
@@ -200,6 +196,8 @@ int32_t night_runtime_census(uint32_t kind, uint32_t id);
 // Leaf char-equality of two LINEAR same-length strings (inline compare arm).
 NIGHT_RUNTIME_EXPORT(night_runtime_str_chars_eq)
 int32_t night_runtime_str_chars_eq(uint32_t a, uint32_t b);
+
+// ToNumeric coercion.
 NIGHT_RUNTIME_EXPORT(night_runtime_tonumeric)
 bool night_runtime_tonumeric(JSContext* cx, uint32_t top, uint64_t a);
 
@@ -586,6 +584,8 @@ int32_t night_runtime_gen_suspend(JSContext* cx, uint64_t gen, uint32_t k,
 
 // Generator resume restore: copy saved state back into the frame; mark
 // running. Returns the restored operand count. Leaf.
+NIGHT_RUNTIME_EXPORT(night_runtime_box_numbers)
+void night_runtime_box_numbers(uint32_t slots, uint32_t n);
 NIGHT_RUNTIME_EXPORT(night_runtime_gen_restore)
 int32_t night_runtime_gen_restore(JSContext* cx, uint64_t gen,
                                   uint32_t localsPtr, uint32_t nlocals,

@@ -89,7 +89,7 @@ the tiers agree on it by construction.
 | next | arguments object | `has_args_obj`: an `Arguments` op or a mapped arguments object |
 | next | new.target | `has_new_target` |
 | `vp+R` | rval | always |
-| `vp+R+8` | resume word, an int32 Value (§4) | always |
+| `vp+R+8` | resume number, an int32 Value (§4) | always |
 | `vp+R+16` | onramp backoff, an int32 Value (§7) | always |
 | `vp+O+8k` | operand stack `k < depth(pc)`, `O = R + 24` | always |
 
@@ -276,7 +276,7 @@ A generator resume lands through the same dispatch as a MIR exit (§4).
   descriptor (resume index, resume kind, generator, sent value) over the
   locals. The body reads all of it, initializes the fixed slots,
   restores with `gen_restore`, writes `[value, generator, kind]` at the
-  landing's depth, sets the resume word and routes to the landing.
+  landing's depth, sets the resume slot and routes to the landing.
 - A MIR exit of a resumed activation still has the magic `this` in its
   frame. It comes with `ARGC_RESUME_BIT`, which takes precedence.
 
@@ -308,42 +308,51 @@ irreducible. Instead, **resume dispatch goes through the loop headers.**
 - A loop header `H` whose loop contains a resume target gets a dispatch
   block `H_d`, which becomes the loop's header. The loop's entry and
   every back edge go to `H_d`.
-- `H_d` loads the frame's resume word and compares it with the targets
-  inside its loop:
-  - no match runs `H`'s own code;
-  - a target directly in `H`'s loop body goes to that target's landing;
-  - a target inside a child loop `H'` goes to `H'_d`.
-- A landing block clears the resume word to `u32::MAX` ("not resuming",
-  which no encoded word equals) before it enters the target, so later
-  iterations find no match. A fresh frame holds 0, which names pc 0 and
-  hence no target inside a loop.
-- The resume entry does the same at the top level: it goes to the
-  target's landing, or to the outermost enclosing loop's `H_d`.
+- The frame's resume slot holds the number of the target
+  (`ResumeNumbers`), or 0 if no resume is on its way.
+- `H_d` loads the slot. 0 runs `H`'s own code. Otherwise `H_d` clears the
+  slot and branches on the number:
+  - a target directly in `H`'s loop body is entered;
+  - for a target inside a child loop `H'`, a hop block sets the slot again
+    and goes to `H'_d`;
+  - any other number runs `H`'s own code.
+- The resume entry branches on the number at the top level: to the target,
+  or to the outermost enclosing loop's `H_d`. It doesn't clear the slot. If
+  the target is outside of every loop with a dispatch, no `H_d` has its
+  number, and the first `H_d` that is reached clears it.
 
 Every added edge runs from a loop header to a block its loop already
 contains, so the header still dominates its loop and every retreating
 edge still targets a header. **The CFG is reducible by construction**,
 and the target being in memory means back edges carry no arguments. The
-cost is one load and the target compares per iteration of a loop that
-contains targets. `build_body` checks the property
+cost is one load and one test per iteration of a loop that contains
+targets. `build_body` checks the property
 (`verify_reducible`); a violation declines that one script with a `BUG:`
 reason.
 
 - **The resume set is static input.** It holds the generator landings
   and the resume words of the MIR body's exits and throws: MIR is built
-  first, and the baseline compile is given its exit set (`resumes`). A
-  script that MIR callers may inline (`inline_eligible`) accepts a
-  resume at every reachable op, in both modes, because an exit inside an
-  inlined copy finishes the call in this body (MIR.md §5.5).
+  first, and the baseline compile is given its exit set (`resumes`). An
+  exit inside a copy of the script inlined into a caller finishes the call
+  in this body too (MIR.md §5.5), so the set also holds the resume words of
+  these exits. A throw inside the copy goes to the call site instead.
+  `translate_all` collects the words as it builds the MIR of the scripts, in
+  chunks. If a later chunk needs a resume that a finished body doesn't
+  accept, that body is built again after the last chunk. If the set is empty,
+  nothing enters the body, and it only traps. This doesn't apply to
+  generators, whose resumes can go to it too.
 - **The resume signal** fits within the sig2 ABI:
   - `argc` carries `ARGC_RESUME_BIT` (`0x4000_0000`), and the body skips
     its prologue;
-  - the frame's resume word holds the pc and a mode (`ResumeWord`):
-    `Continue` lands on the pc's block, `Throw` on the pc's exception
-    landing, with the exception pending;
+  - the frame's resume slot holds the number of a pc and a mode
+    (`ResumeWord`): `Continue` lands on the pc's block, `Throw` on the pc's
+    exception landing, with the exception pending. Numbers are dense, so
+    that a dispatch can be a `br_table`. They are given out in the order in
+    which the words are collected and never change, so that callers
+    translated before a body is built again have the right ones;
   - a generator resume has its own signal (§3.5).
 
-  A resume word outside the set is a compiler bug and traps.
+  A number outside the set is a compiler bug and traps.
 - **Canonical numbers.** MIR may leave an integral double in a frame
   slot as a double. The resume entry boxes the formals, locals and rval
   as baseline would, since it passes them on to callees whose MIR entries
@@ -416,7 +425,7 @@ the eval ops, `DynamicImport`, `ImportMeta`, `GetImport`,
   however many roots it has.
 - **Exit.** A MIR exit completes the baseline frame: `this`, args,
   locals, rval and operand stack, boxed, as far as they are live and not
-  already there, and the resume word. Then it does one of two things:
+  already there, and the resume number. Then it does one of two things:
   - if MIR was entered at function entry, it calls the baseline body
     with `ARGC_RESUME_BIT` and returns its result;
   - if MIR was entered by an onramp, it returns `ERR_DEOPT` to that
@@ -424,7 +433,8 @@ the eval ops, `DynamicImport`, `ImportMeta`, `GetImport`,
 
   So a JS frame never uses more than three native frames (MIR, the
   baseline it exited to, the MIR that baseline onramped into).
-  `exit.throw` is the same, with resume mode `Throw`. An exit from an
+  `exit.throw` is the same, with resume mode `Throw`, unless it only has to
+  return the error (MIR.md §5.3). An exit from an
   inlined callee (`exit.inline`) finishes the callee through its own
   table entry, with `ARGC_RESUME_BIT`, which the callee's MIR body
   forwards to its baseline body.
@@ -432,14 +442,14 @@ the eval ops, `DynamicImport`, `ImportMeta`, `GetImport`,
   dispatch, baseline may call the MIR body.
   - The call uses the ordinary sig2 signature with baseline's own `sp`,
     so both tiers share one frame. `argc` carries `ARGC_ONRAMP_BIT`
-    (`0x2000_0000`), and the resume word names the header. The MIR
-    body's entry tests the bit and dispatches on the word to the root,
+    (`0x2000_0000`), and the resume slot holds the header's pc. The MIR
+    body's entry tests the bit and dispatches on the pc to the root,
     which guards the frame up to the loop's types and enters the loop's
     preheader.
   - A normal return is baseline's own return; an error is an error
     return.
   - On `ERR_DEOPT` the MIR exit has rewritten the frame and the resume
-    word, and baseline routes by that word, among the words that root
+    slot, and baseline routes by that number, among the words that root
     reaches. Those are pcs inside the loops around the header or after
     it. For each, it jumps to the dispatch block of the innermost
     surrounding loop that contains the word's pc (a back edge to that

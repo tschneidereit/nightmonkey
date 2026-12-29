@@ -641,12 +641,14 @@ exit pc, this, [args…], [locals…], rval, [stack…]
 - **Resume rule:** an exit to an op's own pc is allowed only if no
   observable part of the op has happened. Otherwise it targets the next
   pc, with the op's result on the stack.
-- **One exit hub per frame shape**, where the shape is each operand's
-  representation, dead ones omitted. An exit branches to its hub with
-  the resume word and raw operands; the hub boxes them once. Exit code
-  grows with distinct shapes, not with exits.
-- **The hub** writes every live operand, new.target, the resume word
-  (pc, and mode continue or throw) and the onramp backoff. If the
+- **An exit writes the frame**: every live operand, boxed, unless its slot
+  holds it already. The lowering tracks the contents of the slots
+  (`framed`): `this`, the formals and undefined locals from the function's
+  entry on, the whole frame from an onramp or a generator's resume on, and
+  the values of `frame.store`s. Untouched formals and locals are therefore
+  not written.
+- **One exit hub per function.** An exit passes it the resume number
+  (BASELINE.md §4), which the hub writes with the onramp backoff. If the
   activation entered MIR at the function entry, it calls the baseline
   body with `ARGC_RESUME_BIT` and returns its result. If it entered by an
   onramp, it returns `ERR_DEOPT` to its baseline caller, which resumes
@@ -656,8 +658,8 @@ exit pc, this, [args…], [locals…], rval, [stack…]
   never reads those while it runs: an onramp reads them before anything
   is spilled, and an exit writes every one below its depth.
 - **Liveness pruning.** Backward liveness over the bytecode decides
-  which of `this`, formals, locals and rval are dead; a dead slot has no
-  block param. Consequently a dead local does not keep its object alive
+  which of `this`, formals, locals and rval are dead. A dead slot is not
+  written. Consequently a dead local does not keep its object alive
   in MIR (`tests/jit-test-excludes-mir.txt` lists the tests that depend
   on it).
 - Exits need no parent-frame chain (§5.5) and no virtual-object recipes:
@@ -686,7 +688,7 @@ exit pc, this, [args…], [locals…], rval, [stack…]
   `--mir-inner-onramp-bytes` bytecode bytes (default 400) and the
   function has no inlined callees and no elided `arguments` object.
 - **Lowering.** Baseline calls the MIR body with its own `sp` and
-  `ARGC_ONRAMP_BIT`, the header named in the resume word. The MIR entry
+  `ARGC_ONRAMP_BIT`, the header's pc in the resume slot. The MIR entry
   dispatches to `O`, which loads its params from the frame.
 - **Progress:** a failure in `O`, or in a guard hoisted to `P`, exits at
   the header with the backoff set, and baseline runs iterations before it
@@ -732,9 +734,11 @@ binding is not kept alive), saves it into the generator as baseline's
   it. The block needs no params. It first makes the objects that
   baseline's frame has and this one doesn't: the arguments object, and
   literals that `sroa` or `pea` left out.
-- It lowers like `exit`, with the resume word in mode throw. Baseline
-  runs its own landing for the pc: iterator closes, env unwinding, then
-  the handler or the error return.
+- If no handler or iterator close covers the pc and the script is not a
+  generator (`throw_returns`), `exit.throw` returns the error to the caller.
+- Otherwise it lowers like `exit`, with the resume word in mode throw.
+  Baseline runs its own landing for the pc: iterator closes, env unwinding,
+  then the handler or the error return.
 
 Try/catch is thus supported, and MIR has no exceptional control flow.
 Catch code runs in baseline.
@@ -763,18 +767,20 @@ number of copies can be exponential in the number of loops.
   fixed offset above the caller's. It is not kept current while MIR
   runs; it holds only what the GC needs, and exits write it whole.
 - **An exit inside `K` finishes `K` in baseline** (`exit.inline`). The
-  frame's hub writes the frame and resume word and calls `K`'s own entry
+  exit writes what the frame doesn't hold yet, and the frame's hub writes
+  the resume number and calls `K`'s own entry
   with `ARGC_RESUME_BIT`, which a MIR main body forwards to its baseline
   body. The caller then continues in MIR, as after a call: `ok_clean`
-  where the epoch did not move, else `ok_dirty`, or `err`. No caller
+  where the epoch did not move, else `ok_dirty`, or `err`. Exits with the
+  same continuation share the code after the call. No caller
   state is lost, and no multi-frame deopt is needed.
 - **Eligibility is a property of the script alone** (`inline_eligible`):
   at most `INLINE_MAX_BYTECODE` bytes, no generator or async body, no
   mapped formals, no handler or close, and no separate environment. A
   class's field initializer may have one,
   for a closure that uses `this`: it makes the environment as its first op
-  (`call.env`). So no compile of `K` needs to know who
-  inlines it, and its baseline body accepts a resume at every op. The
+  (`call.env`). `K`'s baseline body accepts resumes at the pcs of the
+  exits in its inlined copies (BASELINE.md §4). The
   constructor of a class without a heritage clause is only inlined at a
   `new`. A call of it throws, so a call never goes directly to its body
   (`Module::class_ctors`).
@@ -867,8 +873,8 @@ number of copies can be exponential in the number of loops.
   value to undefined (`materialize`); live values are rooted in home
   slots anyway. `unmat` tracks which frames are still unset along each
   path (a union at merges). A loop that may GC has them set on its entry
-  edges. An exit sets only its ancestors' frames, since the hub writes
-  its own. Covered by `tests/jit-test/night/mir-inline-lazy-frame.js`.
+  edges. An exit sets its ancestors' frames like that, and writes its own
+  whole. Covered by `tests/jit-test/night/mir-inline-lazy-frame.js`.
 - **Site words** (`SiteWord`). Each GC point (`root`) stores the site word
   of the current frame and, in an inlined callee, of each frame it is
   inlined into. `inline.enter` doesn't store them, so a callee without a

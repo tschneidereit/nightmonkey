@@ -8,7 +8,10 @@
 //! compiler (`nightmonkey`).
 
 use crate::facts::{Claim, LikelyFacts};
-use crate::ids::{JsString, LayoutKey, NameId, Names, ScriptId, Site, StampKey};
+use crate::ids::{JsString, LayoutKey, NameId, Names, Pc, ScriptId, Site, StampKey};
+use std::collections::BTreeMap;
+
+use baseline::layout::{ResumeNumbers, ResumeWord};
 use waffle::{ExportKind, Func, FuncDecl, Module, Operator, SignatureData, Table, Type, ValueDef};
 
 use crate::options::Options;
@@ -925,7 +928,6 @@ pub fn resolve_helpers(
         set_element: resolve(m, "night_runtime_set_element")?,
         binop: resolve(m, "night_runtime_binop")?,
         compare: resolve(m, "night_runtime_compare")?,
-        string: resolve(m, "night_runtime_string")?,
         get_intrinsic: resolve(m, "night_runtime_get_intrinsic")?,
         get_intrinsic_cell: resolve(m, "night_runtime_get_intrinsic_cell")?,
         str_chars_eq: resolve(m, "night_runtime_str_chars_eq")?,
@@ -956,6 +958,7 @@ pub fn resolve_helpers(
         check_class_heritage: resolve(m, "night_runtime_check_class_heritage")?,
         create_generator: resolve(m, "night_runtime_create_generator")?,
         gen_suspend: resolve(m, "night_runtime_gen_suspend")?,
+        box_numbers: resolve(m, "night_runtime_box_numbers")?,
         gen_restore: resolve(m, "night_runtime_gen_restore")?,
         gen_check_resume: resolve(m, "night_runtime_gen_check_resume")?,
         gen_closing: resolve(m, "night_runtime_gen_closing")?,
@@ -1863,6 +1866,24 @@ pub fn layout_env(
 
 /// An extra body ([`translate::ExtraBody`]) between its translation and its
 /// placement after the adapters. `body` is set at the end of its chunk.
+/// Where a script's baseline body is while its callers are translated.
+enum BaselineBody {
+    /// The script's only body.
+    Main(Func),
+    /// The extra body next to a MIR body: an index into the pending extras.
+    Extra(usize),
+}
+
+/// A baseline body that callers' inlined copies of the script may resume,
+/// with what it was built with (`baseline::build_body`).
+struct InlineTarget {
+    id: SourceObjectId,
+    body: BaselineBody,
+    /// How many resumes it accepts.
+    resumes: usize,
+    onramps: Vec<(Pc, Vec<ResumeWord>)>,
+}
+
 struct PendingExtra {
     sig: waffle::Signature,
     body: Option<encode::EncodedBody>,
@@ -1911,6 +1932,7 @@ fn translate_for_pipeline(
     script: &crate::bytecode::Script,
     is_global: bool,
     mir_pre: Option<mir::Prebuilt>,
+    resumes: &BTreeMap<ScriptId, ResumeNumbers>,
 ) -> Result<(translate::Outcome, tier::TierStatus), String> {
     use crate::options::Pipeline;
     use tier::{Decline, Tier, TierStatus};
@@ -1924,19 +1946,21 @@ fn translate_for_pipeline(
             script,
             is_global,
             mir_pre.expect("a MIR script is prebuilt"),
+            resumes,
         )? {
             Ok(outcome) => (Tier::Mir, outcome),
             Err(reason) => {
                 declines.push(Decline::new(Tier::Mir, reason));
+                let resumes = resumes.get(&sid).map_or(&[][..], |r| r.words());
                 (
                     Tier::Baseline,
-                    baseline::translate_script(ctx, m, atoms, sid, script, is_global)?,
+                    baseline::translate_script(ctx, m, atoms, sid, script, is_global, resumes)?,
                 )
             }
         },
         Pipeline::Baseline => (
             Tier::Baseline,
-            baseline::translate_script(ctx, m, atoms, sid, script, is_global)?,
+            baseline::translate_script(ctx, m, atoms, sid, script, is_global, &[])?,
         ),
     };
     let tier = match &outcome {
@@ -2086,6 +2110,10 @@ pub fn translate_all(
     let mir_names = (opts.pipeline == crate::options::Pipeline::Mir).then(|| atoms.names.clone());
     const MIR_CHUNK: usize = 256;
     let mut viz_records: Vec<String> = vec![];
+    // The resumes that each script's baseline body gets from its MIR body and
+    // from the exits of its inlined copies, in the chunks so far.
+    let mut resumes: BTreeMap<ScriptId, ResumeNumbers> = BTreeMap::new();
+    let mut inline_targets: Vec<InlineTarget> = vec![];
     for chunk in work.chunks(MIR_CHUNK) {
         let mut prebuilt: Vec<Option<mir::Prebuilt>> = match &mir_names {
             Some(names) => chunk
@@ -2097,6 +2125,14 @@ pub fn translate_all(
                 .collect(),
             None => chunk.iter().map(|_| None).collect(),
         };
+        for (id, pre) in chunk.iter().zip(&prebuilt) {
+            for &w in pre.iter().flat_map(|p| &p.resumes) {
+                resumes.entry(ScriptId::new(id.id())).or_default().add(w);
+            }
+        }
+        for &(sid, w) in prebuilt.iter().flatten().flat_map(|p| &p.inline_resumes) {
+            resumes.entry(sid).or_default().add(w);
+        }
         // The chunk's bodies, with the values to patch, and those of its
         // scripts' extra bodies. Encoded in parallel once it is translated.
         let mut bodies: Vec<(Func, waffle::FunctionBody, Vec<waffle::Value>)> = vec![];
@@ -2106,7 +2142,7 @@ pub fn translate_all(
             let script = script_of(id);
             let sid = ScriptId::new(id.id());
             let (outcome, status) =
-                translate_for_pipeline(&tx_ctx, m, &mut atoms, sid, script, id == root_id, pre)?;
+                translate_for_pipeline(&tx_ctx, m, &mut atoms, sid, script, id == root_id, pre, &resumes)?;
             if let Some(n) = fn_names.get(&id.id()) {
                 if opts.diagnostics.tiers {
                     crate::diag_line!("night: script sid#{sid} {n}");
@@ -2222,6 +2258,14 @@ pub fn translate_all(
                     for v in cnp {
                         ctor_nslots_patch_sites.push((f, v, 0));
                     }
+                    if mir::inline_eligible(&tx_ctx, sid, script) {
+                        let (body, onramps) = match extra_bodies.first() {
+                            Some(x) => (BaselineBody::Extra(pending_extras.len()), x.onramps.clone()),
+                            None => (BaselineBody::Main(f), vec![]),
+                        };
+                        let resumes = resumes.get(&sid).map_or(0, |r| r.words().len());
+                        inline_targets.push(InlineTarget { id, body, resumes, onramps });
+                    }
                     if !extra_bodies.is_empty() {
                         let pending = extra_bodies
                             .into_iter()
@@ -2258,6 +2302,58 @@ pub fn translate_all(
             extras.into_par_iter().map(|(body, patched)| encode::encode(body, &patched)).collect();
         for (x, body) in pending_extras[first_pending..].iter_mut().flat_map(|p| &mut p.2).zip(done?) {
             x.body = Some(body);
+        }
+    }
+    // A caller in a later chunk may exit from an inlined copy at a pc that
+    // the script's baseline body doesn't resume at. Build such a body again.
+    let mut rebuilt = vec![];
+    for t in inline_targets {
+        let sid = ScriptId::new(t.id.id());
+        let resumes = resumes.get(&sid).map_or(&[][..], |r| r.words());
+        if resumes.len() == t.resumes {
+            continue;
+        }
+        if opts.diagnostics.stats {
+            crate::diag_line!("night: baseline body sid#{sid} built again for resumes {:?}", &resumes[t.resumes..]);
+        }
+        let script = script_of(t.id);
+        let built =
+            baseline::build_body(&tx_ctx, m, &mut atoms, sid, script, t.id == root_id, resumes, &t.onramps)?
+                .map_err(|e| format!("BUG: sid#{sid}'s baseline body declined with more resumes ({e})"))?;
+        rebuilt.push((t.body, built));
+    }
+    let rebuilt: Result<Vec<_>, String> = rebuilt
+        .into_par_iter()
+        .map(|(place, b)| {
+            let mut patched = b.body_off_patches.clone();
+            patched.extend(&b.main_calls);
+            patched.extend(b.prop_ic_patches.iter().map(|&(v, _)| v));
+            let extra = PendingExtra {
+                sig: b.sig,
+                body: Some(encode::encode(b.body, &patched)?),
+                body_off_patches: b.body_off_patches,
+                main_call_patches: b.main_calls,
+                prop_ic_patches: b.prop_ic_patches,
+            };
+            Ok((place, extra))
+        })
+        .collect();
+    let mut replaced: HashMap<Func, PendingExtra> = HashMap::default();
+    for (place, x) in rebuilt? {
+        match place {
+            BaselineBody::Extra(i) => pending_extras[i].2 = vec![x],
+            BaselineBody::Main(f) => {
+                replaced.insert(f, x);
+            }
+        }
+    }
+    if !replaced.is_empty() {
+        body_off_patch_sites.retain(|(f, _)| !replaced.contains_key(f));
+        prop_ic_patches.retain(|(f, ..)| !replaced.contains_key(f));
+        for (f, x) in replaced {
+            encoded.insert(f, x.body.unwrap());
+            body_off_patch_sites.extend(x.body_off_patches.into_iter().map(|v| (f, v)));
+            prop_ic_patches.extend(x.prop_ic_patches.into_iter().map(|(v, off)| (f, v, off)));
         }
     }
     if let Some(path) = &opts.diagnostics.viz {
