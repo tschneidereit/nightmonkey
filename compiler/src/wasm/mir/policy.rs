@@ -35,11 +35,16 @@ pub const NEVER_RAN: &str = "never ran, by the profile";
 pub enum Heat {
     /// It ran often, by the profile.
     Often,
-    /// It has a loop or is called from one.
+    /// It has a loop, is called from one, or is a function that the program made with
+    /// the Function constructor. Template engines, validators and the like do that so
+    /// that a function they call often is fast.
     Loop,
     /// A script that is called from a loop calls it, maybe through others.
     Reachable,
     Unknown,
+    /// It has callers, but none that a loop reaches, as far as is known: at least
+    /// one is reachable from a script without a known caller.
+    Called,
     /// It has callers, but none that a loop reaches.
     Cold,
 }
@@ -75,8 +80,16 @@ pub fn estimate(insts: usize) -> usize {
 }
 
 impl Heats {
-    pub fn new<'a>(scripts: impl Iterator<Item = (ScriptId, &'a Script)>, facts: &LikelyFacts) -> Heats {
-        let loops: HashMap<ScriptId, _> = scripts.map(|(sid, s)| (sid, scan_loop_intervals(s))).collect();
+    pub fn new<'a>(scripts: impl Iterator<Item = (ScriptId, &'a Script)>, facts: &LikelyFacts, root: ScriptId) -> Heats {
+        let mut generated = vec![];
+        let loops: HashMap<ScriptId, _> = scripts
+            .map(|(sid, s)| {
+                if s.pos.as_ref().is_some_and(|pos| pos.generated) {
+                    generated.push(sid);
+                }
+                (sid, scan_loop_intervals(s))
+            })
+            .collect();
         let mut callees: HashMap<ScriptId, Vec<ScriptId>> = HashMap::default();
         let mut called: HashSet<ScriptId> = HashSet::default();
         let mut hot: HashSet<ScriptId> = HashSet::default();
@@ -91,19 +104,32 @@ impl Heats {
                 }
             }
         }
-        let mut heats: HashMap<ScriptId, Heat> = called.into_iter().map(|sid| (sid, Heat::Cold)).collect();
-        let mut work: Vec<ScriptId> = hot.iter().copied().collect();
-        let mut reached = hot.clone();
-        while let Some(sid) = work.pop() {
-            for &callee in callees.get(&sid).into_iter().flatten() {
-                if reached.insert(callee) {
-                    work.push(callee);
+        // The scripts and all that they call, maybe through others.
+        let reach = |from: HashSet<ScriptId>| {
+            let mut work: Vec<ScriptId> = from.iter().copied().collect();
+            let mut reached = from;
+            while let Some(sid) = work.pop() {
+                for &callee in callees.get(&sid).into_iter().flatten() {
+                    if reached.insert(callee) {
+                        work.push(callee);
+                    }
                 }
             }
-        }
+            reached
+        };
+        // The top level runs once.
+        let unknown = reach(loops.keys().copied().filter(|sid| *sid != root && !called.contains(sid)).collect());
+        let reached = reach(hot.clone());
+        let mut heats: HashMap<ScriptId, Heat> = called
+            .into_iter()
+            .map(|sid| (sid, if unknown.contains(&sid) { Heat::Called } else { Heat::Cold }))
+            .collect();
         heats.extend(reached.into_iter().map(|sid| (sid, Heat::Reachable)));
         heats.extend(hot.into_iter().map(|sid| (sid, Heat::Loop)));
         heats.extend(loops.iter().filter(|(_, l)| !l.is_empty()).map(|(&sid, _)| (sid, Heat::Loop)));
+        for sid in generated {
+            heats.entry(sid).or_insert(Heat::Loop);
+        }
         Heats(heats)
     }
 
@@ -128,12 +154,14 @@ impl Cutoff {
             Heat::Loop => self.0.saturating_mul(8),
             Heat::Reachable => self.0.saturating_mul(2),
             Heat::Unknown => self.0,
+            Heat::Called => self.0 / 2,
             Heat::Cold => self.0 / 4,
         }
     }
 
     pub fn allows_inlining(self, heat: Heat, full: usize) -> bool {
-        full <= self.limit(heat) / INLINING_DIVISOR
+        let limit = if heat == Heat::Called { self.limit(Heat::Cold) } else { self.limit(heat) };
+        full <= limit / INLINING_DIVISOR
     }
 
     pub fn allows(self, heat: Heat, size: usize) -> bool {
@@ -258,6 +286,8 @@ impl Tally {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::facts::CallResolution;
+    use crate::ids::{Pc, Site};
 
     fn sizes(full: usize, plain: usize, heat: Heat) -> Sizes {
         Sizes { heat, full, plain }
@@ -267,18 +297,53 @@ mod tests {
     fn verdicts() {
         let c = Cutoff(100 * INLINING_DIVISOR);
         let limit = c.0;
-        assert_eq!(c.verdict(&sizes(100, 10, Heat::Unknown)), Verdict::Full);
-        assert_eq!(c.verdict(&sizes(101, 10, Heat::Unknown)), Verdict::NoInlining);
-        assert_eq!(c.verdict(&sizes(130, 100, Heat::Unknown)), Verdict::Full);
-        assert_eq!(c.verdict(&sizes(131, 100, Heat::Unknown)), Verdict::NoInlining);
-        assert_eq!(c.verdict(&sizes(limit, limit, Heat::Unknown)), Verdict::Full);
-        assert_eq!(c.verdict(&sizes(limit + 1, limit, Heat::Unknown)), Verdict::NoInlining);
-        assert_eq!(c.verdict(&sizes(limit + 2, limit + 1, Heat::Unknown)), Verdict::Baseline);
-        assert_eq!(c.verdict(&sizes(limit + 2, limit + 1, Heat::Reachable)), Verdict::Full);
-        assert_eq!(c.verdict(&sizes(8 * limit, 8 * limit, Heat::Loop)), Verdict::Full);
-        assert_eq!(c.verdict(&sizes(limit / 4 + 1, limit / 4 + 1, Heat::Cold)), Verdict::Baseline);
-        assert_eq!(c.verdict(&sizes(1 << 40, 1, Heat::Often)), Verdict::Full);
+        let verdict = |full, plain, heat| c.verdict(&sizes(full, plain, heat));
+        assert_eq!(verdict(100, 10, Heat::Unknown), Verdict::Full);
+        assert_eq!(verdict(101, 10, Heat::Unknown), Verdict::NoInlining);
+        // Inlining that adds little to the size is kept.
+        assert_eq!(verdict(130, 100, Heat::Unknown), Verdict::Full);
+        assert_eq!(verdict(131, 100, Heat::Unknown), Verdict::NoInlining);
+        assert_eq!(verdict(limit + 1, limit, Heat::Unknown), Verdict::NoInlining);
+        assert_eq!(verdict(limit + 2, limit + 1, Heat::Unknown), Verdict::Baseline);
+        // The limit for each heat.
+        assert_eq!(verdict(limit + 2, limit + 1, Heat::Reachable), Verdict::Full);
+        assert_eq!(verdict(8 * limit, 8 * limit, Heat::Loop), Verdict::Full);
+        assert_eq!(verdict(limit / 4 + 1, limit / 4 + 1, Heat::Cold), Verdict::Baseline);
+        assert_eq!(verdict(limit / 2, limit / 2, Heat::Called), Verdict::Full);
+        assert_eq!(verdict(limit / 2 + 1, limit / 2 + 1, Heat::Called), Verdict::Baseline);
+        assert_eq!(verdict(100 / 4 + 1, 10, Heat::Called), Verdict::NoInlining);
+        assert_eq!(verdict(1 << 40, 1, Heat::Often), Verdict::Full);
         assert_eq!(Cutoff::NONE.verdict(&sizes(1 << 40, 1, Heat::Unknown)), Verdict::Full);
+    }
+
+    /// A script whose callers are all known to run once is cold. One that a script
+    /// without a known caller reaches may run often.
+    #[test]
+    fn heats_by_what_is_known_of_the_callers() {
+        let script = Script {
+            bytecode: vec![crate::opcodes::JSOp::RetRval as u8],
+            addr: 0,
+            gcthings: vec![],
+            resume_offsets: vec![],
+            try_notes: vec![],
+            scope_notes: vec![],
+            body_scope: None,
+            nargs: 0,
+            is_generator_or_async: false,
+            is_class_ctor: false,
+            strict: true,
+            has_mapped_args: false,
+            pos: None,
+        };
+        let sid = ScriptId::new;
+        // The top level (0) calls 1, and 2 has no known caller.
+        let mut facts = LikelyFacts::default();
+        for (from, to) in [(0, 1), (1, 3), (2, 4), (4, 5), (1, 5)] {
+            facts.call_sites.insert(Site::new(sid(from), Pc::new(to)), CallResolution::Scripted(vec![sid(to)]));
+        }
+        let heats = Heats::new((0..6).map(|i| (sid(i), &script)), &facts, sid(0));
+        let heat = [Heat::Unknown, Heat::Cold, Heat::Unknown, Heat::Cold, Heat::Called, Heat::Called];
+        assert_eq!([0, 1, 2, 3, 4, 5].map(|i| heats.get(sid(i))), heat);
     }
 
     /// The largest cutoff within the budget is taken, or `min` if that is larger.

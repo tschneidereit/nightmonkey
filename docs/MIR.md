@@ -966,8 +966,9 @@ anything observable; those that can throw have `err`.
 - **Split ops (T):** `getprop.data`, `setprop.data`, `getelem.data`,
   `setelem.data`, `prim.*`: the generic op where it runs no user code,
   failing where it would (`docs/MIR-MEMORY.md`). An element read whose value
-  the program tests (`layout::tested_elems`) goes on with `getelem.data` where
-  `load_elem` fails, so that a read past the end of an array doesn't exit.
+  the program tests, or changes by `|=` (`layout::tested_elems`), goes on with
+  `getelem.data` where `load_elem` fails, so that a read past the end of an array
+  doesn't exit.
 - **Objects:** `load_field`/`store_field` (T), `load_slot`/`store_slot`,
   `init_field` (T), `publish_layout`, `ctor.stamp`, `ctor.publish`,
   `restamp`, `stamp.fresh`, `create_this`, `new_this`, `new_this.init`,
@@ -1345,16 +1346,21 @@ how often the script runs (`Heat`), relative to the cutoff:
 | script | limit |
 |---|---|
 | ran often, by the profile (PROFILE.md §1) | none |
-| has a loop, or is called from one | 8 |
+| has a loop, is called from one, or was made by the Function constructor before the snapshot, without a known caller | 8 |
 | reachable from such a call | 2 |
 | no known caller | 1 |
+| has callers, but none reachable from a loop, as far as is known | 1/2 |
 | has callers, but none reachable from a loop | 1/4 |
 
-A script over 1/16 of its limit is built again without inlining. It keeps its
-inlined calls if they add at most 30% to its size and it is within the limit.
-If it is over the limit even without them, it gets a baseline body only. That
-can make a script that runs often many times slower, since baseline leaves many
-operations to the runtime.
+The last two rows differ in whether a script without a known caller, other than the
+top level, reaches the script by calls. It can be an exported function, or one in a
+table, which may run often.
+
+A script over 1/16 of its limit, or of the last row's for the last two, is built
+again without inlining. It keeps its inlined calls if they add at most 30% to its
+size and it is within the limit. If it is over the limit even without them, it
+gets a baseline body only. That can make a script that runs often many times
+slower, since baseline leaves many operations to the runtime.
 
 A program whose MIR bodies take at most `--small-mir-bytes` has no cutoff. If its
 bytecode suggests that they may take more, the bodies of all scripts are built

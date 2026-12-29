@@ -318,7 +318,7 @@ pub struct Digest {
     pub script_gcthing_kinds: FxHashMap<u32, Vec<u8>>,
     pub scope_bindings: FxHashMap<u32, Vec<DigestBinding>>,
     /// Per script, its source position, where the engine recorded one
-    /// (diagnostics only: the visualizer).
+    /// (for the visualizer), and whether the Function constructor made it.
     pub script_pos: FxHashMap<u32, night_compiler::bytecode::ScriptPos>,
 }
 
@@ -381,6 +381,7 @@ impl Digest {
                 let column = u32_at(&mut pos)?;
                 let source_start = u32_at(&mut pos)?;
                 let source_end = u32_at(&mut pos)?;
+                let generated = u32_at(&mut pos)? != 0;
                 let k = u32_at(&mut pos)?;
                 let mut lines = Vec::with_capacity(k as usize);
                 for _ in 0..k {
@@ -397,6 +398,7 @@ impl Digest {
                         source_start,
                         source_end,
                         lines,
+                        generated,
                     },
                 );
             }

@@ -86,6 +86,9 @@ function retained() {
   collect();
   return finalizeCount() - c0;
 }
+// Not the first call: an exit in it, which `--mir-stress` can cause, may keep the
+// dead local (docs/MIR.md §4.4).
+released();
 for (var n = 0; n < 40; n++) {
   assertEq(released(), 1);
   assertEq(retained(), 0);

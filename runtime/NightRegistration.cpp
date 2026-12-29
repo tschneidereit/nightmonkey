@@ -218,6 +218,9 @@ static bool BuildDigest(
     AppendU32(out, startCol.oneOriginValue());
     AppendU32(out, script->sourceStart());
     AppendU32(out, script->sourceEnd());
+    ScriptSource* source = script->scriptSource();
+    AppendU32(out, source->hasIntroductionType() &&
+                       !strcmp(source->introductionType(), "Function"));
     size_t countPos = out.size();
     AppendU32(out, 0);
     uint32_t n = 0;

@@ -270,7 +270,7 @@ pub fn translate_script(
             regexp_builtin: crate::wasm::regexp_builtin_kind(ctx.source, sid),
             is_gen: script.is_generator_or_async,
             uncaught,
-            cold: pre.heat == policy::Heat::Cold,
+            cold: matches!(pre.heat, policy::Heat::Called | policy::Heat::Cold),
             often: pre.heat == policy::Heat::Often,
             hot_ctors: std::iter::once(sid)
                 .chain(f.inline_frames.iter().map(|fr| fr.script))

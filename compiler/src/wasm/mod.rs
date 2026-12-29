@@ -2183,7 +2183,7 @@ pub fn translate_all(
     const MIR_CHUNK: usize = 256;
     let mut viz_records: Vec<String> = vec![];
     let mut tally = mir::policy::Tally::default();
-    let mut heats = mir::policy::Heats::new(work.iter().map(|&id| (ScriptId::new(id.id()), script_of(id))), tx_ctx.facts);
+    let mut heats = mir::policy::Heats::new(work.iter().map(|&id| (ScriptId::new(id.id()), script_of(id))), tx_ctx.facts, ScriptId::new(root_id.id()));
     heats.add_often(work.iter().map(|&id| ScriptId::new(id.id())).filter(|&sid| known.ran_often(sid)));
     let cutoff = match &mir_names {
         Some(names) => {

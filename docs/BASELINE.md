@@ -461,7 +461,9 @@ the eval ops, `DynamicImport`, `ImportMeta`, `GetImport`,
 - **Backoff.** The frame's backoff slot says how many more header visits
   baseline makes before it tries an onramp. Every MIR exit sets it to
   `ONRAMP_BACKOFF` (32), so baseline makes progress between attempts:
-  the progress rule of MIR.md §5.2, which rules out livelock.
+  the progress rule of MIR.md §5.2, which rules out livelock. The code that
+  enters an outermost loop from before it sets it to 0, so an exit there doesn't
+  keep the loop in baseline. It runs once per loop, so that is progress too.
 
   An attempt that exits at the header it entered made no progress.
   Typically the root's guards refused the frame (a local that is now a

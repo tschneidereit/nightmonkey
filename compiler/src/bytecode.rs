@@ -89,6 +89,8 @@ pub struct ScriptPos {
     /// The position from each pc on, ascending, (pc, line, column): where
     /// its source notes move it.
     pub lines: Vec<(Pc, u32, u32)>,
+    /// Whether its source is of a function that the Function constructor made.
+    pub generated: bool,
 }
 
 impl Script {

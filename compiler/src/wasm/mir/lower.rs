@@ -832,7 +832,7 @@ pub struct LowerOpts {
     /// hand-written MIR, whose inline frames take the full layout.
     pub inline_layouts: Vec<FrameLayout>,
     /// The script's known callers don't call it in a loop, nor does it have one
-    /// (`policy::Heat::Cold`).
+    /// (`policy::Heat::Cold` or `Called`).
     pub cold: bool,
     /// The script ran often, by the profile (`policy::Heat::Often`).
     pub often: bool,

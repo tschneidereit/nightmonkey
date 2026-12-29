@@ -1229,6 +1229,13 @@ impl<'a> Gen<'a> {
             if leaders.contains(&pc) && depth.is_some() {
                 let b = self.block(pc);
                 if self.live {
+                    // The code before an outermost loop enters it, which
+                    // happens once. A wait from an exit before the loop ends
+                    // there.
+                    if self.onramps.contains_key(&pc) && self.outer_loops.iter().any(|&(header, _)| header == pc) {
+                        let zero = self.i32c(0);
+                        self.store_i32(self.vp, self.layout.backoff(), zero);
+                    }
                     self.br(Self::goto(b));
                 }
                 self.cur = match self.dispatch.get(&pc) {
