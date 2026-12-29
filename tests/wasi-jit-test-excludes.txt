@@ -27,6 +27,7 @@ bug1742592.js
 
 # getBuildConfiguration("wasi")
 basic/allow-relazify.js
+parser/bug-2073269-script.js
 basic/functionnames.js
 debug/envChain_frame-eval-relazify.js
 environments/bug1966196.js
@@ -62,3 +63,13 @@ typedarray/resizable-typedarray-set-elem-with-sab.js
 
 # Excluded by the SpiderMonkey CI for every configuration (long-running).
 wasm/atomicity.js
+# ff153: no time zone database.
+Date/date-parse-non-movable.js
+# ff153: no mapped array buffers.
+gc/bug-2035206.js
+# ff153: no shared memory or Atomics.
+ion/bug2010943-1.js
+structured-clone/deserialize-options-getters.js
+typedarray/subarray-scalar-replace.js
+# ff153: no Unicode property escapes without Intl.
+regexp/bug-2023370.js

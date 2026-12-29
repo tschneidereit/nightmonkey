@@ -2757,10 +2757,12 @@ impl<'a> Gen<'a> {
                 self.set_slot(d - 3, r);
             }
             DynamicImport => {
+                let phase = p.next_import_phase().ok_or("dynamic import: missing phase")?;
                 let spec = self.slot(d - 2);
                 let opts = self.slot(d - 1);
                 let script = self.script_ptr();
-                let r = self.rt(h.dynamic_import, &[script, spec, opts]);
+                let phase = self.i32c(u32::from(phase));
+                let r = self.rt(h.dynamic_import, &[script, spec, opts, phase]);
                 self.set_slot(d - 2, r);
             }
             ImportMeta => {

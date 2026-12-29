@@ -3582,7 +3582,7 @@ mod tests {
         let eval = stub(&mut m, s, true, "night_runtime_eval");
         let s = sig(&mut m, &[W, W, J, J, J, J, W, W], W);
         let spread_eval = stub(&mut m, s, true, "night_runtime_spread_eval");
-        let s = sig(&mut m, &[W, W, W, J, J], W);
+        let s = sig(&mut m, &[W, W, W, J, J, W], W);
         let dynamic_import = stub(&mut m, s, true, "night_runtime_dynamic_import");
         let s = sig(&mut m, &[W, W, W], W);
         let import_meta = stub(&mut m, s, true, "night_runtime_import_meta");
@@ -4199,6 +4199,43 @@ mod tests {
             let _ = std::fs::write(std::path::Path::new(&dir).join("test.wasm"), &bytes);
         }
         waffle::wasmparser::validate(&bytes).expect("emitted module validates");
+    }
+
+    fn source_of(objects: Vec<SourceObject>) -> Source {
+        Source { objects, global_object: None, selfhosted: vec![], regex_programs: vec![] }
+    }
+
+    /// `DynamicImport` compiles to a `night_runtime_dynamic_import` call whose
+    /// last argument is the import phase, and the emitted module validates.
+    /// With `ff153` the phase is the op's `uint8_t` operand, here
+    /// `ImportPhase::Source` (0). With `ff147` it is
+    /// `IMPORT_PHASE_EVALUATION`.
+    #[test]
+    fn dynamic_import_passes_its_phase() {
+        let mut code = vec![op_byte(JSOp::Undefined), op_byte(JSOp::Undefined), op_byte(JSOp::DynamicImport)];
+        #[cfg(feature = "ff153")]
+        code.push(0);
+        code.push(op_byte(JSOp::Return));
+        #[cfg(feature = "ff153")]
+        let expected_phase = 0;
+        #[cfg(not(feature = "ff153"))]
+        let expected_phase = u32::from(crate::bytecode::IMPORT_PHASE_EVALUATION);
+        let (mut m, helpers) = module_with_helpers();
+        let (source, mut atoms) = (source_of(vec![]), AtomTable::new(Names::default()));
+        let s = script(code, 0);
+        let outcome = translate_script(&mut m, helpers, &source, &mut atoms, 0, &s, &Options::default());
+        let Ok(Outcome::Compiled { sig, body, .. }) = outcome else { panic!("not compiled") };
+        let calls = body.values.values().filter_map(|def| match def {
+            ValueDef::Operator(Operator::Call { function_index }, args, _) if *function_index == helpers.dynamic_import => {
+                Some(body.resolve_alias(*body.arg_pool[*args].last().unwrap()))
+            }
+            _ => None,
+        });
+        let phases: Vec<Value> = calls.collect();
+        assert_eq!(phases.len(), 1);
+        assert!(matches!(body.values[phases[0]], ValueDef::Operator(Operator::I32Const { value }, ..) if value == expected_phase));
+        m.funcs.push(waffle::FuncDecl::Body(sig, "di".to_string(), body));
+        waffle::wasmparser::validate(&m.to_wasm_bytes().unwrap()).expect("emitted module validates");
     }
 
     /// Like `compile_and_validate` but for a pre-built `Script` (e.g. with

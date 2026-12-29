@@ -53,6 +53,7 @@ static void NightDestroyContext(JSContext* cx, void* state) {
   // state still attached.
   if (s->runtime && nightrt::NightStateOf(cx) == s) {
     JS::NightClearCaches(cx);
+    NightReleaseRoots();
   }
   if (s->runtime) {
     js::night::DeleteNightRuntimeState(s->runtime);
@@ -168,6 +169,8 @@ JS::ExternalCompilerHooks js::night::gNightHooks = {
     /* traceRoots */ TraceRoots,
     /* sourceAssigned */ SourceAssigned,
     /* minConstructorThisSlots */ 0,
+    /* forEachFrame */ nullptr,
+    /* setSavedFrame */ nullptr,
     /* regexpMatch */ irregexp::TryNightRegexMatch,
 };
 

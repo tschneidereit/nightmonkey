@@ -7450,10 +7450,12 @@ impl<'s, 'a> Run<'s, 'a> {
                 self.push(r, Ty::Val(t));
             }
             DynamicImport => {
+                let phase = p.next_import_phase().ok_or("dynamic import: missing phase")?;
                 let o = self.pop();
                 let s = self.pop();
                 let vals = vec![self.boxed(s), self.boxed(o)];
-                let r = self.js(Opcode::JsRt(RtOp::DynamicImport), vals, MType::val(TagSet::OBJECT));
+                let op = Opcode::JsRt(RtOp::DynamicImport(u32::from(phase)));
+                let r = self.js(op, vals, MType::val(TagSet::OBJECT));
                 self.push(r, Ty::Val(TagSet::OBJECT));
             }
             SpreadEval | StrictSpreadEval => {

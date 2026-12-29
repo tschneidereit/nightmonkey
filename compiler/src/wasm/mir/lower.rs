@@ -4455,9 +4455,10 @@ impl<'a> Lower<'a> {
                     RtOp::GetBoundName(name) => (h.get_bound_name, vec![a[0], self.atom(name)]),
                     RtOp::ObjWithProto => (h.obj_with_proto, vec![a[0]]),
                     RtOp::NewPrivateName(name) => (h.new_private_name, vec![self.atom(name)]),
-                    RtOp::DynamicImport => {
+                    RtOp::DynamicImport(phase) => {
                         let script = self.script_ptr();
-                        (h.dynamic_import, vec![script, a[0], a[1]])
+                        let pv = self.i32c(phase);
+                        (h.dynamic_import, vec![script, a[0], a[1], pv])
                     }
                     RtOp::SpreadEval(pc) => {
                         let env = self.frame_env();
@@ -5415,6 +5416,8 @@ impl<'a> Lower<'a> {
         let prev = self.load_i32(ni, NI_PREV_OFFSET);
         self.store_i32(next, NI_PREV_OFFSET, prev);
         self.store_i32(prev, NI_NEXT_OFFSET, next);
+        self.store_i32(ni, NI_NEXT_OFFSET, z);
+        self.store_i32(ni, NI_PREV_OFFSET, z);
         self.terminate(Terminator::Br { target: Self::to(done) });
         self.cur = done;
     }
@@ -8510,6 +8513,11 @@ impl<'a> Lower<'a> {
         let both = self.bin(Operator::I32And, is_obj, is_int, Type::I32);
         self.check(both, miss);
         let obj = self.un(Operator::I32WrapI64, recv, Type::I32);
+        let shape = self.load_i32(obj, SHAPE_OFFSET);
+        let flags = self.load_i32(shape, SHAPE_IMMUTABLE_FLAGS_OFFSET);
+        let bit = self.i32c(SHAPE_IS_NATIVE_BIT);
+        let native = self.bin(Operator::I32And, flags, bit, Type::I32);
+        self.check(native, miss);
         let elements = self.load_i32(obj, OBJ_ELEMENTS_OFFSET);
         let initlen = self.elem_header(elements, ELEMENTS_INITLEN_BACK);
         let idx = self.un(Operator::I32WrapI64, key, Type::I32);
@@ -9225,6 +9233,11 @@ impl<'a> Lower<'a> {
         let m = self.bin(Operator::I32And, is_push, this_obj, Type::I32);
         self.check(m, other);
         let obj = self.un(Operator::I32WrapI64, this, Type::I32);
+        let shape = self.load_i32(obj, SHAPE_OFFSET);
+        let imm = self.load_i32(shape, SHAPE_IMMUTABLE_FLAGS_OFFSET);
+        let bit = self.i32c(SHAPE_IS_NATIVE_BIT);
+        let native = self.bin(Operator::I32And, imm, bit, Type::I32);
+        self.check(native, other);
         let elements = self.load_i32(obj, OBJ_ELEMENTS_OFFSET);
         let flags = self.elem_header(elements, ELEMENTS_FLAGS_BACK);
         let initlen = self.elem_header(elements, ELEMENTS_INITLEN_BACK);

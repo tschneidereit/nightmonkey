@@ -370,8 +370,8 @@ pub enum RtOp {
     ObjWithProto,
     /// A fresh private name (`NewPrivateName`) -> symbol.
     NewPrivateName(AtomId),
-    /// `import(spec, opts)` (`DynamicImport`) -> object.
-    DynamicImport,
+    /// `import(spec, opts)` (`DynamicImport`, its `ImportPhase`) -> object.
+    DynamicImport(u32),
     /// A direct eval with spread arguments (`SpreadEval`, its pc):
     /// `callee, this, arr` -> value.
     SpreadEval(u32),
@@ -428,7 +428,7 @@ impl RtOp {
             | SpreadCall(_) | PushEnv(..) | EnterWith(_) | FreshenEnv(_) | BindVar | InitElemGetSet(_)
             | SuperBase | SuperFun | GetElemSuper | SetElemSuper(_) | InitHomeObject | FunWithProto(_)
             | CheckReturn | AddDisposable(_) | TakeDisposeCapability | CreateSuppressedError
-            | ObjWithProto | DynamicImport | SpreadEval(_) | CreateGenerator | GenFinal | GenCheckResume
+            | ObjWithProto | DynamicImport(_) | SpreadEval(_) | CreateGenerator | GenFinal | GenCheckResume
             | AsyncAwait(_) | AsyncReject | CanSkipAwait | MaybeExtractAwait | Resume | ToString | Symbol(_)
             | BuiltinObject(_)) => op,
         }
@@ -1829,7 +1829,7 @@ pub fn signature(op: &Opcode, args: &[Type], m: &Module) -> SigResult {
                 RtOp::InitHomeObject => (2, None),
                 RtOp::AddDisposable(_) => (3, None),
                 RtOp::TakeDisposeCapability => (0, Some(Type::VAL_TOP)),
-                RtOp::CreateSuppressedError | RtOp::DynamicImport => (2, Some(Type::val(TagSet::OBJECT))),
+                RtOp::CreateSuppressedError | RtOp::DynamicImport(_) => (2, Some(Type::val(TagSet::OBJECT))),
                 RtOp::GetBoundName(_) => (1, Some(Type::VAL_TOP)),
                 RtOp::ObjWithProto => (1, Some(Type::val(TagSet::OBJECT))),
                 RtOp::NewPrivateName(_) => (0, Some(Type::val(TagSet::prims(crate::opsem::PRIM_SYMBOL)))),

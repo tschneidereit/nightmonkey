@@ -7,6 +7,7 @@
 #include "mozilla/Utf8.h"        // mozilla::Utf8Unit
 
 #include <algorithm>  // std::lower_bound
+#include <bit>        // std::countl_zero
 #include <deque>      // std::deque (stable addresses for PersistentRooted)
 #include <map>
 #include <stdint.h>
@@ -18,8 +19,8 @@
 #include <vector>    // std::vector
 
 #include "jsapi.h"   // JS_NewPlainObject, JS_DefineFunction
-#include "jsmath.h"  // js::math_sin_fdlibm_impl, js::ecmaPow (leaf Math arms)
-#include "jsnum.h"   // js::ToNumeric
+#include "builtin/Math.h"  // js::math_sin_fdlibm_impl, js::ecmaPow (leaf Math arms)
+#include "builtin/Number.h"  // js::ToNumeric
 
 #include "builtin/Array.h"  // js::NewDenseCopiedArray (JSOp::Rest)
 #include "builtin/RegExp.h"  // js::RegExpBuiltinExec*FromJit, IsOptimizableRegExpObject
@@ -221,6 +222,11 @@ struct NightNameTables {
   std::vector<uint32_t> bindingPredictedScript;
 
   std::vector<GnameFuse> fuses;
+
+  ~NightNameTables() {
+    delete ids;
+    delete bindingKeys;
+  }
 };
 static NightNameTables& RtNames(JSContext* cx);
 
@@ -248,6 +254,17 @@ struct NightPristineFns {
   // in the host-constant block, so it is shared, not mirrored.
   static const uint32_t kCount = js::night::Night_builtinCellCount;
   JS::PersistentRootedValue* builtins[kCount] = {};
+
+  ~NightPristineFns() {
+    for (auto* f : {strCharCodeAt, strCharAt, strFromCharCode, defineProperty,
+                    defineProperties, reflectDefineProperty}) {
+      delete f;
+    }
+    // Among them `regExpExec` and `regExpTest`.
+    for (auto* f : builtins) {
+      delete f;
+    }
+  }
 };
 static NightPristineFns& RtFns(JSContext* cx);
 
@@ -1185,11 +1202,11 @@ static inline JS::HandleId AtomIdChecked(JSContext* cx, uint32_t atomId) {
 static bool BuildAtomIds(JSContext* cx) {
   RtNames(cx).ids = new std::deque<JS::PersistentRooted<JS::PropertyKey>>();
   for (const std::u16string& s : RtNames(cx).atoms) {
-    JS::RootedId id(cx);
-    JS::TwoByteChars chars(s.data(), s.size());
-    if (!JS_CharsToId(cx, chars, &id)) {
+    JSAtom* atom = js::AtomizeChars(cx, s.data(), s.size());
+    if (!atom) {
       return false;
     }
+    JS::RootedId id(cx, js::AtomToId(atom));
     RtNames(cx).ids->emplace_back(cx, id);
   }
   return true;
@@ -1444,7 +1461,7 @@ static void BuildAtoms(uint32_t atom_ptr, uint32_t atom_len) {
 int32_t night_runtime_regex_ci_compare(uint32_t a_ptr, uint32_t b_ptr,
                                        uint32_t byte_len, uint32_t unicode) {
   JSContext* cx = CurrentNightContext();
-  using MA = v8::internal::RegExpMacroAssembler;
+  using MA = v8::internal::regexp::RegExpMacroAssembler;
   js::irregexp::Isolate* iso = RtState(cx).cx->isolate;
   auto a = static_cast<v8::Address>(a_ptr);
   auto b = static_cast<v8::Address>(b_ptr);
@@ -2508,7 +2525,9 @@ static bool PristineGetterIs(JSObject* obj, JS::HandleId id,
 static bool PureLengthRead(JSContext* cx, JS::Value rv, JS::HandleId id,
                            JS::Value* out) {
   const bool wantLength = id == js::NameToId(cx->names().length);
-  const bool wantByteLength = id == js::NameToId(cx->names().byteLength);
+  const bool wantByteLength =
+      !wantLength && id.isAtom() &&
+      js::StringEqualsLiteral(id.toAtom(), "byteLength");
   if (!wantLength && !wantByteLength) {
     return false;
   }
@@ -3421,7 +3440,7 @@ uint32_t night_runtime_elem_grow(JSContext* cx, uint32_t top, uint64_t recv,
 // `guard.ctor`.
 static bool NightHasExactlyFields(js::NativeObject* obj, uint32_t w,
                                   uint32_t set) {
-  uint32_t span = set ? 32 - mozilla::CountLeadingZeroes32(set) : 0;
+  uint32_t span = set ? 32 - std::countl_zero(set) : 0;
   return (w & ((1u << js::night::kCtorSetBits) - 1)) ==
              (set & ((1u << js::night::kCtorSetBits) - 1)) &&
          obj->slotSpan() == span;
@@ -3625,7 +3644,7 @@ int32_t night_runtime_method_arm(uint64_t recvBits, uint32_t cellAddr,
     }
     // The flag reshaped the holder; its properties are the same.
     prop = h->lookupPure(id);
-    if (!prop || !fuse->tryOptimizeConstantProperty(*prop)) {
+    if (!prop || !fuse->tryOptimizeConstantProperty(id, *prop)) {
       return 0;
     }
   }
@@ -7776,14 +7795,18 @@ bool night_runtime_spread_eval(JSContext* cx, uint32_t top, uint64_t callee,
   return true;
 }
 
-// `DynamicImport`: `[specifier, options] -> [promise]`.
+// `DynamicImport`: `[specifier, options] -> [promise]`. `phase` is the op's
+// `js::ImportPhase` operand.
 bool night_runtime_dynamic_import(JSContext* cx, uint32_t top, uint32_t script,
-                                  uint64_t specifier, uint64_t options) {
+                                  uint64_t specifier, uint64_t options,
+                                  uint32_t phase) {
   SetNightTop(cx, top);
   JS::RootedScript s(cx, LinMem<JSScript>(script));
   JS::RootedValue spec(cx, JS::Value::fromRawBits(specifier));
   JS::RootedValue opts(cx, JS::Value::fromRawBits(options));
-  JSObject* promise = js::StartDynamicModuleImport(cx, s, spec, opts);
+  MOZ_ASSERT(phase < uint32_t(js::ImportPhase::Limit));
+  JSObject* promise = js::StartDynamicModuleImport(cx, s, spec, opts,
+                                                   js::ImportPhase(phase));
   if (!promise) {
     return false;
   }

@@ -7,6 +7,7 @@
 #include <stddef.h>  // offsetof
 #include <stdint.h>  // uint32_t
 
+#include "js/RootingAPI.h"  // JS::PersistentRooted
 #include "js/TypeDecls.h"  // JSContext
 #include "runtime/NightRegionShape.h"  // Night_regexLeaf*
 
@@ -76,6 +77,11 @@ struct NightRuntimeData {
   uint64_t regexNightFallbacks = 0;
 
   NightRegexLeafBlock regexLeaf = {};
+
+  // The arrays through which `MapIteratorObject::next` and
+  // `SetIteratorObject::next` return an entry, once made.
+  JS::PersistentRooted<JSObject*> mapEntry;
+  JS::PersistentRooted<JSObject*> setEntry;
 
   // MIR's element-add arm's table (Night_strlitElemAddOff).
   alignas(8) uint32_t elemAdd[Night_elemAddRows * Night_elemAddRowBytes / 4] = {};

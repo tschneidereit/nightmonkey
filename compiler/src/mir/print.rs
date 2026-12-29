@@ -452,7 +452,7 @@ pub fn mnemonic(op: &Opcode) -> String {
             RtOp::GetBoundName(_) => "js.rt.getboundname",
             RtOp::ObjWithProto => "js.rt.objwithproto",
             RtOp::NewPrivateName(_) => "js.rt.newprivatename",
-            RtOp::DynamicImport => "js.rt.dynamicimport",
+            RtOp::DynamicImport(_) => "js.rt.dynamicimport",
             RtOp::SpreadEval(_) => "js.rt.spreadeval",
             RtOp::CreateGenerator => "js.rt.creategenerator",
             RtOp::GenFinal => "js.rt.genfinal",
@@ -632,6 +632,7 @@ fn immediates(m: &Module, op: &Opcode) -> Option<String> {
         | JsRt(RtOp::FunWithProto(n))
         | JsRt(RtOp::AddDisposable(n))
         | JsRt(RtOp::SpreadEval(n))
+        | JsRt(RtOp::DynamicImport(n))
         | JsRt(RtOp::EnterWith(n))
         | JsRt(RtOp::FreshenEnv(n)) => {
             n.to_string()

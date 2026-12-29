@@ -107,7 +107,7 @@ void night_runtime_post_write_barrier_elem(uint64_t ownerBits, uint32_t index,
 
 // Static fixed-slot store pre-write (incremental-marking / snapshot-at-the-
 // beginning) barrier slow path. The driver inlines the raw `store_i64` AND the
-// gate -- it reads the zone's `needsIncrementalBarrier` flag inline and calls
+// gate -- it reads the zone's `needsMarkingBarrier` flag inline and calls
 // this (with the old slot value) only during active incremental marking, to
 // mark the overwritten value. A leaf (marking is non-moving), so no rooting
 // handshake.
@@ -976,7 +976,8 @@ bool night_runtime_spread_eval(JSContext* cx, uint32_t top, uint64_t callee,
                                uint32_t script, uint32_t pcOffset);
 NIGHT_RUNTIME_EXPORT(night_runtime_dynamic_import)
 bool night_runtime_dynamic_import(JSContext* cx, uint32_t top, uint32_t script,
-                                  uint64_t specifier, uint64_t options);
+                                  uint64_t specifier, uint64_t options,
+                                  uint32_t phase);
 NIGHT_RUNTIME_EXPORT(night_runtime_import_meta)
 bool night_runtime_import_meta(JSContext* cx, uint32_t top, uint32_t script);
 NIGHT_RUNTIME_EXPORT(night_runtime_get_import)

@@ -8,6 +8,8 @@
 # shell cannot run at all). The compiled lanes (the default) also skip
 # tests/jstests-excludes.txt; NIGHT_INPROCESS_OFF=1 runs the
 # interpreter-only (interp) lane.
+# jstests.py looks for the engine's build configuration next to the shell and
+# doesn't find it there, so --xul-info gives the ABI, OS and debug flag.
 # The full suite takes hours; pass a path filter to narrow it.
 set -euo pipefail
 
@@ -35,4 +37,5 @@ fi
 exec python3 "$firefox/js/src/tests/jstests.py" \
   "${excludes[@]}" \
   --wpt=disabled \
+  --xul-info=wasm32-gcc3:WASI:false \
   "$build/bin/inproc-shell.sh" "$@"

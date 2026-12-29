@@ -3,6 +3,11 @@ use crate::source::SourceObjectId;
 
 pub use crate::opcodes::JSOp;
 
+/// SpiderMonkey's `ImportPhase::Evaluation` (builtin/ModuleObject.h), the
+/// phase of `import(...)`. `ImportPhase::Source`, the phase of
+/// `import.source(...)`, is 0.
+pub const IMPORT_PHASE_EVALUATION: u8 = 1;
+
 /// Mirrors C++ `TryNoteKind` (js/src/vm/StencilEnums.h).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -207,6 +212,20 @@ impl<'a> BytecodeParser<'a> {
         })
     }
 
+    /// The `ImportPhase` of a `DynamicImport`. With `ff153` this reads the
+    /// op's `uint8_t` operand. With `ff147` the op has no operand, and this
+    /// returns `IMPORT_PHASE_EVALUATION` without reading.
+    pub fn next_import_phase(&mut self) -> Option<u8> {
+        #[cfg(feature = "ff153")]
+        {
+            self.next_uint8()
+        }
+        #[cfg(not(feature = "ff153"))]
+        {
+            Some(IMPORT_PHASE_EVALUATION)
+        }
+    }
+
     pub fn next_int8(&mut self) -> Option<i8> {
         Some(self.read_byte()? as i8)
     }
@@ -335,7 +354,10 @@ impl<'a> BytecodeParser<'a> {
                 JSOp::GlobalThis => visitor.global_this(),
                 JSOp::NonSyntacticGlobalThis => visitor.non_syntactic_global_this(),
                 JSOp::NewTarget => visitor.new_target(),
-                JSOp::DynamicImport => visitor.dynamic_import(),
+                JSOp::DynamicImport => {
+                    let phase = self.next_import_phase().unwrap();
+                    visitor.dynamic_import(phase);
+                }
                 JSOp::ImportMeta => visitor.import_meta(),
                 JSOp::NewInit => {
                     let property_count = self.next_uint8().unwrap();
@@ -903,7 +925,7 @@ pub trait OpcodeVisitor {
     fn global_this(&mut self) {}
     fn non_syntactic_global_this(&mut self) {}
     fn new_target(&mut self) {}
-    fn dynamic_import(&mut self) {}
+    fn dynamic_import(&mut self, _phase: u8) {}
     fn import_meta(&mut self) {}
     fn new_init(&mut self, _property_count: u8) {}
     fn new_object(&mut self, _shape_index: u32) {}

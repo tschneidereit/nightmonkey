@@ -102,6 +102,21 @@ fn parse_errors() {
     }
 }
 
+// `js.rt.dynamicimport`'s immediate is the import's `ImportPhase`. The
+// parser's template for the op has phase 0, so the test uses phase 1.
+#[cfg(feature = "ff153")]
+#[test]
+fn dynamic_import_phase_survives_print_and_parse() {
+    let src = "func @s1 (formals=0, locals=0, depths={0:0}) {\n  root entry b0\n\
+               b0(v0: obj{Function(s1)}, v1: val):\n  \
+               js.rt.dynamicimport v1, v1 1 -> ok_clean b1(v2: val{object}), ok_dirty b1(v2: val{object}), err b98\n\
+               b1(v2: val{object}):\n  return v2\n\
+               b98:\n  exit.throw pc=0 this=v1 args=[] locals=[] rval=v1 stack=[]\n}\n";
+    let text = print_module(&parse_ok(src));
+    assert!(text.contains("js.rt.dynamicimport v1, v1 1 ->"), "{text}");
+    assert_eq!(print_module(&parse_ok(&text)), text);
+}
+
 // A minimal function frame for the validator tests: no formals, no
 // locals, stack depth 0 at pc 0 and 1 at pc 4.
 const HEAD: &str = "func @s1 (formals=0, locals=0, depths={0:0, 4:1}) {\n  root entry b0\n";

@@ -1,7 +1,8 @@
 //! irregexp-bytecode -> Wasm translator.
 //!
 //! Translates one irregexp bytecode program (the interpreter isa in
-//! `js/src/irregexp/imported/regexp-bytecodes.h`) into a standalone Wasm
+//! `js/src/irregexp/imported/regexp-bytecodes.h`, whose encoding depends on the
+//! engine version and is decoded in `ff147.rs` and `ff153.rs`) into a standalone Wasm
 //! function equivalent to one `RawMatch<Char>` activation: single-match,
 //! against a flat subject already resident in linear memory. The engine-side
 //! global-match loop, string flattening, and interrupt handling stay in C++.
@@ -27,7 +28,16 @@
 //! status: 0 = failure (no match), 1 = success (output regs filled),
 //! -2 = retry (rerun in the interpreter).
 
+#[cfg(feature = "ff147")]
+#[path = "regex/ff147.rs"]
+mod format;
+#[cfg(feature = "ff153")]
+#[path = "regex/ff153.rs"]
+mod format;
+mod insn;
+
 use crate::constants::{BT_BUDGET, MAX_BT_LABELS, MAX_BYTECODE_LEN};
+use insn::{Bound, CharClass, Masked, Op, SkipMasked, SkipMasked3, SkipTest};
 use std::collections::HashMap;
 
 use waffle::{
@@ -41,131 +51,6 @@ pub const REGEX_STATUS_RETRY: u32 = 0xFFFF_FFFE; // -2
 
 const MAX_REGISTERS: u32 = 128;
 
-// Bytecode opcodes (regexp-bytecodes.h BYTECODE_ITERATOR).
-const BC_BREAK: u8 = 0;
-const BC_PUSH_CP: u8 = 1;
-const BC_PUSH_BT: u8 = 2;
-const BC_SET_REGISTER_TO_CP: u8 = 3;
-const BC_SET_CP_TO_REGISTER: u8 = 4;
-const BC_SET_REGISTER_TO_SP: u8 = 5;
-const BC_SET_SP_TO_REGISTER: u8 = 6;
-const BC_SET_REGISTER: u8 = 7;
-const BC_ADVANCE_REGISTER: u8 = 8;
-const BC_POP_CP: u8 = 9;
-const BC_POP_BT: u8 = 10;
-const BC_POP_REGISTER: u8 = 11;
-const BC_FAIL: u8 = 12;
-const BC_SUCCEED: u8 = 13;
-const BC_ADVANCE_CP: u8 = 14;
-const BC_GOTO: u8 = 15;
-const BC_LOAD_CURRENT_CHAR: u8 = 16;
-const BC_CHECK_CHAR: u8 = 17;
-const BC_CHECK_NOT_CHAR: u8 = 18;
-const BC_AND_CHECK_CHAR: u8 = 19;
-const BC_AND_CHECK_NOT_CHAR: u8 = 20;
-const BC_MINUS_AND_CHECK_NOT_CHAR: u8 = 21;
-const BC_CHECK_CHAR_IN_RANGE: u8 = 22;
-const BC_CHECK_CHAR_NOT_IN_RANGE: u8 = 23;
-const BC_CHECK_LT: u8 = 24;
-const BC_CHECK_GT: u8 = 25;
-const BC_CHECK_NOT_BACK_REF: u8 = 26;
-const BC_CHECK_NOT_BACK_REF_NO_CASE: u8 = 27;
-const BC_CHECK_NOT_BACK_REF_NO_CASE_UNICODE: u8 = 28;
-const BC_CHECK_NOT_BACK_REF_BACKWARD: u8 = 29;
-const BC_CHECK_NOT_BACK_REF_NO_CASE_BACKWARD: u8 = 30;
-const BC_CHECK_NOT_BACK_REF_NO_CASE_UNICODE_BACKWARD: u8 = 31;
-const BC_CHECK_NOT_REGS_EQUAL: u8 = 32;
-const BC_CHECK_REGISTER_LT: u8 = 33;
-const BC_CHECK_REGISTER_GE: u8 = 34;
-const BC_CHECK_REGISTER_EQ_POS: u8 = 35;
-const BC_CHECK_AT_START: u8 = 36;
-const BC_CHECK_NOT_AT_START: u8 = 37;
-const BC_CHECK_FIXED_LENGTH: u8 = 38;
-const BC_SET_CURRENT_POSITION_FROM_END: u8 = 39;
-const BC_PUSH_REGISTER: u8 = 40;
-const BC_LOAD_CURRENT_CHAR_UNCHECKED: u8 = 41;
-const BC_CHECK_BIT_IN_TABLE: u8 = 42;
-const BC_LOAD_2_CURRENT_CHARS: u8 = 43;
-const BC_LOAD_2_CURRENT_CHARS_UNCHECKED: u8 = 44;
-const BC_LOAD_4_CURRENT_CHARS: u8 = 45;
-const BC_LOAD_4_CURRENT_CHARS_UNCHECKED: u8 = 46;
-const BC_CHECK_4_CHARS: u8 = 47;
-const BC_CHECK_NOT_4_CHARS: u8 = 48;
-const BC_AND_CHECK_4_CHARS: u8 = 49;
-const BC_AND_CHECK_NOT_4_CHARS: u8 = 50;
-const BC_ADVANCE_CP_AND_GOTO: u8 = 51;
-const BC_CHECK_CURRENT_POSITION: u8 = 52;
-const BC_SKIP_UNTIL_BIT_IN_TABLE: u8 = 53;
-const BC_SKIP_UNTIL_CHAR_AND: u8 = 54;
-const BC_SKIP_UNTIL_CHAR: u8 = 55;
-const BC_SKIP_UNTIL_CHAR_POS_CHECKED: u8 = 56;
-const BC_SKIP_UNTIL_CHAR_OR_CHAR: u8 = 57;
-const BC_SKIP_UNTIL_GT_OR_NOT_BIT_IN_TABLE: u8 = 58;
-
-const BC_COUNT: u8 = 59;
-
-const BC_LENGTHS: [usize; BC_COUNT as usize] = [
-    4,  // BREAK
-    4,  // PUSH_CP
-    8,  // PUSH_BT
-    8,  // SET_REGISTER_TO_CP
-    4,  // SET_CP_TO_REGISTER
-    4,  // SET_REGISTER_TO_SP
-    4,  // SET_SP_TO_REGISTER
-    8,  // SET_REGISTER
-    8,  // ADVANCE_REGISTER
-    4,  // POP_CP
-    4,  // POP_BT
-    4,  // POP_REGISTER
-    4,  // FAIL
-    4,  // SUCCEED
-    4,  // ADVANCE_CP
-    8,  // GOTO
-    8,  // LOAD_CURRENT_CHAR
-    8,  // CHECK_CHAR
-    8,  // CHECK_NOT_CHAR
-    12, // AND_CHECK_CHAR
-    12, // AND_CHECK_NOT_CHAR
-    12, // MINUS_AND_CHECK_NOT_CHAR
-    12, // CHECK_CHAR_IN_RANGE
-    12, // CHECK_CHAR_NOT_IN_RANGE
-    8,  // CHECK_LT
-    8,  // CHECK_GT
-    8,  // CHECK_NOT_BACK_REF
-    8,  // CHECK_NOT_BACK_REF_NO_CASE
-    8,  // CHECK_NOT_BACK_REF_NO_CASE_UNICODE
-    8,  // CHECK_NOT_BACK_REF_BACKWARD
-    8,  // CHECK_NOT_BACK_REF_NO_CASE_BACKWARD
-    8,  // CHECK_NOT_BACK_REF_NO_CASE_UNICODE_BACKWARD
-    12, // CHECK_NOT_REGS_EQUAL
-    12, // CHECK_REGISTER_LT
-    12, // CHECK_REGISTER_GE
-    8,  // CHECK_REGISTER_EQ_POS
-    8,  // CHECK_AT_START
-    8,  // CHECK_NOT_AT_START
-    8,  // CHECK_FIXED_LENGTH
-    4,  // SET_CURRENT_POSITION_FROM_END
-    4,  // PUSH_REGISTER
-    4,  // LOAD_CURRENT_CHAR_UNCHECKED
-    24, // CHECK_BIT_IN_TABLE
-    8,  // LOAD_2_CURRENT_CHARS
-    4,  // LOAD_2_CURRENT_CHARS_UNCHECKED
-    8,  // LOAD_4_CURRENT_CHARS
-    4,  // LOAD_4_CURRENT_CHARS_UNCHECKED
-    12, // CHECK_4_CHARS
-    12, // CHECK_NOT_4_CHARS
-    16, // AND_CHECK_4_CHARS
-    16, // AND_CHECK_NOT_4_CHARS
-    8,  // ADVANCE_CP_AND_GOTO
-    8,  // CHECK_CURRENT_POSITION
-    32, // SKIP_UNTIL_BIT_IN_TABLE
-    24, // SKIP_UNTIL_CHAR_AND
-    16, // SKIP_UNTIL_CHAR
-    20, // SKIP_UNTIL_CHAR_POS_CHECKED
-    20, // SKIP_UNTIL_CHAR_OR_CHAR
-    32, // SKIP_UNTIL_GT_OR_NOT_BIT_IN_TABLE
-];
-
 pub struct RegexTranslateInput<'a> {
     pub bytecode: &'a [u8],
     /// Two-byte (UC16) subject variant.
@@ -177,89 +62,8 @@ pub struct RegexTranslateInput<'a> {
 }
 
 struct Insn {
-    op: u8,
-    /// First 32-bit word (opcode byte + packed 24-bit arg).
-    w0: u32,
+    op: Op,
     off: usize,
-}
-
-fn rd32(bc: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([bc[off], bc[off + 1], bc[off + 2], bc[off + 3]])
-}
-fn rd16(bc: &[u8], off: usize) -> u32 {
-    u16::from_le_bytes([bc[off], bc[off + 1]]) as u32
-}
-fn packed_s(w0: u32) -> i32 {
-    (w0 as i32) >> 8
-}
-fn packed_u(w0: u32) -> u32 {
-    w0 >> 8
-}
-
-/// The byte offsets of every Label operand of `insn` within the encoding,
-/// split into (jump_targets, pushed_bt_targets).
-fn label_operand_offsets(op: u8) -> (&'static [usize], bool) {
-    // (offsets of Label operands relative to insn start, is_push_bt)
-    match op {
-        BC_PUSH_BT => (&[4], true),
-        BC_GOTO | BC_ADVANCE_CP_AND_GOTO => (&[4], false),
-        BC_LOAD_CURRENT_CHAR
-        | BC_CHECK_CHAR
-        | BC_CHECK_NOT_CHAR
-        | BC_CHECK_LT
-        | BC_CHECK_GT
-        | BC_CHECK_NOT_BACK_REF
-        | BC_CHECK_NOT_BACK_REF_NO_CASE
-        | BC_CHECK_NOT_BACK_REF_NO_CASE_UNICODE
-        | BC_CHECK_NOT_BACK_REF_BACKWARD
-        | BC_CHECK_NOT_BACK_REF_NO_CASE_BACKWARD
-        | BC_CHECK_NOT_BACK_REF_NO_CASE_UNICODE_BACKWARD
-        | BC_CHECK_REGISTER_EQ_POS
-        | BC_CHECK_AT_START
-        | BC_CHECK_NOT_AT_START
-        | BC_CHECK_FIXED_LENGTH
-        | BC_CHECK_BIT_IN_TABLE
-        | BC_LOAD_2_CURRENT_CHARS
-        | BC_LOAD_4_CURRENT_CHARS
-        | BC_CHECK_CURRENT_POSITION => (&[4], false),
-        BC_AND_CHECK_CHAR
-        | BC_AND_CHECK_NOT_CHAR
-        | BC_MINUS_AND_CHECK_NOT_CHAR
-        | BC_CHECK_CHAR_IN_RANGE
-        | BC_CHECK_CHAR_NOT_IN_RANGE
-        | BC_CHECK_NOT_REGS_EQUAL
-        | BC_CHECK_REGISTER_LT
-        | BC_CHECK_REGISTER_GE
-        | BC_CHECK_4_CHARS
-        | BC_CHECK_NOT_4_CHARS => (&[8], false),
-        BC_AND_CHECK_4_CHARS | BC_AND_CHECK_NOT_4_CHARS => (&[12], false),
-        BC_SKIP_UNTIL_CHAR => (&[8, 12], false),
-        BC_SKIP_UNTIL_CHAR_AND => (&[16, 20], false),
-        BC_SKIP_UNTIL_CHAR_POS_CHECKED => (&[12, 16], false),
-        BC_SKIP_UNTIL_CHAR_OR_CHAR => (&[12, 16], false),
-        BC_SKIP_UNTIL_BIT_IN_TABLE | BC_SKIP_UNTIL_GT_OR_NOT_BIT_IN_TABLE => (&[24, 28], false),
-        _ => (&[], false),
-    }
-}
-
-/// Ends the linear flow (everything after it, up to the next leader, is
-/// unreachable).
-fn is_unconditional(op: u8) -> bool {
-    matches!(
-        op,
-        BC_BREAK
-            | BC_POP_BT
-            | BC_FAIL
-            | BC_SUCCEED
-            | BC_GOTO
-            | BC_ADVANCE_CP_AND_GOTO
-            | BC_SKIP_UNTIL_BIT_IN_TABLE
-            | BC_SKIP_UNTIL_CHAR_AND
-            | BC_SKIP_UNTIL_CHAR
-            | BC_SKIP_UNTIL_CHAR_POS_CHECKED
-            | BC_SKIP_UNTIL_CHAR_OR_CHAR
-            | BC_SKIP_UNTIL_GT_OR_NOT_BIT_IN_TABLE
-    )
 }
 
 /// State vector layout: [current, current_char, sp, bt_count, reg0..regN-1].
@@ -282,10 +86,18 @@ struct Ctx {
     st: Vec<Value>,
     // Leader blocks (offset -> block); each has 4 + nregs i32 params.
     blocks: HashMap<u32, Block>,
-    // PUSH_BT target offset -> dense id, and the reverse.
+    // The offsets the dispatcher can branch to (PUSH_BT targets and, with
+    // `route_back`, those of backward jumps) -> dense id, and the reverse.
     bt_ids: HashMap<u32, u32>,
     bt_targets: Vec<u32>,
-    // Backtrack dispatcher, created lazily: (block, id param, state params).
+    // Whether the entry and backward jumps go through the dispatcher. It then
+    // dominates all other blocks and every loop goes through it, so the body is
+    // reducible. waffle would otherwise make it so by duplicating blocks, which
+    // can exceed the size limit of a Wasm function.
+    route_back: bool,
+    // The offset of the instruction being translated.
+    off: u32,
+    // Dispatcher, created lazily: (block, id param, state params).
     dispatch: Option<(Block, Value, Vec<Value>)>,
     retry_blk: Option<Block>,
 }
@@ -530,7 +342,12 @@ impl Ctx {
 
     // ---- control flow ----------------------------------------------------
 
-    fn target(&self, off: u32) -> Result<BlockTarget, String> {
+    fn target(&mut self, off: u32) -> Result<BlockTarget, String> {
+        if self.route_back && off <= self.off {
+            let id = self.dispatch_id(off);
+            let idv = self.i32c(id);
+            return Ok(self.dispatch_target(idv));
+        }
         let block = *self
             .blocks
             .get(&off)
@@ -539,6 +356,31 @@ impl Ctx {
             block,
             args: self.st.clone(),
         })
+    }
+
+    fn dispatch_id(&mut self, off: u32) -> u32 {
+        *self.bt_ids.entry(off).or_insert_with(|| {
+            self.bt_targets.push(off);
+            self.bt_targets.len() as u32 - 1
+        })
+    }
+
+    /// The dispatcher with the label id `id` and the current state.
+    fn dispatch_target(&mut self, id: Value) -> BlockTarget {
+        if self.dispatch.is_none() {
+            let b = self.body.add_block();
+            let idp = self.body.add_blockparam(b, Type::I32);
+            let ps = (0..self.st.len())
+                .map(|_| self.body.add_blockparam(b, Type::I32))
+                .collect();
+            self.dispatch = Some((b, idp, ps));
+        }
+        let mut args = vec![id];
+        args.extend(self.st.iter().copied());
+        BlockTarget {
+            block: self.dispatch.as_ref().unwrap().0,
+            args,
+        }
     }
 
     /// `CondBr(cond) ? goto label(off) : fall through` (the universal
@@ -675,12 +517,12 @@ impl Ctx {
 
     // ---- bit tables ----------------------------------------------------------
 
-    /// Test bit `current_char & 127` of the inline 16-byte table (branch-free).
-    fn bit_in_table(&mut self, table: &[u8]) -> Value {
+    /// Test bit `ch & 127` of the inline 16-byte table (branch-free).
+    fn bit_in_table(&mut self, ch: Value, table: &[u8; 16]) -> Value {
         let lo = u64::from_le_bytes(table[0..8].try_into().unwrap());
         let hi = u64::from_le_bytes(table[8..16].try_into().unwrap());
         let c127 = self.i32c(127);
-        let idx = self.binop(Operator::I32And, self.cur_char(), c127, Type::I32);
+        let idx = self.binop(Operator::I32And, ch, c127, Type::I32);
         let c63 = self.i32c(63);
         let sh32 = self.binop(Operator::I32And, idx, c63, Type::I32);
         let sh = self.unop(Operator::I64ExtendI32U, sh32, Type::I64);
@@ -702,6 +544,98 @@ impl Ctx {
         let w32 = self.unop(Operator::I32WrapI64, word, Type::I32);
         let one = self.i32c(1);
         self.binop(Operator::I32And, w32, one, Type::I32)
+    }
+
+    // ---- character and bounds tests ------------------------------------------
+
+    /// `lo <= ch <= hi`, unsigned.
+    fn in_range(&mut self, ch: Value, lo: u32, hi: u32) -> Value {
+        let lov = self.i32c(lo);
+        let rel = self.binop(Operator::I32Sub, ch, lov, Type::I32);
+        let span = self.i32c(hi - lo);
+        self.binop(Operator::I32LeU, rel, span, Type::I32)
+    }
+
+    fn is_char(&mut self, ch: Value, c: u32) -> Value {
+        let cv = self.i32c(c);
+        self.binop(Operator::I32Eq, ch, cv, Type::I32)
+    }
+
+    fn or(&mut self, a: Value, b: Value) -> Value {
+        self.binop(Operator::I32Or, a, b, Type::I32)
+    }
+
+    fn masked_eq(&mut self, ch: Value, m: Masked) -> Value {
+        let mask = self.i32c(m.mask);
+        let masked = self.binop(Operator::I32And, ch, mask, Type::I32);
+        self.is_char(masked, m.value)
+    }
+
+    fn in_class(&mut self, ch: Value, class: CharClass) -> Value {
+        match class {
+            CharClass::Latin1Whitespace => {
+                let space = self.is_char(ch, 0x20);
+                let ctl = self.in_range(ch, 0x09, 0x0D);
+                let nbsp = self.is_char(ch, 0xA0);
+                let a = self.or(space, ctl);
+                self.or(a, nbsp)
+            }
+            CharClass::Word => {
+                let digit = self.in_range(ch, 0x30, 0x39);
+                let bit = self.i32c(0x20);
+                let lower = self.or(ch, bit);
+                let letter = self.in_range(lower, 0x61, 0x7A);
+                let underscore = self.is_char(ch, 0x5F);
+                let a = self.or(digit, letter);
+                self.or(a, underscore)
+            }
+            CharClass::Digit => self.in_range(ch, 0x30, 0x39),
+            CharClass::LineTerminator => {
+                let lf = self.is_char(ch, 0x0A);
+                let cr = self.is_char(ch, 0x0D);
+                // Never true for a Latin-1 character.
+                let sep = self.in_range(ch, 0x2028, 0x2029);
+                let a = self.or(lf, cr);
+                self.or(a, sep)
+            }
+            CharClass::Not(c) => {
+                let v = self.in_class(ch, *c);
+                self.unop(Operator::I32Eqz, v, Type::I32)
+            }
+            CharClass::Everything => self.i32c(1),
+        }
+    }
+
+    fn skip_test(&mut self, ch: Value, test: &SkipTest) -> Value {
+        match *test {
+            SkipTest::Char(c) => self.is_char(ch, c),
+            SkipTest::CharAnd { value, mask } => self.masked_eq(ch, Masked { value, mask }),
+            SkipTest::CharOrChar(c1, c2) => {
+                let e1 = self.is_char(ch, c1);
+                let e2 = self.is_char(ch, c2);
+                self.or(e1, e2)
+            }
+            SkipTest::BitInTable(ref table) => self.bit_in_table(ch, table),
+            SkipTest::GtOrNotBitInTable(limit, ref table) => {
+                let lv = self.i32c(limit);
+                let gt = self.binop(Operator::I32GtU, ch, lv, Type::I32);
+                let bit = self.bit_in_table(ch, table);
+                let not_bit = self.unop(Operator::I32Eqz, bit, Type::I32);
+                self.or(gt, not_bit)
+            }
+        }
+    }
+
+    /// Whether `bound` holds for the current position.
+    fn in_bounds(&mut self, bound: Bound) -> Value {
+        // A negative position is a large unsigned one.
+        let pos = self.addk(self.cur_pos(), bound.off);
+        let op = if bound.end_ok {
+            Operator::I32LeU
+        } else {
+            Operator::I32LtU
+        };
+        self.binop(op, pos, self.len, Type::I32)
     }
 }
 
@@ -725,41 +659,39 @@ pub fn translate(
         return Err("output regs exceed total".to_string());
     }
 
-    // ---- pass 1: decode instruction stream, collect leaders + BT labels.
     let mut insns: Vec<Insn> = Vec::new();
+    let mut off = 0usize;
+    while off < bc.len() {
+        if off + 4 > bc.len() {
+            return Err("truncated instruction".to_string());
+        }
+        let (op, len) = format::decode(bc, off)?;
+        insns.push(Insn { op, off });
+        off += len;
+    }
+    translate_insns(module, sig, mem, ci_helper, inp, &insns)
+}
+
+/// Translate the decoded instructions `insns`. `inp.bytecode` is not used.
+fn translate_insns(
+    module: &Module,
+    sig: Signature,
+    mem: Memory,
+    ci_helper: Option<Func>,
+    inp: &RegexTranslateInput,
+    insns: &[Insn],
+) -> Result<FunctionBody, String> {
+    // ---- pass 1: collect leaders + BT labels.
     let mut leaders: Vec<u32> = vec![0];
     let mut bt_ids: HashMap<u32, u32> = HashMap::new();
     let mut bt_targets: Vec<u32> = Vec::new();
-    {
-        let mut off = 0usize;
-        while off < bc.len() {
-            if off + 4 > bc.len() {
-                return Err("truncated instruction".to_string());
-            }
-            let w0 = rd32(bc, off);
-            let op = (w0 & 0xff) as u8;
-            if op >= BC_COUNT {
-                return Err(format!("invalid opcode {} at {}", op, off));
-            }
-            let len = BC_LENGTHS[op as usize];
-            if off + len > bc.len() {
-                return Err("instruction overruns buffer".to_string());
-            }
-            let (labels, is_push) = label_operand_offsets(op);
-            for &lo in labels {
-                let t = rd32(bc, off + lo);
-                if t as usize >= bc.len() || t % 4 != 0 {
-                    return Err(format!("label target {} out of range", t));
-                }
-                leaders.push(t);
-                if is_push && !bt_ids.contains_key(&t) {
-                    let id = bt_targets.len() as u32;
-                    bt_ids.insert(t, id);
-                    bt_targets.push(t);
-                }
-            }
-            insns.push(Insn { op, w0, off });
-            off += len;
+    for insn in insns {
+        leaders.extend(insn.op.targets());
+        if let Op::PushBt(t) = insn.op {
+            bt_ids.entry(t).or_insert_with(|| {
+                bt_targets.push(t);
+                bt_targets.len() as u32 - 1
+            });
         }
     }
     if bt_targets.len() > MAX_BT_LABELS {
@@ -815,6 +747,8 @@ pub fn translate(
         blocks,
         bt_ids,
         bt_targets,
+        route_back: format::ROUTE_BACK,
+        off: 0,
         dispatch: None,
         retry_blk: None,
     };
@@ -829,9 +763,10 @@ pub fn translate(
         init.push(zero); // sp
         init.push(zero); // bt count
         for i in 0..inp.total_regs {
-            init.push(if i < inp.output_regs { minus1 } else { zero });
+            let unset = format::INIT_ALL_REGISTERS || i < inp.output_regs;
+            init.push(if unset { minus1 } else { zero });
         }
-        let first = cx.blocks[&0];
+        // The entry is a jump to offset 0, which `target` treats as backward.
         let have_prev = cx.binop(Operator::I32GtS, cx.start, zero, Type::I32);
         let ld_blk = cx.body.add_block();
         let nl_blk = cx.body.add_block();
@@ -852,40 +787,27 @@ pub fn translate(
         cx.cur = ld_blk;
         let prev_pos = cx.addk(cx.start, -1);
         let prev = cx.load_char(prev_pos);
-        let mut st_ld = init.clone();
-        st_ld[1] = prev;
-        cx.body.set_terminator(
-            ld_blk,
-            Terminator::Br {
-                target: BlockTarget {
-                    block: first,
-                    args: st_ld,
-                },
-            },
-        );
+        cx.st = init.clone();
+        cx.set_char(prev);
+        cx.goto(0)?;
         cx.cur = nl_blk;
         let nl = cx.i32c('\n' as u32);
-        let mut st_nl = init;
-        st_nl[1] = nl;
-        cx.body.set_terminator(
-            nl_blk,
-            Terminator::Br {
-                target: BlockTarget {
-                    block: first,
-                    args: st_nl,
-                },
-            },
-        );
+        cx.st = init;
+        cx.set_char(nl);
+        cx.goto(0)?;
     }
 
     // ---- pass 2: translate instructions linearly.
     let mut dead = true; // until we enter block 0
-    for &Insn { op, w0, off } in &insns {
-        let off32 = off as u32;
+    for Insn { op, off } in insns {
+        let off32 = *off as u32;
+        let prev_off = std::mem::replace(&mut cx.off, off32);
         if let Some(&blk) = cx.blocks.get(&off32) {
             if !dead {
                 // Fall through into the leader.
+                cx.off = prev_off;
                 let t = cx.target(off32)?;
+                cx.off = off32;
                 cx.body.set_terminator(cx.cur, Terminator::Br { target: t });
             }
             cx.cur = blk;
@@ -895,74 +817,72 @@ pub fn translate(
             continue;
         }
 
-        match op {
-            BC_BREAK => {
-                cx.ret(REGEX_STATUS_RETRY);
-                dead = true;
-            }
-            BC_PUSH_CP => {
+        match *op {
+            Op::Break => cx.ret(REGEX_STATUS_RETRY),
+            Op::PushCp => {
                 let v = cx.cur_pos();
                 cx.bt_push(v);
             }
-            BC_PUSH_BT => {
-                let lbl = rd32(bc, off + 4);
-                let id = *cx.bt_ids.get(&lbl).unwrap();
+            Op::PushBt(to) => {
+                let id = cx.bt_ids[&to];
                 let idv = cx.i32c(id);
                 cx.bt_push(idv);
             }
-            BC_PUSH_REGISTER => {
-                let r = packed_u(w0);
+            Op::PushReg(r) => {
                 cx.check_reg(r)?;
                 let v = cx.reg(r);
                 cx.bt_push(v);
             }
-            BC_SET_REGISTER => {
-                let r = packed_u(w0);
+            Op::SetReg(r, value) => {
                 cx.check_reg(r)?;
-                let v = cx.i32c(rd32(bc, off + 4));
+                let v = cx.i32c(value as u32);
                 cx.set_reg(r, v);
             }
-            BC_ADVANCE_REGISTER => {
-                let r = packed_u(w0);
+            Op::ClearRegs(from, to) => {
+                if from > to {
+                    return Err(format!("empty register range {from}..={to}"));
+                }
+                cx.check_reg(to)?;
+                let v = cx.i32c(u32::MAX);
+                for r in from..=to {
+                    cx.set_reg(r, v);
+                }
+            }
+            Op::AdvanceReg(r, by) => {
                 cx.check_reg(r)?;
-                let v = cx.addk(cx.reg(r), rd32(bc, off + 4) as i32);
+                let v = cx.addk(cx.reg(r), by);
                 cx.set_reg(r, v);
             }
-            BC_SET_REGISTER_TO_CP => {
-                let r = packed_u(w0);
+            Op::SetRegToCp(r, by) => {
                 cx.check_reg(r)?;
-                let v = cx.addk(cx.cur_pos(), rd32(bc, off + 4) as i32);
+                let v = cx.addk(cx.cur_pos(), by);
                 cx.set_reg(r, v);
             }
-            BC_SET_CP_TO_REGISTER => {
-                let r = packed_u(w0);
+            Op::SetCpToReg(r) => {
                 cx.check_reg(r)?;
                 let v = cx.reg(r);
                 cx.set_pos(v);
             }
-            BC_SET_REGISTER_TO_SP => {
-                let r = packed_u(w0);
+            Op::SetRegToSp(r) => {
                 cx.check_reg(r)?;
                 let v = cx.sp();
                 cx.set_reg(r, v);
             }
-            BC_SET_SP_TO_REGISTER => {
-                let r = packed_u(w0);
+            Op::SetSpToReg(r) => {
                 cx.check_reg(r)?;
                 let v = cx.reg(r);
                 cx.set_sp(v);
             }
-            BC_POP_CP => {
+            Op::PopCp => {
                 let v = cx.bt_pop();
                 cx.set_pos(v);
             }
-            BC_POP_REGISTER => {
-                let r = packed_u(w0);
+            Op::PopReg(r) => {
                 cx.check_reg(r)?;
                 let v = cx.bt_pop();
                 cx.set_reg(r, v);
             }
-            BC_POP_BT => {
+            Op::PopBt => {
                 // Backtrack budget: give up to the interpreter past it.
                 let cnt = cx.addk(cx.btcnt(), 1);
                 cx.set_btcnt(cnt);
@@ -970,204 +890,140 @@ pub fn translate(
                 let over = cx.binop(Operator::I32GeU, cnt, budget, Type::I32);
                 cx.retry_if(over);
                 let id = cx.bt_pop();
-                // Branch to the dispatcher with [id, state...].
-                if cx.dispatch.is_none() {
-                    let b = cx.body.add_block();
-                    let idp = cx.body.add_blockparam(b, Type::I32);
-                    let mut ps = Vec::with_capacity(nstate);
-                    for _ in 0..nstate {
-                        ps.push(cx.body.add_blockparam(b, Type::I32));
-                    }
-                    cx.dispatch = Some((b, idp, ps));
-                }
-                let dblk = cx.dispatch.as_ref().unwrap().0;
-                let mut args = vec![id];
-                args.extend(cx.st.iter().copied());
-                cx.body.set_terminator(
-                    cx.cur,
-                    Terminator::Br {
-                        target: BlockTarget { block: dblk, args },
-                    },
-                );
-                dead = true;
+                let target = cx.dispatch_target(id);
+                cx.body.set_terminator(cx.cur, Terminator::Br { target });
             }
-            BC_FAIL => {
-                cx.ret(REGEX_STATUS_FAILURE);
-                dead = true;
-            }
-            BC_SUCCEED => {
+            Op::Fail => cx.ret(REGEX_STATUS_FAILURE),
+            Op::Succeed => {
                 for k in 0..cx.output_regs {
                     let v = cx.reg(k);
                     cx.store_i32(cx.out_ptr, 4 * k, v);
                 }
                 cx.ret(REGEX_STATUS_SUCCESS);
-                dead = true;
             }
-            BC_ADVANCE_CP => {
-                let v = cx.addk(cx.cur_pos(), packed_s(w0));
+            Op::AdvanceCp(by) => {
+                let v = cx.addk(cx.cur_pos(), by);
                 cx.set_pos(v);
             }
-            BC_GOTO => {
-                cx.goto(rd32(bc, off + 4))?;
-                dead = true;
-            }
-            BC_ADVANCE_CP_AND_GOTO => {
-                let v = cx.addk(cx.cur_pos(), packed_s(w0));
+            Op::Goto(to) => cx.goto(to)?,
+            Op::AdvanceCpAndGoto(by, to) => {
+                let v = cx.addk(cx.cur_pos(), by);
                 cx.set_pos(v);
-                cx.goto(rd32(bc, off + 4))?;
-                dead = true;
+                cx.goto(to)?;
             }
-            BC_CHECK_FIXED_LENGTH => {
+            Op::CheckFixedLength(to) => {
                 // If current == tos: pop and jump; else fall through.
                 let tos = cx.bt_peek();
                 let eq = cx.binop(Operator::I32Eq, cx.cur_pos(), tos, Type::I32);
                 let sp1 = cx.addk(cx.sp(), -1);
                 let saved_sp = cx.sp();
                 cx.set_sp(sp1);
-                cx.cond_jump(eq, rd32(bc, off + 4))?;
+                cx.cond_jump(eq, to)?;
                 cx.set_sp(saved_sp);
             }
-            BC_LOAD_CURRENT_CHAR => {
-                let pos = cx.addk(cx.cur_pos(), packed_s(w0));
-                let oob = cx.binop(Operator::I32GeU, pos, cx.len, Type::I32);
-                cx.cond_jump(oob, rd32(bc, off + 4))?;
-                let c = cx.load_char(pos);
-                cx.set_char(c);
-            }
-            BC_LOAD_CURRENT_CHAR_UNCHECKED => {
-                let pos = cx.addk(cx.cur_pos(), packed_s(w0));
-                let c = cx.load_char(pos);
-                cx.set_char(c);
-            }
-            BC_LOAD_2_CURRENT_CHARS => {
-                let pos = cx.addk(cx.cur_pos(), packed_s(w0));
-                // pos + 2 > len || pos < 0, computed in 32-bit signed-safe
-                // space (guards len < 2 too).
-                let oob = cx.oob_span(pos, 2);
-                cx.cond_jump(oob, rd32(bc, off + 4))?;
-                let c = cx.load_2_chars(pos);
-                cx.set_char(c);
-            }
-            BC_LOAD_2_CURRENT_CHARS_UNCHECKED => {
-                let pos = cx.addk(cx.cur_pos(), packed_s(w0));
-                let c = cx.load_2_chars(pos);
-                cx.set_char(c);
-            }
-            BC_LOAD_4_CURRENT_CHARS => {
-                if inp.wide {
-                    return Err("LOAD_4_CURRENT_CHARS in wide program".to_string());
+            Op::Load { chars, off, oob } => {
+                if inp.wide && chars == 4 {
+                    return Err("4-character load in wide program".to_string());
                 }
-                let pos = cx.addk(cx.cur_pos(), packed_s(w0));
-                let oob = cx.oob_span(pos, 4);
-                cx.cond_jump(oob, rd32(bc, off + 4))?;
-                let c = cx.load_4_chars(pos);
-                cx.set_char(c);
-            }
-            BC_LOAD_4_CURRENT_CHARS_UNCHECKED => {
-                if inp.wide {
-                    return Err("LOAD_4_CURRENT_CHARS_UNCHECKED in wide program".to_string());
+                let pos = cx.addk(cx.cur_pos(), off);
+                if let Some(to) = oob {
+                    let out = if chars == 1 {
+                        cx.binop(Operator::I32GeU, pos, cx.len, Type::I32)
+                    } else {
+                        // pos + n > len || pos < 0, computed in 32-bit
+                        // signed-safe space (guards len < n too).
+                        cx.oob_span(pos, chars as i32)
+                    };
+                    cx.cond_jump(out, to)?;
                 }
-                let pos = cx.addk(cx.cur_pos(), packed_s(w0));
-                let c = cx.load_4_chars(pos);
+                let c = match chars {
+                    1 => cx.load_char(pos),
+                    2 => cx.load_2_chars(pos),
+                    _ => cx.load_4_chars(pos),
+                };
                 cx.set_char(c);
             }
-            BC_CHECK_CHAR | BC_CHECK_NOT_CHAR => {
-                let c = cx.i32c(packed_u(w0));
-                let eq = cx.binop(Operator::I32Eq, c, cx.cur_char(), Type::I32);
-                cx.cond_jump_polar(op == BC_CHECK_CHAR, eq, rd32(bc, off + 4))?;
+            Op::Check {
+                value,
+                minus,
+                mask,
+                jump_if_eq,
+                to,
+            } => {
+                let mut c = cx.cur_char();
+                if minus != 0 {
+                    let mv = cx.i32c(minus);
+                    c = cx.binop(Operator::I32Sub, c, mv, Type::I32);
+                }
+                let eq = match mask {
+                    Some(mask) => cx.masked_eq(c, Masked { value, mask }),
+                    None => cx.is_char(c, value),
+                };
+                cx.cond_jump_polar(jump_if_eq, eq, to)?;
             }
-            BC_CHECK_4_CHARS | BC_CHECK_NOT_4_CHARS => {
-                let c = cx.i32c(rd32(bc, off + 4));
-                let eq = cx.binop(Operator::I32Eq, c, cx.cur_char(), Type::I32);
-                cx.cond_jump_polar(op == BC_CHECK_4_CHARS, eq, rd32(bc, off + 8))?;
-            }
-            BC_AND_CHECK_CHAR | BC_AND_CHECK_NOT_CHAR => {
-                let c = cx.i32c(packed_u(w0));
-                let mask = cx.i32c(rd32(bc, off + 4));
-                let masked = cx.binop(Operator::I32And, cx.cur_char(), mask, Type::I32);
-                let eq = cx.binop(Operator::I32Eq, c, masked, Type::I32);
-                cx.cond_jump_polar(op == BC_AND_CHECK_CHAR, eq, rd32(bc, off + 8))?;
-            }
-            BC_AND_CHECK_4_CHARS | BC_AND_CHECK_NOT_4_CHARS => {
-                let c = cx.i32c(rd32(bc, off + 4));
-                let mask = cx.i32c(rd32(bc, off + 8));
-                let masked = cx.binop(Operator::I32And, cx.cur_char(), mask, Type::I32);
-                let eq = cx.binop(Operator::I32Eq, c, masked, Type::I32);
-                cx.cond_jump_polar(op == BC_AND_CHECK_4_CHARS, eq, rd32(bc, off + 12))?;
-            }
-            BC_MINUS_AND_CHECK_NOT_CHAR => {
-                let c = cx.i32c(packed_u(w0));
-                let minus = cx.i32c(rd16(bc, off + 4));
-                let mask = cx.i32c(rd16(bc, off + 6));
-                let sub = cx.binop(Operator::I32Sub, cx.cur_char(), minus, Type::I32);
-                let masked = cx.binop(Operator::I32And, sub, mask, Type::I32);
-                let ne = cx.binop(Operator::I32Ne, c, masked, Type::I32);
-                cx.cond_jump(ne, rd32(bc, off + 8))?;
-            }
-            BC_CHECK_CHAR_IN_RANGE | BC_CHECK_CHAR_NOT_IN_RANGE => {
-                let from = cx.i32c(rd16(bc, off + 4));
-                let to = cx.i32c(rd16(bc, off + 6));
-                let ge = cx.binop(Operator::I32GeU, cx.cur_char(), from, Type::I32);
-                let le = cx.binop(Operator::I32LeU, cx.cur_char(), to, Type::I32);
+            Op::CheckRange {
+                from,
+                until,
+                jump_if_in,
+                to,
+            } => {
+                let fromv = cx.i32c(from);
+                let untilv = cx.i32c(until);
+                let ge = cx.binop(Operator::I32GeU, cx.cur_char(), fromv, Type::I32);
+                let le = cx.binop(Operator::I32LeU, cx.cur_char(), untilv, Type::I32);
                 let inr = cx.binop(Operator::I32And, ge, le, Type::I32);
-                cx.cond_jump_polar(op == BC_CHECK_CHAR_IN_RANGE, inr, rd32(bc, off + 8))?;
+                cx.cond_jump_polar(jump_if_in, inr, to)?;
             }
-            BC_CHECK_BIT_IN_TABLE => {
-                let bit = cx.bit_in_table(&bc[off + 8..off + 24]);
-                cx.cond_jump(bit, rd32(bc, off + 4))?;
+            Op::CheckBitInTable(ref table, to) => {
+                let bit = cx.bit_in_table(cx.cur_char(), table);
+                cx.cond_jump(bit, to)?;
             }
-            BC_CHECK_LT => {
-                let limit = cx.i32c(packed_u(w0));
+            Op::CheckLt(limit, to) => {
+                let limit = cx.i32c(limit);
                 let lt = cx.binop(Operator::I32LtU, cx.cur_char(), limit, Type::I32);
-                cx.cond_jump(lt, rd32(bc, off + 4))?;
+                cx.cond_jump(lt, to)?;
             }
-            BC_CHECK_GT => {
-                let limit = cx.i32c(packed_u(w0));
+            Op::CheckGt(limit, to) => {
+                let limit = cx.i32c(limit);
                 let gt = cx.binop(Operator::I32GtU, cx.cur_char(), limit, Type::I32);
-                cx.cond_jump(gt, rd32(bc, off + 4))?;
+                cx.cond_jump(gt, to)?;
             }
-            BC_CHECK_REGISTER_LT => {
-                let r = packed_u(w0);
+            Op::CheckClass(class, to) => {
+                if inp.wide && class == CharClass::Latin1Whitespace {
+                    return Err("Latin-1 whitespace check in wide program".to_string());
+                }
+                let hit = cx.in_class(cx.cur_char(), class);
+                cx.cond_jump_inv(hit, to)?;
+            }
+            Op::RegLt(r, comparand, to) => {
                 cx.check_reg(r)?;
-                let c = cx.i32c(rd32(bc, off + 4));
+                let c = cx.i32c(comparand as u32);
                 let lt = cx.binop(Operator::I32LtS, cx.reg(r), c, Type::I32);
-                cx.cond_jump(lt, rd32(bc, off + 8))?;
+                cx.cond_jump(lt, to)?;
             }
-            BC_CHECK_REGISTER_GE => {
-                let r = packed_u(w0);
+            Op::RegGe(r, comparand, to) => {
                 cx.check_reg(r)?;
-                let c = cx.i32c(rd32(bc, off + 4));
+                let c = cx.i32c(comparand as u32);
                 let ge = cx.binop(Operator::I32GeS, cx.reg(r), c, Type::I32);
-                cx.cond_jump(ge, rd32(bc, off + 8))?;
+                cx.cond_jump(ge, to)?;
             }
-            BC_CHECK_REGISTER_EQ_POS => {
-                let r = packed_u(w0);
+            Op::RegEqPos(r, to) => {
                 cx.check_reg(r)?;
                 let eq = cx.binop(Operator::I32Eq, cx.reg(r), cx.cur_pos(), Type::I32);
-                cx.cond_jump(eq, rd32(bc, off + 4))?;
+                cx.cond_jump(eq, to)?;
             }
-            BC_CHECK_NOT_REGS_EQUAL => {
-                let r1 = packed_u(w0);
-                let r2 = rd32(bc, off + 4);
+            Op::RegsNotEqual(r1, r2, to) => {
                 cx.check_reg(r1)?;
                 cx.check_reg(r2)?;
                 let eq = cx.binop(Operator::I32Eq, cx.reg(r1), cx.reg(r2), Type::I32);
-                cx.cond_jump_inv(eq, rd32(bc, off + 8))?;
+                cx.cond_jump_inv(eq, to)?;
             }
-            BC_CHECK_AT_START => {
-                let pos = cx.addk(cx.cur_pos(), packed_s(w0));
-                let z = cx.i32c(0);
-                let at = cx.binop(Operator::I32Eq, pos, z, Type::I32);
-                cx.cond_jump(at, rd32(bc, off + 4))?;
+            Op::CheckAtStart(by, to) | Op::CheckNotAtStart(by, to) => {
+                let pos = cx.addk(cx.cur_pos(), by);
+                let at = cx.is_char(pos, 0);
+                cx.cond_jump_polar(matches!(op, Op::CheckAtStart(..)), at, to)?;
             }
-            BC_CHECK_NOT_AT_START => {
-                let pos = cx.addk(cx.cur_pos(), packed_s(w0));
-                let z = cx.i32c(0);
-                let at = cx.binop(Operator::I32Eq, pos, z, Type::I32);
-                cx.cond_jump_inv(at, rd32(bc, off + 4))?;
-            }
-            BC_SET_CURRENT_POSITION_FROM_END => {
-                let by = packed_u(w0) as i32;
+            Op::SetCpFromEnd(by) => {
                 // if (len - current > by) { current = len - by;
                 //                           current_char = subject[current-1]; }
                 let diff = cx.binop(Operator::I32Sub, cx.len, cx.cur_pos(), Type::I32);
@@ -1208,147 +1064,39 @@ pub fn translate(
                 cx.set_pos(jp_pos);
                 cx.set_char(jp_char);
             }
-            BC_CHECK_CURRENT_POSITION => {
-                let pos = cx.addk(cx.cur_pos(), packed_s(w0));
-                // pos > len || pos < 0  ==  (u32)pos > (u32)len.
-                let oob = cx.binop(Operator::I32GtU, pos, cx.len, Type::I32);
-                cx.cond_jump(oob, rd32(bc, off + 4))?;
+            Op::CheckPosition(bound, to) => {
+                let ok = cx.in_bounds(bound);
+                cx.cond_jump_inv(ok, to)?;
             }
-            BC_CHECK_NOT_BACK_REF
-            | BC_CHECK_NOT_BACK_REF_BACKWARD
-            | BC_CHECK_NOT_BACK_REF_NO_CASE
-            | BC_CHECK_NOT_BACK_REF_NO_CASE_UNICODE
-            | BC_CHECK_NOT_BACK_REF_NO_CASE_BACKWARD
-            | BC_CHECK_NOT_BACK_REF_NO_CASE_UNICODE_BACKWARD => {
-                emit_backref(&mut cx, op, w0, rd32(bc, off + 4))?;
+            Op::BackRef {
+                reg,
+                no_case,
+                unicode,
+                backward,
+                to,
+            } => emit_backref(&mut cx, reg, no_case, unicode, backward, to)?,
+            Op::Skip {
+                off,
+                advance,
+                bound,
+                ref test,
+                on_match,
+                on_no_match,
+            } => {
+                let hdr = cx.loop_header();
+                let ok = cx.in_bounds(bound);
+                cx.cond_jump_inv(ok, on_no_match)?;
+                let pos = cx.addk(cx.cur_pos(), off);
+                let ch = cx.load_char(pos);
+                cx.set_char(ch);
+                let hit = cx.skip_test(ch, test);
+                cx.cond_jump(hit, on_match)?;
+                cx.advance_to(hdr, advance);
             }
-            BC_SKIP_UNTIL_CHAR => {
-                let load_off = packed_s(w0);
-                let advance = rd16(bc, off + 4) as u16 as i16 as i32;
-                let c = rd16(bc, off + 6);
-                emit_skip_loop(
-                    &mut cx,
-                    load_off,
-                    advance,
-                    SkipBound::InBounds,
-                    rd32(bc, off + 8),
-                    rd32(bc, off + 12),
-                    |cx, ch| {
-                        let cv = cx.i32c(c);
-                        cx.binop(Operator::I32Eq, cv, ch, Type::I32)
-                    },
-                )?;
-            }
-            BC_SKIP_UNTIL_CHAR_AND => {
-                let load_off = packed_s(w0);
-                let advance = rd16(bc, off + 4) as u16 as i16 as i32;
-                let c = rd16(bc, off + 6);
-                let mask = rd32(bc, off + 8);
-                let max_off = rd32(bc, off + 12) as i32;
-                emit_skip_loop(
-                    &mut cx,
-                    load_off,
-                    advance,
-                    SkipBound::MaxOffset(max_off),
-                    rd32(bc, off + 16),
-                    rd32(bc, off + 20),
-                    |cx, ch| {
-                        let mv = cx.i32c(mask);
-                        let masked = cx.binop(Operator::I32And, ch, mv, Type::I32);
-                        let cv = cx.i32c(c);
-                        cx.binop(Operator::I32Eq, cv, masked, Type::I32)
-                    },
-                )?;
-            }
-            BC_SKIP_UNTIL_CHAR_POS_CHECKED => {
-                let load_off = packed_s(w0);
-                let advance = rd16(bc, off + 4) as u16 as i16 as i32;
-                let c = rd16(bc, off + 6);
-                let max_off = rd32(bc, off + 8) as i32;
-                emit_skip_loop(
-                    &mut cx,
-                    load_off,
-                    advance,
-                    SkipBound::MaxOffset(max_off),
-                    rd32(bc, off + 12),
-                    rd32(bc, off + 16),
-                    |cx, ch| {
-                        let cv = cx.i32c(c);
-                        cx.binop(Operator::I32Eq, cv, ch, Type::I32)
-                    },
-                )?;
-            }
-            BC_SKIP_UNTIL_CHAR_OR_CHAR => {
-                let load_off = packed_s(w0);
-                let advance = rd32(bc, off + 4) as i32;
-                let c1 = rd16(bc, off + 8);
-                let c2 = rd16(bc, off + 10);
-                emit_skip_loop(
-                    &mut cx,
-                    load_off,
-                    advance,
-                    SkipBound::InBounds,
-                    rd32(bc, off + 12),
-                    rd32(bc, off + 16),
-                    |cx, ch| {
-                        let cv1 = cx.i32c(c1);
-                        let cv2 = cx.i32c(c2);
-                        let e1 = cx.binop(Operator::I32Eq, cv1, ch, Type::I32);
-                        let e2 = cx.binop(Operator::I32Eq, cv2, ch, Type::I32);
-                        cx.binop(Operator::I32Or, e1, e2, Type::I32)
-                    },
-                )?;
-            }
-            BC_SKIP_UNTIL_BIT_IN_TABLE => {
-                let load_off = packed_s(w0);
-                let advance = rd32(bc, off + 4) as i32;
-                let table: Vec<u8> = bc[off + 8..off + 24].to_vec();
-                emit_skip_loop(
-                    &mut cx,
-                    load_off,
-                    advance,
-                    SkipBound::InBounds,
-                    rd32(bc, off + 24),
-                    rd32(bc, off + 28),
-                    move |cx, ch| {
-                        let saved = cx.st[1];
-                        cx.st[1] = ch;
-                        let bit = cx.bit_in_table(&table);
-                        cx.st[1] = saved;
-                        bit
-                    },
-                )?;
-            }
-            BC_SKIP_UNTIL_GT_OR_NOT_BIT_IN_TABLE => {
-                let load_off = packed_s(w0);
-                let advance = rd16(bc, off + 4) as u16 as i16 as i32;
-                let limit = rd16(bc, off + 6);
-                let table: Vec<u8> = bc[off + 8..off + 24].to_vec();
-                emit_skip_loop(
-                    &mut cx,
-                    load_off,
-                    advance,
-                    SkipBound::InBounds,
-                    rd32(bc, off + 24),
-                    rd32(bc, off + 28),
-                    move |cx, ch| {
-                        let lv = cx.i32c(limit);
-                        let gt = cx.binop(Operator::I32GtU, ch, lv, Type::I32);
-                        let saved = cx.st[1];
-                        cx.st[1] = ch;
-                        let bit = cx.bit_in_table(&table);
-                        cx.st[1] = saved;
-                        let one = cx.i32c(1);
-                        let nbit = cx.binop(Operator::I32Xor, bit, one, Type::I32);
-                        cx.binop(Operator::I32Or, gt, nbit, Type::I32)
-                    },
-                )?;
-            }
-            _ => {
-                return Err(format!("unhandled opcode {}", op));
-            }
+            Op::SkipMasked(ref skip) => emit_skip_masked(&mut cx, skip)?,
+            Op::SkipMasked3(ref skip) => emit_skip_masked3(&mut cx, skip)?,
         }
-        if is_unconditional(op) {
+        if op.is_unconditional() {
             dead = true;
         }
     }
@@ -1388,91 +1136,154 @@ pub fn translate(
     Ok(cx.body)
 }
 
-enum SkipBound {
-    /// while (0 <= current+load_off < len)
-    InBounds,
-    /// while ((u32)(current + max_off) <= (u32)len)
-    MaxOffset(i32),
+impl Ctx {
+    /// Continue in a new loop header, whose parameters are the position and the
+    /// current character. Everything else is invariant in the skip loops.
+    fn loop_header(&mut self) -> Block {
+        let hdr = self.body.add_block();
+        let pos = self.body.add_blockparam(hdr, Type::I32);
+        let ch = self.body.add_blockparam(hdr, Type::I32);
+        self.advance_to(hdr, 0);
+        self.cur = hdr;
+        self.set_pos(pos);
+        self.set_char(ch);
+        hdr
+    }
+
+    /// Advance the position by `by` and jump to the loop header `hdr`. Emission
+    /// must continue in another block.
+    fn advance_to(&mut self, hdr: Block, by: i32) {
+        let next = self.addk(self.cur_pos(), by);
+        let args = vec![next, self.cur_char()];
+        self.body.set_terminator(
+            self.cur,
+            Terminator::Br {
+                target: BlockTarget { block: hdr, args },
+            },
+        );
+    }
+
+    /// Branch on `cond` and continue where it is true. Returns the block for
+    /// false, which the caller must emit.
+    fn branch(&mut self, cond: Value) -> Block {
+        let (yes, no) = (self.body.add_block(), self.body.add_block());
+        self.body.set_terminator(
+            self.cur,
+            Terminator::CondBr {
+                cond,
+                if_true: BlockTarget {
+                    block: yes,
+                    args: vec![],
+                },
+                if_false: BlockTarget {
+                    block: no,
+                    args: vec![],
+                },
+            },
+        );
+        self.cur = yes;
+        no
+    }
+
+    fn load_masked_chars(&mut self, off: i32) -> Result<Value, String> {
+        if self.wide {
+            return Err("4-character skip loop in wide program".to_string());
+        }
+        let pos = self.addk(self.cur_pos(), off);
+        let ch = self.load_4_chars(pos);
+        self.set_char(ch);
+        Ok(ch)
+    }
 }
 
-/// Shared shape of the SKIP_UNTIL_* fused scan loops.
-fn emit_skip_loop(
-    cx: &mut Ctx,
-    load_off: i32,
-    advance: i32,
-    bound: SkipBound,
-    on_match: u32,
-    on_no_match: u32,
-    mut test: impl FnMut(&mut Ctx, Value) -> Value,
-) -> Result<(), String> {
-    // Loop header carries (current, current_char); everything else is
-    // invariant across the scan.
-    let hdr = cx.body.add_block();
-    let h_pos = cx.body.add_blockparam(hdr, Type::I32);
-    let h_char = cx.body.add_blockparam(hdr, Type::I32);
-    cx.body.set_terminator(
-        cx.cur,
-        Terminator::Br {
-            target: BlockTarget {
-                block: hdr,
-                args: vec![cx.cur_pos(), cx.cur_char()],
-            },
-        },
-    );
-    cx.cur = hdr;
-    cx.set_pos(h_pos);
-    cx.set_char(h_char);
-
-    let in_bounds = match bound {
-        SkipBound::InBounds => {
-            let pos = cx.addk(h_pos, load_off);
-            cx.binop(Operator::I32LtU, pos, cx.len, Type::I32)
-        }
-        SkipBound::MaxOffset(mo) => {
-            let pos = cx.addk(h_pos, mo);
-            cx.binop(Operator::I32LeU, pos, cx.len, Type::I32)
-        }
-    };
-    // Out of bounds -> on_no_match with the (advanced) current position.
-    cx.cond_jump_inv(in_bounds, on_no_match)?;
-
-    let load_pos = cx.addk(h_pos, load_off);
-    let ch = cx.load_char(load_pos);
-    cx.set_char(ch);
-    let hit = test(cx, ch);
-    cx.cond_jump(hit, on_match)?;
-
-    // Advance and continue the scan.
-    let next = cx.addk(h_pos, advance);
-    cx.body.set_terminator(
-        cx.cur,
-        Terminator::Br {
-            target: BlockTarget {
-                block: hdr,
-                args: vec![next, ch],
-            },
-        },
-    );
-    // Emission continues nowhere: the loop is closed. Mark by switching to a
-    // fresh unreachable-free path: the caller sets `dead` for skip ops.
+fn emit_skip_masked(cx: &mut Ctx, skip: &SkipMasked) -> Result<(), String> {
+    let hdr = cx.loop_header();
+    let ok = cx.in_bounds(Bound {
+        off: skip.max_off,
+        end_ok: false,
+    });
+    cx.cond_jump_inv(ok, skip.on_failure)?;
+    let ch = cx.load_masked_chars(skip.off)?;
+    let both = cx.masked_eq(ch, skip.both);
+    let next = cx.branch(both);
+    for (test, to) in [skip.first, skip.second] {
+        let hit = cx.masked_eq(ch, test);
+        cx.cond_jump(hit, to)?;
+    }
+    cx.advance_to(hdr, skip.advance);
+    cx.cur = next;
+    cx.advance_to(hdr, skip.advance);
     Ok(())
 }
 
-/// CHECK_NOT_BACK_REF family. `target` is the on-mismatch label.
-fn emit_backref(cx: &mut Ctx, op: u8, w0: u32, target_off: u32) -> Result<(), String> {
-    let backward = matches!(
-        op,
-        BC_CHECK_NOT_BACK_REF_BACKWARD
-            | BC_CHECK_NOT_BACK_REF_NO_CASE_BACKWARD
-            | BC_CHECK_NOT_BACK_REF_NO_CASE_UNICODE_BACKWARD
-    );
-    let no_case = op != BC_CHECK_NOT_BACK_REF && op != BC_CHECK_NOT_BACK_REF_BACKWARD;
-    let unicode = matches!(
-        op,
-        BC_CHECK_NOT_BACK_REF_NO_CASE_UNICODE | BC_CHECK_NOT_BACK_REF_NO_CASE_UNICODE_BACKWARD
-    );
+fn emit_skip_masked3(cx: &mut Ctx, skip: &SkipMasked3) -> Result<(), String> {
+    let outer = cx.loop_header();
 
-    let r = packed_u(w0);
+    // Skip to a character in the table, or to the end.
+    let inner = cx.loop_header();
+    let found = cx.body.add_block();
+    let pos = cx.body.add_blockparam(found, Type::I32);
+    let ch = cx.body.add_blockparam(found, Type::I32);
+    let ok = cx.in_bounds(Bound {
+        off: skip.table_off,
+        end_ok: false,
+    });
+    let end = cx.branch(ok);
+    let load_pos = cx.addk(cx.cur_pos(), skip.table_off);
+    let loaded = cx.load_char(load_pos);
+    let at_end = cx.st.clone();
+    cx.set_char(loaded);
+    let hit = cx.bit_in_table(loaded, &skip.table);
+    let miss = cx.branch(hit);
+    cx.advance_to(found, 0);
+    cx.cur = miss;
+    cx.advance_to(inner, skip.table_advance);
+    cx.cur = end;
+    cx.st = at_end;
+    cx.advance_to(found, 0);
+    cx.cur = found;
+    cx.set_pos(pos);
+    cx.set_char(ch);
+
+    let ok = cx.in_bounds(Bound {
+        off: skip.check_off,
+        end_ok: false,
+    });
+    cx.cond_jump_inv(ok, skip.on_failure)?;
+    let ch = cx.load_masked_chars(skip.pre_off)?;
+    let state = cx.st.clone();
+    let hit = cx.masked_eq(ch, skip.pre);
+    let no_pre = cx.branch(hit);
+
+    let pos = cx.addk(cx.cur_pos(), skip.off);
+    let oob = cx.oob_span(pos, 4);
+    let in_subject = cx.unop(Operator::I32Eqz, oob, Type::I32);
+    let too_short = cx.branch(in_subject);
+    let ch = cx.load_masked_chars(skip.off)?;
+    for (test, to) in skip.tests {
+        let hit = cx.masked_eq(ch, test);
+        cx.cond_jump(hit, to)?;
+    }
+    cx.advance_to(outer, skip.advance);
+
+    for block in [no_pre, too_short] {
+        cx.cur = block;
+        cx.st = state.clone();
+        cx.advance_to(outer, skip.advance);
+    }
+    Ok(())
+}
+
+/// Check a back reference to the capture in registers `r` and `r + 1`.
+/// `target_off` is the on-mismatch label.
+fn emit_backref(
+    cx: &mut Ctx,
+    r: u32,
+    no_case: bool,
+    unicode: bool,
+    backward: bool,
+    target_off: u32,
+) -> Result<(), String> {
     cx.check_reg(r)?;
     cx.check_reg(r + 1)?;
     let from = cx.reg(r);
@@ -1638,4 +1449,340 @@ fn emit_backref(cx: &mut Ctx, op: u8, w0: u32, target_off: u32) -> Result<(), St
     cx.cur = join;
     cx.set_pos(jp_pos);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use waffle::{ConstVal, FuncDecl, InterpContext, InterpResult, MemoryData, SignatureData};
+
+    const INPUT: usize = 1024;
+    const OUTPUT: usize = 256;
+    const STACK: usize = 512;
+    const STACK_LEN: u32 = 32;
+
+    /// The status and output registers of a match with `ops`, whose offsets are
+    /// their indices.
+    fn run(ops: Vec<Op>, regs: u32, wide: bool, subject: &[u16], start: u32) -> (u32, Vec<i32>) {
+        let mut m = Module::empty();
+        let mem = m.memories.push(MemoryData {
+            initial_pages: 1,
+            maximum_pages: Some(1),
+            segments: vec![],
+        });
+        let sig = m.signatures.push(SignatureData {
+            params: vec![Type::I32; 6],
+            returns: vec![Type::I32],
+        });
+        let insns: Vec<Insn> = ops
+            .into_iter()
+            .enumerate()
+            .map(|(off, op)| Insn { op, off })
+            .collect();
+        let inp = RegexTranslateInput {
+            bytecode: &[],
+            wide,
+            total_regs: regs,
+            output_regs: regs,
+        };
+        let body = translate_insns(&m, sig, mem, None, &inp, &insns).unwrap();
+        body.validate().unwrap();
+        assert!(!format::ROUTE_BACK || body.verify_reducible().is_ok());
+        let f = m.funcs.push(FuncDecl::Body(sig, "matcher".into(), body));
+        let mut cx = InterpContext::new(&m).unwrap();
+        cx.fuel = 1 << 20;
+        let bytes: Vec<u8> = subject
+            .iter()
+            .flat_map(|&c| {
+                let b = c.to_le_bytes();
+                b[..if wide { 2 } else { 1 }].to_vec()
+            })
+            .collect();
+        cx.memories[mem].data[INPUT..INPUT + bytes.len()].copy_from_slice(&bytes);
+        let args = [
+            INPUT as u32,
+            subject.len() as u32,
+            start,
+            OUTPUT as u32,
+            STACK as u32,
+            STACK_LEN,
+        ]
+        .map(ConstVal::I32);
+        let InterpResult::Ok(vals) = cx.call(&m, f, &args) else {
+            panic!("trap or out of fuel");
+        };
+        let ConstVal::I32(status) = vals[0] else {
+            panic!("not an i32");
+        };
+        let out = (0..regs as usize)
+            .map(|r| insn::rd32(&cx.memories[mem].data, OUTPUT + 4 * r) as i32)
+            .collect();
+        (status, out)
+    }
+
+    /// Where `arm(k)` is the target number `k` of an instruction.
+    fn arm(k: u32) -> u32 {
+        2 + 3 * k
+    }
+
+    /// Run `op`, whose targets are `arm(1)..=arm(n)`. Returns the number of the
+    /// target it jumped to, or 0 if it fell through, and the new position.
+    fn taken(op: Op, n: u32, wide: bool, subject: &[u16], start: u32) -> (i32, i32) {
+        let mut ops = vec![op, Op::Goto(arm(0))];
+        for k in 0..=n {
+            ops.extend([Op::SetReg(0, k as i32), Op::SetRegToCp(1, 0), Op::Succeed]);
+        }
+        let (status, out) = run(ops, 2, wide, subject, start);
+        assert_eq!(status, REGEX_STATUS_SUCCESS);
+        (out[0], out[1])
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: u32) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 33) as u32 % n
+        }
+
+        /// A string over a small alphabet, so that the tests below often match.
+        fn subject(&mut self, max: u32) -> Vec<u16> {
+            let len = self.below(max + 1);
+            (0..len)
+                .map(|_| u16::from(b'a') + self.below(3) as u16)
+                .collect()
+        }
+
+        fn masked(&mut self) -> Masked {
+            let mut m = Masked { value: 0, mask: 0 };
+            for k in 0..4 {
+                if self.below(2) == 0 {
+                    m.mask |= 0xff << (8 * k);
+                    m.value |= (u32::from(b'a') + self.below(3)) << (8 * k);
+                }
+            }
+            m
+        }
+    }
+
+    fn load4(s: &[u16], at: i32) -> u32 {
+        (0..4)
+            .map(|k| u32::from(s[at as usize + k]) << (8 * k))
+            .sum()
+    }
+
+    fn matches(c: u32, m: Masked) -> bool {
+        c & m.mask == m.value
+    }
+
+    fn table(chars: &[u8]) -> [u8; 16] {
+        let mut t = [0; 16];
+        for c in chars {
+            t[usize::from(c & 127) >> 3] |= 1 << (c & 7);
+        }
+        t
+    }
+
+    /// `SkipUntilOneOfMasked` in the engine's interpreter.
+    fn skip_masked(s: &SkipMasked, subject: &[u16], mut pos: i32) -> (i32, i32) {
+        while pos + s.max_off < subject.len() as i32 {
+            let c = load4(subject, pos + s.off);
+            if matches(c, s.both) {
+                if matches(c, s.first.0) {
+                    return (1, pos);
+                }
+                if matches(c, s.second.0) {
+                    return (2, pos);
+                }
+            }
+            pos += s.advance;
+        }
+        (3, pos)
+    }
+
+    /// `SkipUntilOneOfMasked3` in the engine's interpreter.
+    fn skip_masked3(s: &SkipMasked3, subject: &[u16], mut pos: i32) -> (i32, i32) {
+        let len = subject.len() as i32;
+        loop {
+            while pos + s.table_off < len {
+                let c = subject[(pos + s.table_off) as usize] & 127;
+                if s.table[usize::from(c >> 3)] & (1 << (c & 7)) != 0 {
+                    break;
+                }
+                pos += s.table_advance;
+            }
+            if pos + s.check_off >= len {
+                return (4, pos);
+            }
+            if matches(load4(subject, pos + s.pre_off), s.pre) && pos + s.off + 4 <= len {
+                let c = load4(subject, pos + s.off);
+                for (k, &(test, _)) in s.tests.iter().enumerate() {
+                    if matches(c, test) {
+                        return (k as i32 + 1, pos);
+                    }
+                }
+            }
+            pos += s.advance;
+        }
+    }
+
+    #[test]
+    fn skip_masked_matches_the_interpreter() {
+        let mut rng = Rng(1);
+        let mut seen = [0; 4];
+        for _ in 0..3000 {
+            let off = rng.below(3) as i32;
+            let skip = SkipMasked {
+                off,
+                advance: 1 + rng.below(3) as i32,
+                max_off: off + 3 + rng.below(2) as i32,
+                both: rng.masked(),
+                first: (rng.masked(), arm(1)),
+                second: (rng.masked(), arm(2)),
+                on_failure: arm(3),
+            };
+            let subject = rng.subject(20);
+            let start = rng.below(subject.len() as u32 + 1);
+            let want = skip_masked(&skip, &subject, start as i32);
+            seen[want.0 as usize] += 1;
+            let op = Op::SkipMasked(Box::new(skip.clone()));
+            let got = taken(op, 3, false, &subject, start);
+            assert_eq!(got, want, "{skip:?} on {subject:?} from {start}");
+        }
+        assert!(seen[1..].iter().all(|&n| n > 50), "{seen:?}");
+    }
+
+    #[test]
+    fn skip_masked3_matches_the_interpreter() {
+        let mut rng = Rng(2);
+        let mut seen = [0; 5];
+        for _ in 0..5000 {
+            let pre_off = rng.below(3) as i32;
+            let skip = SkipMasked3 {
+                table: table(&b"abc"[rng.below(3) as usize..]),
+                table_off: rng.below(3) as i32,
+                table_advance: 1 + rng.below(3) as i32,
+                check_off: pre_off + 3 + rng.below(2) as i32,
+                on_failure: arm(4),
+                pre_off,
+                pre: rng.masked(),
+                off: rng.below(8) as i32,
+                tests: [1, 2, 3].map(|k| (rng.masked(), arm(k))),
+                advance: 1 + rng.below(3) as i32,
+            };
+            let subject = rng.subject(24);
+            let start = rng.below(subject.len() as u32 + 1);
+            let want = skip_masked3(&skip, &subject, start as i32);
+            seen[want.0 as usize] += 1;
+            let op = Op::SkipMasked3(Box::new(skip.clone()));
+            let got = taken(op, 4, false, &subject, start);
+            assert_eq!(got, want, "{skip:?} on {subject:?} from {start}");
+        }
+        assert!(seen[1..].iter().all(|&n| n > 50), "{seen:?}");
+    }
+
+    #[test]
+    fn character_classes() {
+        let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let is_newline = |c: char| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}');
+        let is_latin1_space = |c: char| matches!(c, '\t'..='\r' | ' ' | '\u{A0}');
+        let classes: [(CharClass, &dyn Fn(char) -> bool); 7] = [
+            (CharClass::Word, &is_word),
+            (CharClass::Not(&CharClass::Word), &|c| !is_word(c)),
+            (CharClass::Digit, &|c| c.is_ascii_digit()),
+            (CharClass::Not(&CharClass::Digit), &|c| !c.is_ascii_digit()),
+            (CharClass::LineTerminator, &is_newline),
+            (CharClass::Not(&CharClass::LineTerminator), &|c| {
+                !is_newline(c)
+            }),
+            (CharClass::Everything, &|_| true),
+        ];
+        // The initial current character is the one before the start.
+        let in_class = |class, wide, c: u16| {
+            let op = Op::CheckClass(class, arm(1));
+            taken(op, 1, wide, &[c], 1).0 == 0
+        };
+        let wide_chars = [
+            0x100, 0x130, 0x141, 0x17F, 0x212A, 0x2027, 0x2028, 0x2029, 0x202A, 0xFFFF,
+        ];
+        for c in (0..256).chain(wide_chars) {
+            let ch = char::from_u32(u32::from(c)).unwrap();
+            for (class, want) in classes {
+                assert_eq!(in_class(class, true, c), want(ch), "{class:?} {c:#x}");
+                if c < 256 {
+                    assert_eq!(in_class(class, false, c), want(ch), "{class:?} {c:#x}");
+                }
+            }
+            if c < 256 {
+                let space = in_class(CharClass::Latin1Whitespace, false, c);
+                assert_eq!(space, is_latin1_space(ch), "{c:#x}");
+            }
+        }
+    }
+
+    /// `/^(?:a|b)*?c/`-like: a loop that is entered both directly and by
+    /// backtracking into its middle.
+    #[test]
+    fn backtracks_into_a_loop() {
+        let check = |c: char, to| Op::Check {
+            value: u32::from(c),
+            minus: 0,
+            mask: None,
+            jump_if_eq: false,
+            to,
+        };
+        let load = |oob| Op::Load {
+            chars: 1,
+            off: 0,
+            oob: Some(oob),
+        };
+        let ops = vec![
+            Op::PushBt(10), // 0
+            Op::SetRegToCp(0, 0),
+            Op::PushCp, // 2: the loop
+            Op::PushBt(7),
+            load(9),
+            check('c', 9),
+            Op::Goto(12),
+            Op::PopCp, // 7: backtracked, so consume a character
+            Op::AdvanceCpAndGoto(1, 11),
+            Op::PopBt, // 9
+            Op::Fail,  // 10
+            Op::Goto(2),
+            Op::SetRegToCp(1, 1), // 12
+            Op::Succeed,
+        ];
+        let subject: Vec<u16> = "ababc".encode_utf16().collect();
+        assert_eq!(
+            run(ops, 2, true, &subject, 1),
+            (REGEX_STATUS_SUCCESS, vec![1, 5])
+        );
+    }
+
+    #[test]
+    fn position_bounds() {
+        for (end_ok, last) in [(false, 2), (true, 3)] {
+            for off in -3..=5 {
+                let op = Op::CheckPosition(Bound { off, end_ok }, arm(1));
+                let inside = taken(op, 1, false, &[97; 3], 1).0 == 0;
+                assert_eq!(inside, (0..=last).contains(&(1 + off)), "{off} {end_ok}");
+            }
+        }
+    }
+
+    #[test]
+    fn registers_are_cleared() {
+        let ops = vec![
+            Op::SetReg(0, 5),
+            Op::SetReg(1, 6),
+            Op::SetReg(2, 7),
+            Op::SetReg(3, 8),
+            Op::ClearRegs(1, 2),
+            Op::Succeed,
+        ];
+        assert_eq!(run(ops, 4, false, &[], 0).1, [5, -1, -1, 8]);
+    }
 }

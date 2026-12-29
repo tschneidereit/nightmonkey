@@ -167,6 +167,10 @@ static bool ReplaySlots(JSContext* cx, NativeObject* nobj, SharedShape* newShape
       }
     }
   }
+#ifdef DEBUG
+  // The engine asserts that a slot is undefined before it gets a value.
+  slot = UINT32_MAX;
+#endif
   for (uint32_t s = oldSpan; s < newSpan; s++) {
     if (s != slot) {
       nobj->getSlotAddressUnchecked(s)->initAsUndefined();

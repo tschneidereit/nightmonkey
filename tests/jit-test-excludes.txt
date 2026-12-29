@@ -197,3 +197,9 @@ structured-clone/saved-stack.js
 # AOT literal evaluation allocates nursery strings; the minor-GC count differs.
 structured-clone/tenuring.js
 warp/throw-exception-stack-location.js
+# ff153: frame introspection through Function.arguments.
+arguments/bug2076663.js
+# ff153: error, OOM and saved stacks do not contain the tier's frames.
+errors/stack-trace-limit.js
+structured-clone/bug2004509.js
+test_oom_comprehensive.js

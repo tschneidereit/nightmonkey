@@ -12,10 +12,13 @@
 #include "mozilla/PodOperations.h"  // mozilla::PodCopy
 
 #include "builtin/RegExp.h"
+#include "irregexp/imported/regexp-ast.h"  // StandardCharacterSet
+#include "irregexp/imported/regexp-bytecodes-inl.h"
 #include "irregexp/RegExpAPI.h"  // js::irregexp::kExternalMatcher*
 #include "js/GCAPI.h"            // JS::AutoCheckCannotGC
 #include "runtime/NightContext.h"
 #include "runtime/NightRegExp.h"
+#include "runtime/NightRegExpBytecodes.h"
 #include "runtime/NightRuntimeData.h"
 #include "vm/GlobalObject.h"
 #include "vm/JSContext.h"
@@ -29,6 +32,36 @@
 #include "vm/JSObject-inl.h"
 
 using namespace js;
+
+namespace v8::internal::regexp {
+
+#define NIGHT_CHECK_BC(name, opcode, size, operands)                       \
+  static_assert(Bytecodes::ToByte(Bytecode::k##name) == opcode);           \
+  static_assert(Bytecodes::Size(Bytecode::k##name) == size);               \
+  static_assert(BytecodeOperands<Bytecode::k##name>::kCount == operands);
+#define NIGHT_CHECK_OP(bc, name, type, offset)                             \
+  static_assert(BytecodeOperands<Bytecode::k##bc>::Offset(                 \
+                    BytecodeOperands<Bytecode::k##bc>::name) == offset);   \
+  static_assert(BytecodeOperands<Bytecode::k##bc>::Type(                   \
+                    BytecodeOperands<Bytecode::k##bc>::name) ==            \
+                BytecodeOperandType::k##type);
+NIGHT_REGEXP_BYTECODES(NIGHT_CHECK_BC, NIGHT_CHECK_OP)
+#undef NIGHT_CHECK_BC
+#undef NIGHT_CHECK_OP
+static_assert(Bytecodes::kCount == NightRegExpBytecodeCount);
+
+// The translator uses these values of the operand of `CheckSpecialClassRanges`.
+static_assert(char(StandardCharacterSet::kWhitespace) == 's');
+static_assert(char(StandardCharacterSet::kNotWhitespace) == 'S');
+static_assert(char(StandardCharacterSet::kWord) == 'w');
+static_assert(char(StandardCharacterSet::kNotWord) == 'W');
+static_assert(char(StandardCharacterSet::kDigit) == 'd');
+static_assert(char(StandardCharacterSet::kNotDigit) == 'D');
+static_assert(char(StandardCharacterSet::kLineTerminator) == 'n');
+static_assert(char(StandardCharacterSet::kNotLineTerminator) == '.');
+static_assert(char(StandardCharacterSet::kEverything) == '*');
+
+}  // namespace v8::internal::regexp
 
 #ifdef ENABLE_JS_NIGHTMONKEY
 /*

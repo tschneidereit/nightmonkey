@@ -49,7 +49,7 @@ namespace night {
 // The compiled module addresses SpiderMonkey's own data structures directly:
 // a fixed-slot load is an `i32.load` at a constant offset, a shape guard
 // compares the word at offset 0, the pre-write barrier walks
-// `cx -> zone -> needsIncrementalBarrier`. Every one of those offsets and
+// `cx -> zone -> needsMarkingBarrier`. Every one of those offsets and
 // flag bits is a compile-time constant baked into the wasm, and its other
 // half is a constant in the compiler:
 //
@@ -75,11 +75,15 @@ namespace night {
 
 // --- JSObject / NativeObject header ---------------------------------------
 static_assert(offsetof(JS::shadow::Object, shape) == 0, "SHAPE_OFFSET");
+#ifndef DEBUG
+// A debug engine has a larger JSContext. Only code compiled with
+// IC_BASE_FROM_CX, which is off, uses this offset.
 static_assert(JSContext::offsetOfExternalCompilerState() == 144,
               "CX_EXT_STATE_OFFSET");
+#endif
 static_assert(offsetof(js::nightrt::NightContextState, propIcBase) == 0,
               "CTX_PROPIC_BASE_OFFSET");
-static_assert(offsetof(JS::shadow::Object, externalWord_) == 4,
+static_assert(offsetof(JS::shadow::NativeObject, externalWord_) == 4,
               "OBJ_CLASS_IDX_OFFSET (the night stamp word)");
 static_assert(JSObject::offsetOfExternalWord() == 4,
               "OBJ_CLASS_IDX_OFFSET (the night stamp word)");
@@ -113,7 +117,7 @@ static_assert(NativeShape::smallSlotSpanShift() == 11,
 static_assert((NativeShape::smallSlotSpanMask() >>
                NativeShape::smallSlotSpanShift()) == 0x3ff,
               "SHAPE_SMALL_SLOTSPAN_MASK_BITS");
-static_assert(NativeShape::permutedSlotsBit() == (1u << 21),
+static_assert(NativeShape::permutedSlotsBit() == (1u << 22),
               "SHAPE_PERMUTED_SLOTS_BIT");
 static_assert(js::Shape::offsetOfBaseShape() == 0, "SHAPE_BASESHAPE_OFFSET");
 static_assert(js::BaseShape::offsetOfClasp() == 0, "BASESHAPE_CLASP_OFFSET");
@@ -165,7 +169,7 @@ static_assert(MapObject::Table::Entry::offsetOfValue() == 8, "MAP_ENTRY_VALUE_OF
 static_assert(MapObject::Table::offsetOfImplDataChain() == 16, "MAP_ENTRY_CHAIN_OFFSET");
 static_assert(NormalAtom::offsetOfHash() == 20, "ATOM_HASH_OFFSET");
 static_assert(FatInlineAtom::offsetOfHash() == 28, "FAT_ATOM_HASH_OFFSET");
-static_assert(JSString::FAT_INLINE_MASK == 0xC0, "STRING_FAT_INLINE_MASK");
+static_assert(js::StringFlags::FAT_INLINE_MASK == 0xC0, "STRING_FAT_INLINE_MASK");
 static_assert(mozilla::kGoldenRatioU32 == 0x9E3779B9U, "GOLDEN_RATIO");
 
 // --- NativeIterator: the inline for-in steps ------------------------------
@@ -221,8 +225,8 @@ static_assert(JSString::offsetOfLength() == 4, "STRING_LENGTH_OFFSET");
 static_assert(sizeof(JSString) == 16, "ROPE_BYTES");
 // (The children's offsets, ROPE_LEFT_OFFSET 8 and ROPE_RIGHT_OFFSET 12, are
 // private to JSRope: NightCheckRopeLayout checks them on a real rope.)
-static_assert(JSString::INIT_ROPE_FLAGS == 0, "a rope's flags are its Latin1 bit");
-static_assert(JSString::LATIN1_CHARS_BIT == 1u << 10, "STRING_LATIN1_CHARS_BIT");
+static_assert(js::StringFlags::INIT_ROPE_FLAGS == 0, "a rope's flags are its Latin1 bit");
+static_assert(js::StringFlags::LATIN1_CHARS_BIT == 1u << 10, "STRING_LATIN1_CHARS_BIT");
 static_assert(JSString::MAX_LENGTH == (1u << 30) - 2, "STRING_MAX_LENGTH");
 static_assert(JSFatInlineString::MAX_LENGTH_LATIN1 == 24 &&
                   JSFatInlineString::MAX_LENGTH_TWO_BYTE == 12,
@@ -238,7 +242,7 @@ static_assert(js::gc::ChunkMask == 0xFFFFFu, "NOT_CHUNK_MASK");
 // NEEDS_BARRIER)`; an inline global read re-derives the global from cx each
 // access as `*(*(cx + REALM) + GLOBAL)`.
 static_assert(JSContext::offsetOfZone() == 84, "JSCONTEXT_ZONE_OFFSET");
-static_assert(js::Zone::offsetOfNeedsIncrementalBarrier() == 8,
+static_assert(js::Zone::offsetOfNeedsMarkingBarrier() == 8,
               "ZONE_NEEDS_BARRIER_OFFSET");
 static_assert(JSContext::offsetOfRealm() == 88, "JSCONTEXT_REALM_OFFSET");
 static_assert(JS::Realm::offsetOfActiveGlobal() == 72, "REALM_GLOBAL_OFFSET");
@@ -376,7 +380,8 @@ struct RawObjectWords {
   uint32_t header;
 
   explicit RawObjectWords(const JSObject* obj) {
-    const auto* shadow = reinterpret_cast<const JS::shadow::Object*>(obj);
+    const auto* shadow =
+        reinterpret_cast<const JS::shadow::NativeObject*>(obj);
     slots = uint32_t(reinterpret_cast<uintptr_t>(shadow->slots));
     elements = uint32_t(reinterpret_cast<uintptr_t>(shadow->_1));
     header = *reinterpret_cast<const uint32_t*>(

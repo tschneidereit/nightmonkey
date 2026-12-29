@@ -247,6 +247,14 @@ JSScript* js::night::NightAllScriptAt(size_t i) {
   return gNightAllScripts->get()[i];
 }
 
+void js::night::NightReleaseRoots() {
+  js_delete(gNightRoots);
+  gNightRoots = nullptr;
+  js_delete(gNightAllScripts);
+  gNightAllScripts = nullptr;
+  NightReleaseSelfHostedRoots();
+}
+
 // Re-derive every raw address the registration block mirrors, from the copies
 // the GC actually traces. The block is a wire format for a tool that reads
 // this process's memory image, so it holds `JSScript*`s and `Scope*`s as bare

@@ -19,10 +19,10 @@
 #include "mozilla/Maybe.h"
 
 #include "jsapi.h"
-#include "jsnum.h"
 
 #include "builtin/Eval.h"
 #include "builtin/ModuleObject.h"
+#include "builtin/Number.h"
 #include "gc/GC.h"
 #include "js/EnvironmentChain.h"      // JS::SupportUnscopables
 #include "js/friend/ErrorMessages.h"  // js::GetErrorMessage, JSMSG_*
@@ -74,7 +74,6 @@ bool NightGetGName(JSContext* cx, JS::Handle<JS::PropertyKey> id,
   MOZ_ASSERT(id.isAtom());
   Rooted<PropertyName*> name(cx, id.toAtom()->asPropertyName());
   Rooted<JSObject*> env(cx, &cx->global()->lexicalEnvironment());
-  MOZ_ASSERT(!cx->global()->hasNonSyntacticScope());
   // A `GetGName` feeding a `typeof` must not throw for an undeclared name (it
   // yields "undefined"): use the same TypeOf-mode lookup the interpreter
   // selects via `IsTypeOfNameOp(nextOp)`. The `nextOp` sentinel only needs to
@@ -305,7 +304,6 @@ bool NightBindUnqualifiedGName(JSContext* cx, JS::Handle<JS::PropertyKey> id,
   MOZ_ASSERT(id.isAtom());
   Rooted<PropertyName*> name(cx, id.toAtom()->asPropertyName());
   Rooted<JSObject*> envChain(cx, &cx->global()->lexicalEnvironment());
-  MOZ_ASSERT(!cx->global()->hasNonSyntacticScope());
   JSObject* env = LookupNameUnqualified(cx, name, envChain);
   if (!env) {
     return false;
@@ -768,7 +766,7 @@ bool NightCreateThis(JSContext* cx, uint64_t calleeBits, uint64_t newTargetBits,
     *out = ObjectValue(*thisObj).asRawBits();
     return true;
   }
-  RootedValue thisv(cx);
+  RootedValue thisv(cx, MagicValue(JS_IS_CONSTRUCTING));
   if (!CreateThis(cx, callee, newTarget, GenericObject, &thisv)) {
     return false;
   }

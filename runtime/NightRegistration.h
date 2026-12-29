@@ -228,6 +228,11 @@ bool NightSealSelfHostedAddresses();
 size_t NightAllScriptsLength();
 JSScript* NightAllScriptAt(size_t i);
 
+// Drop the persistent roots of the registration, when its context is destroyed.
+// `NightReleaseSelfHostedRoots` is the half that lives with the extras.
+void NightReleaseRoots();
+void NightReleaseSelfHostedRoots();
+
 }  // namespace night
 }  // namespace js
 

@@ -441,6 +441,11 @@ uint32_t HeapKindOf(JSObject* obj) {
 
 }  // namespace
 
+void js::night::NightReleaseSelfHostedRoots() {
+  js_delete(gShMirror.scripts);
+  gShMirror.scripts = nullptr;
+}
+
 bool js::night::NightSealSelfHostedAddresses() {
   if (!gShMirror.scripts || !gShMirror.bytes || !gShMirror.offsets) {
     return true;  // no extras captured (the in-process lane serializes none)

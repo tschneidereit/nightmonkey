@@ -8,6 +8,7 @@ fn main() {
 
     write_env_regions(&out_dir);
     write_region_shape(&out_dir);
+    write_regexp_bytecodes(&out_dir);
 }
 
 fn runtime_header(name: &str) -> String {
@@ -208,6 +209,68 @@ fn write_region_shape(out_dir: &str) {
         writeln!(out, "pub const {}: u32 = {value};", screaming(name)).unwrap();
     }
     std::fs::write(std::path::Path::new(out_dir).join("region_shape.rs"), out).unwrap();
+}
+
+/// Generate the regexp translator's decoding table from
+/// NightRegExpBytecodes.h's NIGHT_REGEXP_BYTECODES X-macro: a constant for each
+/// opcode, and the size and operand types and offsets by opcode.
+fn write_regexp_bytecodes(out_dir: &str) {
+    use std::fmt::Write;
+
+    let text = runtime_header("NightRegExpBytecodes.h");
+    let start = text
+        .find("#define NIGHT_REGEXP_BYTECODES(BC, OP)")
+        .expect("NIGHT_REGEXP_BYTECODES not found");
+    // The list has one entry per line.
+    let args = |line: &str, kind: &str| -> Option<Vec<String>> {
+        let rest = line.trim().strip_prefix(kind)?.strip_prefix('(')?;
+        let (args, _) = rest.split_once(')')?;
+        Some(args.split(',').map(|a| a.trim().to_string()).collect())
+    };
+    let mut consts = String::new();
+    let mut table = String::new();
+    let mut types: Vec<String> = Vec::new();
+    let mut count = 0usize;
+    let mut left = 0usize;
+    for line in text[start..].lines().skip(1) {
+        if let Some(bc) = args(line, "BC") {
+            assert_eq!(left, 0, "missing operands before {}", bc[0]);
+            assert_eq!(bc[1], count.to_string(), "{} is out of order", bc[0]);
+            left = bc[3].parse().unwrap();
+            writeln!(consts, "const {}: u8 = {count};", screaming(&bc[0])).unwrap();
+            write!(table, "    ({}, &[", bc[2]).unwrap();
+            count += 1;
+        } else if let Some(op) = args(line, "OP") {
+            left = left.checked_sub(1).expect("too many operands");
+            write!(table, "(OperandType::{}, {}), ", op[2], op[3]).unwrap();
+            if !types.contains(&op[2]) {
+                types.push(op[2].clone());
+            }
+        } else {
+            break;
+        }
+        if left == 0 {
+            table.push_str("]),\n");
+        }
+    }
+    assert_eq!(left, 0, "missing operands at the end");
+    assert_eq!(
+        count,
+        scrape_u32(&text, "NightRegExpBytecodeCount") as usize
+    );
+
+    let out = format!(
+        "// Generated from NightRegExpBytecodes.h NIGHT_REGEXP_BYTECODES.\n\
+         #[derive(Clone, Copy, Debug)]\nenum OperandType {{ {} }}\n{consts}\n\
+         #[rustfmt::skip]\n\
+         static BYTECODES: [(usize, &[(OperandType, usize)]); {count}] = [\n{table}];\n",
+        types.join(", ")
+    );
+    std::fs::write(
+        std::path::Path::new(out_dir).join("regexp_bytecodes.rs"),
+        out,
+    )
+    .unwrap();
 }
 
 /// `inlineIcWayBytes` -> `INLINE_IC_WAY_BYTES`.

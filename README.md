@@ -71,7 +71,7 @@ and baseline re-enters MIR at loop headers.
 | `compiler/src/wasm/mir/` | The MIR tier: building MIR from bytecode, lowering it to Wasm, inlining, plus the shared ABI constants (`abi.rs`), class-word rules (`stamp.rs`) and out-of-line runtime helpers (`helpers.rs`). |
 | `compiler/src/wasm/baseline/` | The baseline tier: the generic one-op-at-a-time lowering MIR exits to (`docs/BASELINE.md`). |
 | `compiler/src/wasm/translate.rs` | Shared translation substrate: `Helpers`/`AtomTable`/`Outcome`/ctx types, layout constants. |
-| `compiler/src/wasm/regex.rs` | The regex AOT compiler (irregexp bytecode to Wasm matchers). |
+| `compiler/src/wasm/regex.rs`, `regex/` | The regex AOT compiler (irregexp bytecode to Wasm matchers), with a bytecode decoder for each engine version. |
 | `compiler/src/wasm/mod.rs` | The `layout_env` / `translate_all` seams: analysis prepass, reserved linear-memory region layout, body translation, table patching. |
 | `compiler/src/wasm/inprocess.rs` | In-process batch builder, run by `wasm-jit-runner`'s `night_compile` hostcall. |
 | `runtime/` | The night runtime: `NightRuntime.cpp` is the `night_runtime_*` C ABI generated code calls, in front of the engine halves it forwards to -- `NightOps.cpp` (bytecode ops), `NightInlineCaches.cpp` (property-cache populate and replay), `NightInlineHeap.cpp` (inline allocation, write barriers, and the baked-layout asserts), `NightGenerator.cpp`, `NightRegExp.cpp`. `NightEntry.cpp` is the other direction: entering compiled bodies. `NightHooks.cpp` is the engine's external compiler hook table (see `docs/INTEGRATION.md`). Plus the value stack and snapshot registration/activation/capture. Built against SpiderMonkey's private headers. |
@@ -159,6 +159,13 @@ declare the `ff153` feature in `compiler/Cargo.toml` and the crates
 that forward it (`snapshot`, `nightmonkey`, `wasm-jit-runner`), add its arm to
 `compiler/src/opcodes/mod.rs`, and condition the lowering changes on
 `feature = "ff153"`.
+
+The irregexp bytecode has its own format. `runtime/NightRegExpBytecodes.h`
+lists the opcodes and operands for `ff153`, and the runtime fails to compile if
+they differ from the engine's. A new version also needs a decoder in
+`compiler/src/wasm/regex/`. Review the diff of the engine's
+`irregexp/imported/regexp-interpreter.cc` too, because the checks don't cover
+what a bytecode does.
 
 CI (`.github/workflows/ci.yml`) builds both trees and runs the Rust unit
 tests, NightMonkey's regression tests, and the jit-test suite in the MIR

@@ -155,7 +155,7 @@ void NightPostWriteBarrierElem(uint64_t ownerBits, uint32_t index,
 
 // The pre-write (incremental-marking) barrier slow path: mark the old value
 // being overwritten. The compiled code inlines the gate, calling this only
-// while the zone's `needsIncrementalBarrier` flag is set.
+// while the zone's `needsMarkingBarrier` flag is set.
 void NightPreWriteBarrier(uint64_t valBits);
 
 }  // namespace night
